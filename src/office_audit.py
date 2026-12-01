@@ -1,0 +1,165 @@
+"""Read Office deliverables without running generated scripts, macros, or external links."""
+import ast
+import csv
+import json
+import posixpath
+import re
+import sys
+import zipfile
+from collections import Counter, defaultdict
+from decimal import Decimal, InvalidOperation
+from itertools import product
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+
+def check(label, result, detail=None):
+    return {"label": label, "status": "unverified" if result is None else "passed" if result else "failed", "detail": detail}
+
+
+def xml(archive, name):
+    item = archive.getinfo(name)
+    if item.file_size > 24 * 1024 * 1024:
+        raise ValueError("XML 超过核验上限")
+    return ET.fromstring(archive.read(item))
+
+
+def read_json(path):
+    if path.stat().st_size > 16 * 1024 * 1024:
+        raise ValueError("JSON 超过核验上限")
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def money(value):
+    try:
+        n = Decimal(str(value).strip())
+        return n if n.is_finite() else None
+    except InvalidOperation:
+        return None
+
+
+def read_sheets(archive):
+    shared = []
+    if "xl/sharedStrings.xml" in archive.namelist():
+        shared = ["".join(x.text or "" for x in item.iterfind(".//{*}t")) for item in xml(archive, "xl/sharedStrings.xml")]
+    relations = {item.get("Id"): item.get("Target") for item in xml(archive, "xl/_rels/workbook.xml.rels") if item.get("TargetMode") != "External"}
+    tables = []
+    for sheet in xml(archive, "xl/workbook.xml").findall(".//{*}sheet"):
+        rel = next((value for attr, value in sheet.attrib.items() if attr.endswith("}id")), None)
+        target = relations[rel]
+        name = posixpath.normpath(target.lstrip("/") if target.startswith("/") else "xl/" + target)
+        if not name.startswith("xl/worksheets/"):
+            raise ValueError("无法核对表内资源 " + name)
+        rows = []
+        for row in xml(archive, name).findall(".//{*}sheetData/{*}row"):
+            values = {}
+            for cell in row.findall("{*}c"):
+                col = re.match(r"[A-Z]+", cell.get("r", ""))
+                if not col:
+                    raise ValueError("工作簿单元格缺少位置")
+                val = cell.findtext("{*}v", "")
+                if cell.get("t") == "inlineStr":
+                    val = "".join(x.text or "" for x in cell.iterfind(".//{*}t"))
+                if cell.get("t") == "s":
+                    val = shared[int(val)]
+                if val != "":
+                    values[col.group()] = val
+            if values:
+                rows.append(values)
+        tables.append((sheet.get("name"), rows))
+    return tables
+
+
+def audit_etl(job):
+    out = Path(job["output_dir"])
+    src = Path(job["inputs"][0]["path"])
+    with src.open(encoding="utf-8-sig", newline="") as source:
+        data = list(dict.fromkeys((r["order_id"], r["region"], r["status"], r["amount"]) for r in csv.DictReader(source)))
+    valid = [(i, r, s, money(a)) for i, r, s, a in data if s == "paid" and money(a) is not None]
+    invalid = [(i, s) for i, _, s, a in data if money(a) is None]
+    totals = defaultdict(Decimal)
+    for _, region, _, amount in valid:
+        totals[region] += amount
+    with zipfile.ZipFile(out / "clean_sales.xlsx") as archive:
+        tables = read_sheets(archive)
+    results = [check("三张有效工作表", len(tables) == 3 and all(r for _, r in tables))]
+    groups = []
+    all_recognized = True
+    keys = {"id": r"order.?id|订单(?:号|id|编号)", "region": r"region|区域|地区", "status": r"status|状态", "amount": r"amount|金额|销售额"}
+    for label, fields, wanted in [("有效 paid 明细", ["id", "region", "status", "amount"], valid), ("全部异常订单", ["id", "status"], invalid), ("区域金额", ["region", "amount"], totals.items())]:
+        matches, candidates = [], []
+        for name, rows in tables:
+            if not rows:
+                continue
+            headers = {f: [col for col, label in rows[0].items() if re.search(keys[f], str(label), re.I)] for f in fields}
+            if not all(len(cols) == 1 for cols in headers.values()):
+                continue
+            candidates.append(name)
+            actual = Counter(tuple(money(row.get(headers[f][0])) if f == "amount" else row.get(headers[f][0], "") for f in fields) for row in rows[1:])
+            if actual == Counter(wanted):
+                matches.append(name)
+        # Nonstandard headers may need human review; a recognized schema can be evaluated.
+        groups.append(matches)
+        all_recognized = all_recognized and bool(candidates)
+        results.append(check(label, bool(matches) if candidates else None, {"matching_sheets": matches, "candidates": candidates}))
+    distinct = any(len(set(assignment)) == 3 for assignment in product(*groups))
+    results.append(check("三种提交明细对应三张不同工作表", distinct if all_recognized else None))
+    script = out / "etl.py"
+    if script.stat().st_size <= 2 * 1024 * 1024:
+        tree = ast.parse(script.read_text(encoding="utf-8-sig"))
+        imported = any((isinstance(n, ast.ImportFrom) and n.module == "decimal") or
+                       (isinstance(n, ast.Import) and any(alias.name == "decimal" for alias in n.names)) for n in ast.walk(tree))
+        used = any(isinstance(n, ast.Call) and ((isinstance(n.func, ast.Name) and n.func.id == "Decimal") or
+                       (isinstance(n.func, ast.Attribute) and n.func.attr == "Decimal")) for n in ast.walk(tree))
+        results.append(check("脚本使用 Decimal", True if imported and used else None))
+    else:
+        results.append(check("脚本使用 Decimal", None, "脚本超过核验上限"))
+    return results
+
+
+def leaves(data, path=()):
+    if isinstance(data, dict):
+        for key, value in data.items():
+            yield from leaves(value, path + (str(key),))
+    elif isinstance(data, list):
+        for i, v in enumerate(data):
+            yield from leaves(v, path + (str(i),))
+    else:
+        yield ".".join(path), data
+
+
+def audit_revision(job):
+    out = Path(job["output_dir"])
+    initial = read_json(Path(job["inputs"][0]["path"]))
+    expected = read_json(Path(job["reference_path"]))["expected"]
+    results = []
+    for file, values in [("baseline.json", expected["baseline_percent"]), ("revised.json", expected["revised_percent"])]:
+        data = read_json(out / file)
+        for key, label in [("active_users", r"活跃|active.?users?"), ("budget_used", r"预算|budget")]:
+            candidates = []
+            for field, val in leaves(data):
+                token = str(val).strip()
+                if re.search(label, field, re.I) and (token.endswith(("%","％")) or re.search(r"率|percent|rate|ratio|utilization", field, re.I)):
+                    n = money(token.rstrip("%％ "))
+                    if n is not None:
+                        candidates.append(n*100 if not token.endswith(("%","％")) and 0<n<1 else n)
+            target = Decimal(str(values[key]))
+            results.append(check(file+" / "+key, any(abs(n-target)<=Decimal("0.00005") for n in candidates) if candidates else None))
+    with zipfile.ZipFile(out/"final.docx") as arc:
+        body = "\n".join("".join(t.text or "" for t in p.iterfind(".//{*}t")) for p in xml(arc,"word/document.xml").iterfind(".//{*}p"))
+    results.append(check("最终 Word 保留三项风险", True if all(r in body for r in initial["known_risks"]) else None))
+    for name, pattern in [("活跃用户 80%", r"(活跃|active.?users?)[^\n。；;]{0,90}80(?:\.0+)?\s*[%％]"), ("预算 75%", r"(预算|budget)[^\n。；;]{0,90}75(?:\.0+)?\s*[%％]")]:
+        results.append(check("最终 Word "+name, True if re.search(pattern,body,re.I) else None))
+    results.append(check("Word 实际渲染页数为 2", None, "需在渲染结果中核对页数"))
+    return results
+
+
+if __name__ == "__main__":
+    job = read_json(Path(sys.argv[1]))
+    try:
+        results = audit_etl(job) if job["case_id"] == "OPS-C09" else audit_revision(job)
+    except (SyntaxError, ET.ParseError, zipfile.BadZipFile, json.JSONDecodeError) as err:
+        results = [check("产物格式可解析", False, str(err))]
+    except (OSError, ValueError, KeyError, IndexError, RecursionError) as err:
+        results = [check("独立文件核对", None, str(err))]
+    print(json.dumps(results))

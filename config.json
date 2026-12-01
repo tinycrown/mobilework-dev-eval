@@ -1,0 +1,26 @@
+{
+  "clientRoot": "D:/myCode/MobileWork/pubilc/client_pubilc/client",
+  "datasetRoot": "../test_data/mobilework-eval-datasets/selected",
+  "outputDir": "./runs",
+  "cdpUrl": "http://127.0.0.1:9223",
+  "connectTimeoutMs": 45000,
+  "loginTimeoutMs": 180000,
+  "caseIds": [
+    "SES-02",
+    "BND-SES-03",
+    "INT-04",
+    "FIL-21",
+    "OPS-C09",
+    "BND-OPS-02",
+    "INT-05",
+    "INT-01",
+    "INT-02",
+    "INT-03",
+    "MEM-01",
+    "MEM-03",
+    "OPS-C03",
+    "MOD-07",
+    "OPS-C20"
+  ],
+  "logFiles": []
+}

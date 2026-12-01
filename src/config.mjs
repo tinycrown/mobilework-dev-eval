@@ -1,0 +1,35 @@
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const projectRoot = fileURLToPath(new URL('../', import.meta.url));
+
+export async function loadConfig(file = path.join(projectRoot, 'config.json'), overrides = {}) {
+  const configFile = path.resolve(file);
+  const root = path.dirname(configFile);
+  const json = JSON.parse((await readFile(configFile, 'utf8')).replace(/^\uFEFF/, ''));
+  const config = { ...json, ...overrides };
+  for (const key of ['clientRoot', 'datasetRoot', 'outputDir']) {
+    if (typeof config[key] !== 'string' || !config[key].trim()) throw Error('配置缺少目录 ' + key);
+    config[key] = path.resolve(root, config[key]);
+  }
+  const endpoint = new URL(config.cdpUrl);
+  if (endpoint.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(endpoint.hostname) ||
+      endpoint.username || endpoint.password || endpoint.pathname !== '/' || endpoint.search || endpoint.hash || !endpoint.port) {
+    throw Error('cdpUrl 需要使用带端口的本机 HTTP 地址');
+  }
+  config.cdpUrl = endpoint.origin;
+  for (const key of ['connectTimeoutMs','loginTimeoutMs']) {
+    if (!Number.isSafeInteger(config[key]) || config[key] < 1 || config[key] > 2147483647) throw Error('等待时间无效 ' + key);
+  }
+  if (!Array.isArray(config.caseIds) || !config.caseIds.length || config.caseIds.some(x => typeof x !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(x)) || new Set(config.caseIds).size !== config.caseIds.length) {
+    throw Error('caseIds 应为不重复的用例 ID 列表');
+  }
+  if (!Array.isArray(config.logFiles) || config.logFiles.some(item => typeof item !== 'string' || !item.trim())) throw Error('logFiles 应为 NDJSON 文件路径数组');
+  config.logFiles = config.logFiles.map(item => path.resolve(root, item));
+  if (config.electronUserData !== undefined) {
+    if (typeof config.electronUserData !== 'string' || !config.electronUserData.trim()) throw Error('electronUserData 应为目录路径');
+    config.electronUserData = path.resolve(root, config.electronUserData);
+  }
+  return config;
+}
