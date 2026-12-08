@@ -1,5 +1,11 @@
 const localHosts = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
+const connectionLost = message => Object.assign(Error(message), {code:'CDP_CONNECTION_LOST'});
+
+export function isCdpUnavailable(error) {
+  return error?.code === 'CDP_TIMEOUT' || error?.code === 'CDP_CONNECTION_LOST';
+}
+
 export function loopbackUrl(value, protocol = 'http:') {
   const url = new URL(value);
   if (url.protocol !== protocol || !localHosts.has(url.hostname) || url.username || url.password) {
@@ -16,7 +22,7 @@ export function connectSocket(url, onEvent, signal) {
     const pending = new Map();
     let sequence = 0;
     let closed = false;
-    function close(error = Error('CDP 连接已关闭')) {
+    function close(error = connectionLost('CDP 连接已关闭')) {
       if (closed) return;
       closed = true;
       for (const call of pending.values()) call.reject(error);
@@ -27,9 +33,10 @@ export function connectSocket(url, onEvent, signal) {
     }
     const aborted = () => close(signal.reason);
     signal.addEventListener('abort', aborted, {once:true});
-    socket.addEventListener('error', () => close(Error('CDP WebSocket 连接失败')));
+    socket.addEventListener('error', () => close(connectionLost('CDP WebSocket 连接失败')));
     socket.addEventListener('close', () => close());
     socket.addEventListener('message', event => {
+      if (closed) return;
       let msg;
       try { msg = JSON.parse(event.data); } catch { return; }
       if (msg.method && !msg.id) { onEvent(msg.method, msg.params ?? {}); return; }
@@ -43,12 +50,15 @@ export function connectSocket(url, onEvent, signal) {
       signal.removeEventListener('abort', aborted);
       resolve({
         close,
+        get healthy() { return !closed && socket.readyState === WebSocket.OPEN; },
         send(method, params = {}, {signal:callSignal,timeoutMs=12000} = {}) {
           callSignal?.throwIfAborted();
-          if (socket.readyState !== WebSocket.OPEN) return Promise.reject(Error('CDP 连接已断开'));
+          if (closed || socket.readyState !== WebSocket.OPEN) return Promise.reject(connectionLost('CDP 连接已断开'));
           const id = ++sequence;
           return new Promise((ok, fail) => {
-            const timeout = setTimeout(() => cancel(Error(method + ' 等待 CDP 超时')), timeoutMs);
+            const timeout = setTimeout(() => cancel(Object.assign(Error(method + ' 等待 CDP 超时'), {
+              name:'TimeoutError', code:'CDP_TIMEOUT', method
+            })), timeoutMs);
             const onAbort = () => cancel(callSignal.reason);
             function cancel(error) { pending.delete(id); settle(fail, error); }
             function settle(callback, value) {
@@ -66,8 +76,24 @@ export function connectSocket(url, onEvent, signal) {
   });
 }
 
-export async function evaluate(client, expression, {awaitPromise=false,timeoutMs=5000}={}) {
-  const result = await client.send('Runtime.evaluate', {expression, awaitPromise,returnByValue:true,timeout:timeoutMs});
-  if (result.exceptionDetails) throw Error(result.exceptionDetails.text || '渲染端表达式执行异常');
+export async function evaluate(client, expression, {awaitPromise=false,timeoutMs=5000,signal}={}) {
+  const result = await client.send('Runtime.evaluate', {expression, awaitPromise,returnByValue:true,timeout:timeoutMs}, {timeoutMs,signal});
+  if (result.exceptionDetails) {
+    const {exception, text} = result.exceptionDetails;
+    const description = typeof exception?.description === 'string' && exception.description.split(/\r?\n/,1)[0].slice(0,300);
+    throw Object.assign(Error(description || text || '渲染端表达式执行异常'), {code:'CDP_EVALUATION_ERROR'});
+  }
   return result.result?.value;
+}
+
+export async function evaluateReadOnly(client, expression, options) {
+  try { return await evaluate(client, expression, options); }
+  catch (error) {
+    options?.signal?.throwIfAborted();
+    if (!isCdpUnavailable(error)) throw error;
+    const recovered = await client.recoverReadOnly?.(error, options?.signal);
+    options?.signal?.throwIfAborted();
+    if (!recovered && error.code !== 'CDP_TIMEOUT') throw error;
+    return evaluate(client, expression, options);
+  }
 }

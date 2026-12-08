@@ -1,30 +1,87 @@
+import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { loadConfig } from './config.mjs';
+import { builtinCases } from './builtin-catalog.mjs';
 import { runCampaign } from './campaign.mjs';
+import { chains, modules } from './chain-contracts.mjs';
+import { loadConfig } from './config.mjs';
+import { recoverySuite } from './recovery-catalog.mjs';
+import { makeValidationPlan } from './validation.mjs';
+
+const split = values => values?.flatMap(value => value.split(',')).map(value => value.trim()) ?? [];
+
+async function readBaseline(input) {
+  if (!input) return undefined;
+  const target = path.resolve(input);
+  const file = (await stat(target)).isDirectory() ? path.join(target, 'run.json') : target;
+  const baseline = JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, ''));
+  if (!baseline || typeof baseline.runId !== 'string' || !Array.isArray(baseline.cases) || !Array.isArray(baseline.selected)) {
+    throw Error('基线不是有效的 run.json');
+  }
+  return baseline;
+}
+
+function listContracts() {
+  for (const module of modules) console.log('模块 ' + module.id + '  ' + module.title + '  ' + module.chains.join(', '));
+  for (const chain of chains) console.log('链路 ' + chain.id + '@' + chain.version + '  ' + chain.title);
+}
 
 try {
-  const {values}=parseArgs({options:{
-    config:{type:'string'},output:{type:'string'},case:{type:'string',multiple:true},
-    plan:{type:'boolean'},probe:{type:'boolean'},help:{type:'boolean'}
-  }});
-  if(values.help) {
-    console.log('node src/main.mjs [--config <文件>] [--output <记录目录>] [--case SES-02,INT-02] [--plan | --probe]');
+  const { values } = parseArgs({ options: {
+    config: { type: 'string' }, output: { type: 'string' }, case: { type: 'string', multiple: true },
+    suite: { type: 'string' }, module: { type: 'string', multiple: true }, chain: { type: 'string', multiple: true },
+    all: { type: 'boolean' }, 'local-only': { type: 'boolean' }, compare: { type: 'string' }, strict: { type: 'boolean' },
+    'client-root': { type: 'string' }, cdp: { type: 'string' }, list: { type: 'boolean' },
+    plan: { type: 'boolean' }, probe: { type: 'boolean' }, help: { type: 'boolean' },
+  } });
+  if (values.help) {
+    console.log('node src/main.mjs [--module <编号> | --chain <编号> | --all] [--local-only] [--compare <基线目录或 run.json>]');
+    console.log('  [--case <编号>] [--suite recovery|local-recovery] [--client-root <工作树>] [--cdp <本机地址>]');
+    console.log('  [--config <文件>] [--output <记录目录>] [--strict] [--plan | --probe | --list]');
+    console.log('  默认以流程执行结果决定退出码，--strict 同时要求业务断言、链路证据和适用的人工复核通过。');
+  } else if (values.list) {
+    listContracts();
   } else {
-    if(values.plan && values.probe)throw Error('--plan 与 --probe 只能选一个');
-    const overrides={};
-    if(values.output)overrides.outputDir=path.resolve(values.output);
-    if(values.case)overrides.caseIds=values.case.flatMap(v=>v.split(',')).map(v=>v.trim());
-    const config=await loadConfig(values.config,overrides);
-    const actor=new AbortController();
-    const cancel=()=>actor.abort(Error('用户中断测试'));
-    process.once('SIGINT',cancel);
-    process.once('SIGTERM',cancel);
-    try{
-      const res=await runCampaign(config,{mode:values.plan?'plan':values.probe?'probe':'run',signal:actor.signal});
-      process.exitCode=res.exitCode;
+    if (values.plan && values.probe) throw Error('--plan 与 --probe 只能选一个');
+    const overrides = {};
+    if (values.output) overrides.outputDir = path.resolve(values.output);
+    if (values['client-root']) overrides.clientRoot = path.resolve(values['client-root']);
+    if (values.cdp) overrides.cdpUrl = values.cdp;
+
+    const requested = [...new Set([...(values.suite ? recoverySuite(values.suite) : []), ...split(values.case)])];
+    const moduleIds = split(values.module).map(id => id.toLowerCase());
+    const chainIds = split(values.chain).map(id => id.toLowerCase());
+    const localOnly = Boolean(values['local-only']);
+    const all = Boolean(values.all || (localOnly && !moduleIds.length && !chainIds.length));
+    const hasValidation = all || moduleIds.length > 0 || chainIds.length > 0;
+    if (values.compare && (!hasValidation || values.plan || values.probe)) {
+      throw Error('--compare 需要配合实际模块、链路或全量运行');
+    }
+    if (values.probe && hasValidation) throw Error('--probe 仅检查桌面连接，不能同时执行链路选择');
+
+    if (!hasValidation && (values.case || values.suite)) overrides.caseIds = requested;
+    const config = await loadConfig(values.config, overrides);
+    if (hasValidation) {
+      config.validationPlan = makeValidationPlan({
+        modules, chains, builtinCases, configured: config.caseIds, requested, moduleIds, chainIds, all, localOnly,
+      });
+      config.caseIds = config.validationPlan.caseIds;
+    }
+    const baseline = await readBaseline(values.compare);
+    const actor = new AbortController();
+    const cancel = () => actor.abort(Error('用户中断测试'));
+    process.once('SIGINT', cancel);
+    process.once('SIGTERM', cancel);
+    try {
+      const result = await runCampaign(config, { mode: values.plan ? 'plan' : values.probe ? 'probe' : 'run',
+        signal: actor.signal, baseline, strict: values.strict });
+      process.exitCode = result.exitCode;
     } finally {
-      process.removeListener('SIGINT',cancel);process.removeListener('SIGTERM',cancel);
+      process.removeListener('SIGINT', cancel);
+      process.removeListener('SIGTERM', cancel);
     }
   }
-} catch(error) {console.error(error.message);process.exitCode=1;}
+} catch (error) {
+  console.error(error.message);
+  process.exitCode = 1;
+}

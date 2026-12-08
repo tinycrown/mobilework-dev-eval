@@ -7,6 +7,7 @@ import re
 import sys
 import zipfile
 from collections import Counter, defaultdict
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from itertools import product
 from pathlib import Path
@@ -38,20 +39,50 @@ def money(value):
         return None
 
 
-def read_sheets(archive):
+def is_product_label_sheet(sheet, worksheet):
+    if sheet.get("state", "visible") != "visible":
+        return False
+    text = worksheet.findtext("./{*}sheetData/{*}row/{*}c/{*}is/{*}r/{*}t", "")
+    match = re.fullmatch(r"MobileWork AI生成\n生成时间：(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", text)
+    if not match:
+        return False
+    timestamp = match.group(1)
+    try:
+        datetime.strptime(timestamp, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return False
+    # 只识别产品 xlsx 写入器生成的首个可见标识页。保留其余工作表给正常数量与内容校验。
+    expected = f"""<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <cols><col min="1" max="1" width="52" customWidth="1"/></cols>
+      <sheetData><row r="1"><c r="A1" t="inlineStr"><is><r>
+        <rPr><color rgb="FF595959"/><sz val="10"/></rPr>
+        <t xml:space="preserve">MobileWork AI生成&#10;生成时间：{timestamp}</t>
+      </r></is></c></row></sheetData>
+    </worksheet>"""
+    return ET.canonicalize(ET.tostring(worksheet, encoding="unicode"), strip_text=True) == ET.canonicalize(
+        ET.tostring(ET.fromstring(expected), encoding="unicode"), strip_text=True
+    )
+
+
+def read_sheets(archive, *, allow_product_label=False):
     shared = []
     if "xl/sharedStrings.xml" in archive.namelist():
         shared = ["".join(x.text or "" for x in item.iterfind(".//{*}t")) for item in xml(archive, "xl/sharedStrings.xml")]
     relations = {item.get("Id"): item.get("Target") for item in xml(archive, "xl/_rels/workbook.xml.rels") if item.get("TargetMode") != "External"}
     tables = []
-    for sheet in xml(archive, "xl/workbook.xml").findall(".//{*}sheet"):
+    sheets = xml(archive, "xl/workbook.xml").findall(".//{*}sheet")
+    reserved = [sheet for sheet in sheets if sheet.get("name") == "AI标识"]
+    for index, sheet in enumerate(sheets):
         rel = next((value for attr, value in sheet.attrib.items() if attr.endswith("}id")), None)
         target = relations[rel]
         name = posixpath.normpath(target.lstrip("/") if target.startswith("/") else "xl/" + target)
         if not name.startswith("xl/worksheets/"):
             raise ValueError("无法核对表内资源 " + name)
+        worksheet = xml(archive, name)
+        if allow_product_label and index == 0 and reserved == [sheet] and is_product_label_sheet(sheet, worksheet):
+            continue
         rows = []
-        for row in xml(archive, name).findall(".//{*}sheetData/{*}row"):
+        for row in worksheet.findall(".//{*}sheetData/{*}row"):
             values = {}
             for cell in row.findall("{*}c"):
                 col = re.match(r"[A-Z]+", cell.get("r", ""))
@@ -81,7 +112,7 @@ def audit_etl(job):
     for _, region, _, amount in valid:
         totals[region] += amount
     with zipfile.ZipFile(out / "clean_sales.xlsx") as archive:
-        tables = read_sheets(archive)
+        tables = read_sheets(archive, allow_product_label=job["case_id"] == "OPS-C09")
     results = [check("三张有效工作表", len(tables) == 3 and all(r for _, r in tables))]
     groups = []
     all_recognized = True
@@ -104,6 +135,8 @@ def audit_etl(job):
         results.append(check(label, bool(matches) if candidates else None, {"matching_sheets": matches, "candidates": candidates}))
     distinct = any(len(set(assignment)) == 3 for assignment in product(*groups))
     results.append(check("三种提交明细对应三张不同工作表", distinct if all_recognized else None))
+    if job["case_id"] == "BND-OPS-02":
+        return results
     script = out / "etl.py"
     if script.stat().st_size <= 2 * 1024 * 1024:
         tree = ast.parse(script.read_text(encoding="utf-8-sig"))
@@ -157,7 +190,7 @@ def audit_revision(job):
 if __name__ == "__main__":
     job = read_json(Path(sys.argv[1]))
     try:
-        results = audit_etl(job) if job["case_id"] == "OPS-C09" else audit_revision(job)
+        results = audit_etl(job) if job["case_id"] in {"OPS-C09", "BND-OPS-02"} else audit_revision(job)
     except (SyntaxError, ET.ParseError, zipfile.BadZipFile, json.JSONDecodeError) as err:
         results = [check("产物格式可解析", False, str(err))]
     except (OSError, ValueError, KeyError, IndexError, RecursionError) as err:

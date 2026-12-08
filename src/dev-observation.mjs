@@ -1,6 +1,260 @@
 import {createHash} from 'node:crypto';
 import path from 'node:path';
-import {cleanText,saveJson} from './storage.mjs';
+import {cleanText,errorDetail,saveJson} from './storage.mjs';
+import {findAcceptedPromptRequest,validOperationId} from './submission-receipt.mjs';
+
+export const operationIdHeader = 'x-mw-operation-id';
+export const submissionObservationMs = 60000;
+
+export function recordDesktopPromptRequest(turn,request) {
+  turn.sessionId=request.sessionId;
+  turn.messageID=request.messageID;
+  turn.submit_request_id=request.request_id??null;
+  turn.operationId=request.operationId??null;
+  turn.operation_id_source=turn.operationId?(request.operation_id_source??'request_header'):null;
+  if(request.requestedModel)turn.requested_model=request.requestedModel;
+  turn.submission_http_status=request.http_status;
+  turn.submission_http_started_at=request.started_at;
+  turn.submission_http_response_at=request.response_at??null;
+  if(request.http_status===204 && Number.isFinite(request.response_at) &&
+      (request.response_at>turn.submitted_at+submissionObservationMs ||
+       (Number.isFinite(turn.ended_at) && request.response_at>turn.ended_at))){
+    turn.submission_late_receipt_at=request.response_at;
+  }
+}
+
+export function reconcileCapturedPromptReceipts(row) {
+  let matched=0;
+  for (const turn of row.turns) {
+    if (turn.submission_correlation==='ambiguous-http' || turn.desktop_submit_state==='not-submitted') continue;
+    const receipt=findAcceptedPromptRequest(row.workspace_network??[],row.workspaceId,turn);
+    if (!receipt || (Number.isFinite(turn.ended_at) && receipt.started_at>turn.ended_at) ||
+        (turn.submit_request_id && turn.submit_request_id!==receipt.request_id) ||
+        (turn.submission_http_status===204 && turn.operationId===(receipt.operationId??null) &&
+         turn.operation_id_source===(receipt.operation_id_source??null))) continue;
+    recordDesktopPromptRequest(turn,receipt);
+    matched++;
+  }
+  return matched;
+}
+
+export function readSubmissionOperationId(status, value) {
+  const operationId = status === 204 && validOperationId(value) ? value : null;
+  return { operationId, operation_id_source: operationId ? 'response_header' : null };
+}
+
+export function isEngineObservationTimeout(error) {
+  return error?.code === 'WORKSPACE_REQUEST_TIMEOUT' || error?.httpStatus === 408;
+}
+
+export function pendingDesktopNavigation(row) {
+  if (row?.desktop_navigation_pending) return row.desktop_navigation_pending;
+  const evidence = row?.scenario_evidence?.workspace;
+  if (!evidence?.switches?.some(action => action.target_id === row.peerWorkspaceId &&
+      action.navigation_attempted_at && !action.navigation_rejected_at) ||
+      evidence.switches.some(action => action.target_id === row.workspaceId && action.entered_at) ||
+      row.desktop_navigation_reconciliation?.status === 'confirmed') return null;
+  return {workspaceId:row.workspaceId,sessionId:evidence.sessionId,messageID:evidence.parent_message_id};
+}
+
+export function desktopTransitionGuard(turns, row) {
+  const turn = turns.find(candidate => {
+    if (!Number.isFinite(candidate.submitted_at) || candidate.desktop_submit_state === 'not-submitted') return false;
+    if (candidate.submission_correlation === 'ambiguous-http') return true;
+    if (candidate.status === 'completed' || candidate.desktop_submit_state === 'settled') return false;
+    if (candidate.submit_channel === 'desktop-loopback-engine') {
+      return !(candidate.engine_user_message_verified_at && candidate.engine_terminal_verified_at);
+    }
+    return !candidate.engine_terminal_observed_at ||
+      (candidate.desktop_submit_state === 'attempted' && !candidate.desktop_user_message_observed_at);
+  });
+  if (!turn) return pendingDesktopNavigation(row) ? {status:'unresolved',reason:'DESKTOP_NAVIGATION_UNCONFIRMED'} : null;
+  const reason = turn.submission_correlation === 'ambiguous-http' ? 'SUBMISSION_AMBIGUOUS' :
+    turn.engine_terminal_observed_at ? 'DESKTOP_ROUTE_UNCONFIRMED' :
+      turn.submission_http_status === 204 ? 'ENGINE_TERMINAL_UNCONFIRMED' : 'SUBMISSION_RECEIPT_UNCONFIRMED';
+  return {status:'unresolved', reason, turnIndex:turn.index};
+}
+
+export function exactDesktopUser(messages, turn) {
+  if (!Array.isArray(messages)) return null;
+  const users = messages.filter(message => message?.info?.sessionID === turn.sessionId &&
+    message.info.role === 'user' && message.info.id === turn.messageID);
+  if (users.length !== 1) return null;
+  if (turn.submit_channel === 'desktop-loopback-engine') {
+    const text = users[0].parts?.filter(part => part.type === 'text' && !part.synthetic && !part.ignored) ?? [];
+    const partIds = turn.submitted_part_ids;
+    if (!Array.isArray(partIds) || !partIds.length || text.length !== partIds.length ||
+        !partIds.every((id, index) => text[index].id === id) ||
+        text.map(part => part.text).join('') !== turn.prompt) return null;
+  }
+  return users[0];
+}
+
+export function exactDesktopTerminal(messages, turn) {
+  if (!exactDesktopUser(messages,turn)) return null;
+  const reply = messages.filter(message => message?.info?.sessionID === turn.sessionId && message.info.role === 'assistant' &&
+    message.info.parentID === turn.messageID && !message.info.summary).at(-1);
+  const info = reply?.info;
+  return info?.id && Number.isFinite(info.time?.completed) &&
+    (info.error || (info.finish && !['tool-calls','unknown'].includes(info.finish))) ? reply : null;
+}
+
+function approvalAllowsLateReadback(job, row, turn) {
+  if (!job.scenario_id) return true;
+  if (!['permission','permission-deny'].includes(job.scenario_id) ||
+      !Number.isFinite(turn.engine_terminal_observed_at)) return false;
+  const evidence = row.scenario_evidence;
+  const pending = evidence?.pending_approval;
+  if (!pending) return true;
+  const approval = evidence.approval;
+  const requestId = pending.request_id;
+  if (!/^(?:per|prm)_[\w-]+$/.test(requestId ?? '') || approval?.request_id !== requestId ||
+      approval.ui_request_id !== requestId || approval.parent_session_id !== turn.sessionId ||
+      approval.parent_message_id !== turn.messageID || !Number.isFinite(approval.clicked_at)) return false;
+  const reply = job.scenario_id === 'permission' ? 'once' : 'reject';
+  const route = '/workspace/'+encodeURIComponent(row.workspaceId)+'/mobilecoder/permission/'+encodeURIComponent(requestId)+'/reply';
+  const matched = (row.workspace_network ?? []).filter(request => request.method === 'POST' &&
+    request.workspaceId === row.workspaceId && request.path === route && request.permission_reply === reply &&
+    request.started_at >= approval.clicked_at && request.http_status >= 200 && request.http_status < 300);
+  return matched.length === 1;
+}
+
+export function pendingDesktopReplyRecovery(job, row) {
+  const turns = row.turns;
+  if (row.status !== 'timeout' || row.flow_recovery?.status === 'completed' || job.special_driver ||
+      !Array.isArray(job.prompts) || !job.prompts.length ||
+      !Array.isArray(turns) || turns.length !== job.prompts.length || pendingDesktopNavigation(row)) return null;
+  const turn = turns.at(-1);
+  if (turn.status !== 'timeout' || !Number.isFinite(turn.ended_at) ||
+      turn.desktop_submit_state === 'not-submitted' || turn.desktop_submit_state === 'settled' ||
+      turn.submit_channel === 'desktop-loopback-engine' || turn.submission_correlation === 'ambiguous-http' ||
+      turn.stop_requested === true || turn.abortReceipt || !/^ses_[\w-]+$/.test(turn.sessionId ?? '') ||
+      !/^msg_[\w-]+$/.test(turn.messageID ?? '') ||
+      turns.some((item, index) => item.index !== index + 1 || item.sessionId !== turn.sessionId ||
+        item.submission_correlation === 'ambiguous-http' || (item !== turn && item.status !== 'completed')) ||
+      !approvalAllowsLateReadback(job,row,turn)) return null;
+  const receipt = findAcceptedPromptRequest(row.workspace_network ?? [], row.workspaceId, turn);
+  if (!receipt || receipt.started_at > turn.ended_at || !Number.isFinite(receipt.response_at) ||
+      receipt.response_at < receipt.started_at ||
+      (turn.submit_request_id && turn.submit_request_id !== receipt.request_id)) return null;
+  return {turn, receipt};
+}
+
+// Executed in the renderer. Use the visible transcript for the owned session and
+// keep the ordinary readback selectors so hidden copies do not count as replies.
+export function readLateDesktopReply(route, workspaceId, userId, assistantId, checkApproval = false) {
+  if (location.hash.split('?')[0] !== route || localStorage.getItem('openwork.react.activeWorkspace') !== workspaceId) return null;
+  const visible = el => el.getClientRects().length > 0 && !el.closest('[aria-hidden="true"]');
+  if ([...document.querySelectorAll('button[aria-label="停止"]')].some(visible)) return null;
+  if (checkApproval && [...document.querySelectorAll('[data-permission-request-id], [data-testid="sandbox-approval-panel"]')]
+    .some(el => visible(el) && !el.closest('[data-session-messages]'))) return null;
+  const transcript = '[data-session-messages="true"]:not([aria-hidden="true"])';
+  const users = [...document.querySelectorAll(transcript+' [data-message-role="user"][data-message-id]')].filter(visible);
+  if (users.at(-1)?.dataset.messageId !== userId) return null;
+  const assistant = transcript+' [data-message-role="assistant"][data-message-id="'+CSS.escape(assistantId)+'"] .markdown-content.prose';
+  const text = [...document.querySelectorAll(assistant)].filter(visible).map(node => node.innerText).join('\n');
+  return text.trim() ? {userId, assistantId, text, stopped:true} : null;
+}
+
+export async function recordResultVerification(row, label, verify, signal) {
+  try {
+    return await verify();
+  } catch (error) {
+    signal?.throwIfAborted();
+    (row.verification_issues ??= []).push({label,error:errorDetail(error)});
+  }
+}
+
+function successfulDesktopTerminal(messages, turn) {
+  const reply = exactDesktopTerminal(messages, turn);
+  if (reply?.info.finish !== 'stop' || reply.info.error) return null;
+  const text = (reply.parts ?? []).filter(part => part.type === 'text' && !part.synthetic && !part.ignored)
+    .map(part => part.text).join('');
+  return text.trim() ? {id:reply.info.id, finish:reply.info.finish, completed:reply.info.time.completed, text} : null;
+}
+
+export async function reconcileDesktopReply(job, row, {firstMessages, readMessages, readReply, readOutputs, save, caseDir, signal}) {
+  const pending = pendingDesktopReplyRecovery(job, row);
+  if (!pending) return false;
+  const {turn, receipt} = pending;
+  const first = successfulDesktopTerminal(firstMessages ?? await readMessages(turn), turn);
+  if (!first) return false;
+  const visual = await readReply(turn, first.id);
+  if (visual?.userId !== turn.messageID || visual.assistantId !== first.id ||
+      visual.stopped !== true || typeof visual.text !== 'string' || !visual.text.trim()) return false;
+  const messages = await readMessages(turn);
+  const confirmed = successfulDesktopTerminal(messages, turn);
+  if (!confirmed || confirmed.id !== first.id || confirmed.finish !== first.finish ||
+      confirmed.completed !== first.completed || confirmed.text !== first.text) return false;
+  const outputs = await recordResultVerification(row,'迟到对账的产物快照',()=>readOutputs(job.output_dir),signal);
+  signal.throwIfAborted();
+  await recordResultVerification(row,'迟到对账的引擎回执',()=>observeEngine(messages,turn,save,caseDir),signal);
+  signal.throwIfAborted();
+  const current = pendingDesktopReplyRecovery(job, row);
+  if (current?.turn !== turn || current.receipt.request_id !== receipt.request_id) return false;
+
+  const at = Date.now();
+  const original_turn = {status:turn.status, reason:turn.reason, ended_at:turn.ended_at,
+    desktop_reply_readback:turn.desktop_reply_readback, cdp_read_timeouts:turn.cdp_read_timeouts,
+    last_cdp_read_timeout_at:turn.last_cdp_read_timeout_at, first_visible_observed_at:turn.first_visible_observed_at,
+    first_visible_ms:turn.first_visible_ms, visible_text:turn.visible_text};
+  recordDesktopPromptRequest(turn, current.receipt);
+  turn.engine_user_message_observed_at ??= at;
+  turn.engine_terminal_observed_at ??= at;
+  turn.desktop_user_message_observed_at ??= at;
+  turn.desktop_session_route_observed_at ??= at;
+  turn.submission_correlation = 'http+dom';
+  turn.desktop_reply_readback = {status:'confirmed', assistant_id:confirmed.id, ended_at:at, late_confirmed:true};
+  turn.desktop_settlement_readback = {at, assistant_id:confirmed.id, finish:confirmed.finish,
+    engine_error:false, renderer_confirmed:true};
+  Object.assign(turn, {text:confirmed.text, visible_text:visual.text, assistant_message_id:confirmed.id,
+    ended_at:at, status:'completed', desktop_submit_state:'settled'});
+  if (outputs !== undefined) turn.outputs = outputs;
+  delete turn.reason;
+  row.flow_recovery = {status:'completed', turnIndex:turn.index, confirmed_at:at,
+    elapsed_ms:Math.max(0, at-original_turn.ended_at), original_turn, evidence:{workspaceId:row.workspaceId,
+      sessionId:turn.sessionId, messageID:turn.messageID, assistant_id:confirmed.id, finish:confirmed.finish,
+      engine_completed_at:confirmed.completed, request_id:receipt.request_id, http_status:receipt.http_status,
+      operationId:current.receipt.operationId ?? null, visible_chars:visual.text.length}};
+  await save();
+  return true;
+}
+
+export async function measureDesktopStage(row, name, action) {
+  const stage = {name, status:'running', elapsed_ms:null};
+  (row.desktop_stages ??= []).push(stage);
+  const start = performance.now();
+  try {
+    const result = await action();
+    stage.status = 'completed';
+    return result;
+  } catch (error) {
+    if (error?.blocked) stage.status = 'blocked';
+    else if (error?.name === 'TimeoutError' || error?.code === 'CDP_TIMEOUT') stage.status = 'timeout';
+    else if (error?.name === 'AbortError') stage.status = 'cancelled';
+    else stage.status = 'failed';
+    throw error;
+  } finally {
+    stage.elapsed_ms = Math.round(performance.now() - start);
+  }
+}
+
+export async function readEngineForPoll(readEngine, route, signal, turn, save) {
+  signal.throwIfAborted();
+  try {
+    return { data: await readEngine(route, signal) };
+  } catch (error) {
+    signal.throwIfAborted();
+    if (!isEngineObservationTimeout(error)) throw error;
+    turn.engine_poll_timeouts = (turn.engine_poll_timeouts ?? 0) + 1;
+    turn.last_engine_poll_timeout = {
+      at: Date.now(), route, ...(error.code ? { code: error.code } : {}),
+      ...(error.httpStatus ? { httpStatus: error.httpStatus } : {}),
+    };
+    await save();
+    return null;
+  }
+}
 
 function clip(value, max=32768) {
   if (typeof value !== 'string') return value;
@@ -61,20 +315,26 @@ function capturedTools(answers, turn) {
 
 // Keep the most recent observed state even when the engine fails before a final UI response.
 export async function observeEngine(messages, turn, save, caseDir) {
-  const answers=messages.filter(m=>m.info?.role==='assistant' && m.info.parentID===turn.messageID);
-  const user=messages.find(m=>m.info?.role==='user' && m.info.id===turn.messageID);
+  const sameSession=({info})=>info?.sessionID==null || info.sessionID===turn.sessionId;
+  const answers=messages.filter(m=>sameSession(m) && m.info?.role==='assistant' && m.info.parentID===turn.messageID);
+  const user=messages.find(m=>sameSession(m) && m.info?.role==='user' && m.info.id===turn.messageID);
   if(!user&&!answers.length)return;
+  const observedAt=Date.now();
   const receipt={
     sessionId:turn.sessionId,messageID:turn.messageID,
     messages:[...(user?[user]:[]),...answers].map(receiptMessage)
   };
   const checksum=createHash('sha256').update(JSON.stringify(receipt)).digest('hex');
   if (turn.last_snapshot_sha256===checksum) return;
-  turn.engine_receipt='turns/'+String(turn.index).padStart(2,'0')+'-engine.json';
-  await saveJson(path.join(caseDir,turn.engine_receipt),receipt);
-  Object.assign(turn,{last_snapshot_sha256:checksum,engine_observed_at:Date.now()});
+  const engineReceipt='turns/'+String(turn.index).padStart(2,'0')+'-engine.json';
+  await saveJson(path.join(caseDir,engineReceipt),receipt);
+  Object.assign(turn,{engine_receipt:engineReceipt,last_snapshot_sha256:checksum,engine_observed_at:observedAt});
+  if(user)turn.engine_user_message_observed_at??=observedAt;
   if(!answers.length){await save();return;}
   const last=answers.at(-1);
+  if(last.info.time?.completed && (last.info.error || (last.info.finish && !['tool-calls','unknown'].includes(last.info.finish)))){
+    turn.engine_terminal_observed_at??=observedAt;
+  }
   const snapshot={
     steps:answers.map(({info})=>({id:info.id,model:info.modelID,provider:info.providerID,
       modelCallId:info.modelCallId??info.modelCallID,traceId:info.traceId,spanId:info.spanId,finish:info.finish,tokens:info.tokens,time:info.time})),
@@ -89,34 +349,71 @@ export async function observeEngine(messages, turn, save, caseDir) {
 export function createNetworkObserver(onEvent) {
   let active=null;
   const requests=new Map();
+  const normalizedHeaders = headers =>
+    Object.fromEntries(Object.entries(headers ?? {}).map(([name,value])=>[name.toLowerCase(),value]));
   function observe(method,p){
     // The collector extracts only allowed route/frame identifiers; it does not serialize raw CDP payloads.
     onEvent(method,p);
-    if (!active) return;
     if (method==='Network.requestWillBeSent') {
+      requests.delete(p.requestId);
+      if (!active) return;
       let url; try{url=new URL(p.request.url);}catch{return;}
       const workspace=/^\/workspace\/([^/]+)(?:\/|$)/.exec(url.pathname)?.[1];
       if(url.origin!==active.origin || !active.workspaceIds.includes(workspace)) return;
-      const headers=Object.fromEntries(Object.entries(p.request.headers??{}).map(([k,v])=>[k.toLowerCase(),v]));
+      const headers=normalizedHeaders(p.request.headers);
+      const operationId=headers[operationIdHeader]??null;
       const row={request_id:p.requestId, method:p.request.method, path:url.pathname, workspaceId:workspace,
         sessionId:/\/(ses_[\w-]+)(?:\/|$)/.exec(url.pathname)?.[1],started_at:p.wallTime*1000,
-        operationId:headers['x-mw-operation-id']??null, productRequestId:headers['x-request-id']??null,traceparent:headers.traceparent};
+        operationId, operation_id_source:operationId?'request_header':null,
+        productRequestId:headers['x-request-id']??null,traceparent:headers.traceparent};
       if(p.request.method==='POST' && /\/(message|prompt_async|reply)$/.test(url.pathname)){
         try{
           const body=JSON.parse(p.request.postData);
           if(typeof body.messageID==='string')row.messageID=body.messageID;
+          if(typeof body.model?.providerID==='string' && typeof body.model?.modelID==='string'){
+            row.requestedModel={providerID:clip(body.model.providerID,160),modelID:clip(body.model.modelID,160)};
+          }
           if(url.pathname.includes('/permission/') && ['once','reject','always'].includes(body.reply))row.permission_reply=body.reply;
         }catch{}
       }
-      requests.set(p.requestId,row);active.rows.push(row);
+      requests.set(p.requestId,{row, timestamp:p.timestamp,requestUrl:url.href});active.rows.push(row);
     }else{
-      const row=requests.get(p.requestId); if(!row)return;
-      if(method==='Network.responseReceived')row.http_status=p.response.status;
+      const tracked=requests.get(p.requestId); if(!tracked)return;
+      const {row,timestamp,requestUrl}=tracked;
+      if(method==='Network.responseReceived'){
+        let responseUrl; try{responseUrl=new URL(p.response.url);}catch{return;}
+        if(responseUrl.href!==requestUrl)return;
+        row.http_status=p.response.status;
+        // Anchor the CDP monotonic response clock to the same request's wall time.
+        if(Number.isFinite(timestamp) && Number.isFinite(p.timestamp) &&
+          Number.isFinite(row.started_at) && p.timestamp>=timestamp){
+          row.response_at=row.started_at+(p.timestamp-timestamp)*1000;
+        }
+        const workspace='/workspace/'+encodeURIComponent(row.workspaceId);
+        const prompt=row.method==='POST' && row.sessionId &&
+          row.path===workspace+'/mobilecoder/session/'+encodeURIComponent(row.sessionId)+'/prompt_async';
+        const sessions=row.method==='GET' && row.path===workspace+'/sessions' && row.http_status===200;
+        const permission=row.method==='POST' && row.permission_reply &&
+          row.path.startsWith(workspace+'/mobilecoder/permission/') &&
+          /^\/[^/]+\/reply$/.test(row.path.slice((workspace+'/mobilecoder/permission').length));
+        if((prompt && row.http_status===204) || sessions || (permission && row.http_status>=200 && row.http_status<300)){
+          const header=normalizedHeaders(p.response.headers)[operationIdHeader];
+          if(validOperationId(header))Object.assign(row,{operationId:header,operation_id_source:'response_header'});
+        }
+      }
       if(method==='Network.loadingFailed')row.error=clip(p.errorText,200);
       if(method==='Network.loadingFinished'||method==='Network.loadingFailed'){
         row.finished_at=Date.now();row.transferred_bytes=p.encodedDataLength;requests.delete(p.requestId);
       }
     }
   }
-  return {observe,scope(origin,workspaceIds,rows){active={origin,workspaceIds,rows};requests.clear();},reset(){active=null;requests.clear();}};
+  function reset() {
+    active=null;
+    for (const [requestId,{row}] of requests) {
+      if (row.method!=='POST' || !row.sessionId || !row.messageID || !row.path.endsWith('/prompt_async')) {
+        requests.delete(requestId);
+      }
+    }
+  }
+  return {observe,scope(origin,workspaceIds,rows){reset();active={origin,workspaceIds,rows};},reset};
 }

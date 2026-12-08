@@ -2,6 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { copyFile, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { sha256File } from './hash.mjs';
+import { hasSpecialDriver } from './special-cases.mjs';
+import { recoveryCases, recoveryCaseIds } from './recovery-catalog.mjs';
+import { builtinCases, builtinCaseIds } from './builtin-catalog.mjs';
 
 export { gradeCase } from './grade.mjs';
 
@@ -10,15 +13,6 @@ const scenarios = {
 };
 const conversation = new Set(['SES-01', 'SES-02', 'FIL-01', 'FIL-02', 'FIL-03', 'FIL-21', 'OPS-C09', 'OPS-C03', 'OPS-C20']);
 const fileTasks = new Set(['FIL-01', 'FIL-02', 'FIL-03', 'FIL-21']);
-const prerequisites = {
-  'BND-SES-03': '需要受控事件源在停止和续发后释放旧轮增量并重放。',
-  'BND-OPS-02': '需要只对本题禁用 Python 并保留 Node 的受控工具环境。',
-  'INT-05': '需要测试技能安装启用、策略 revision 和产物预览驱动。',
-  'INT-01': '需要配置测试专家团并采集两个实际成员的父子会话关系。',
-  'MEM-01': '需要测试账号的自动整理回执、写回版本和新会话注入观察器。',
-  'MEM-03': '需要隔离的测试记忆存储、开关恢复和跨会话注入观察器。',
-  'MOD-07': '需要可触发压缩的模型环境，采集压缩项并对原有 14 字段账本逐项评分。'
-};
 
 // Resolve both the lexical path and any symlinks before copying a dataset input.
 async function sourceFile(root, relative, datasetRoot) {
@@ -41,18 +35,25 @@ function promptsFor(c, job) {
 }
 
 export async function prepareCases(config, runDir) {
-  const root = await realpath(config.datasetRoot);
-  const catalogBytes = await readFile(path.join(root, 'catalog.jsonl'));
-  const raw = catalogBytes.toString('utf8').replace(/^\uFEFF/, '');
+  const builtinOnly = config.caseIds?.length > 0 && config.caseIds.every(id => builtinCaseIds.has(id));
+  const root = builtinOnly ? null : await realpath(config.datasetRoot);
+  const catalogBytes = root ? await readFile(path.join(root, 'catalog.jsonl')) : null;
+  const raw = catalogBytes?.toString('utf8').replace(/^\uFEFF/, '') ?? '';
   const cases = raw.split(/\r?\n/).filter(line => line.trim()).map(line => JSON.parse(line));
   const byId = new Map(cases.map(c => [c.case_id, c]));
   if (byId.size !== cases.length) throw new Error('数据集中 case_id 重复');
   const ids = config.caseIds ?? cases.filter(c => c.group === 'mobilework-basic-15').map(c => c.case_id);
+  for (const item of builtinCases) {
+    if (byId.has(item.case_id)) throw new Error('数据集与项目内置用例的 ID 冲突 ' + item.case_id);
+    byId.set(item.case_id, item);
+  }
   if (!Array.isArray(ids) || !ids.length || new Set(ids).size !== ids.length) throw new Error('caseIds 须为非空、无重复的用例清单');
   for (const id of ids) {
     if (typeof id !== 'string' || !/^[\w-]+$/.test(id) || !byId.has(id)) throw new Error('未知或无效的用例 ID '+id);
   }
-  const catalogHash = createHash('sha256').update(catalogBytes).digest('hex');
+  const catalogHash = catalogBytes ? createHash('sha256').update(catalogBytes).digest('hex') : null;
+  const recoveryCatalogHash = createHash('sha256').update(JSON.stringify(recoveryCases)).digest('hex');
+  const builtinCatalogHash = createHash('sha256').update(JSON.stringify(builtinCases)).digest('hex');
   let pythonPath = config.pythonPath;
   if (!pythonPath && config.clientRoot && process.platform === 'win32') {
     const sidecar = path.join(config.clientRoot,'apps/desktop/resources/sidecars/python/python.exe');
@@ -65,29 +66,38 @@ export async function prepareCases(config, runDir) {
     const workspace = path.join(folder, 'workspace');
     const job = {
       case_id:id, title:c.title, run_id:randomUUID(), folder, workspace,
-      peerWorkspace:id === 'INT-04' ? path.join(folder,'workspace-B') : null,
+      peerWorkspace:['INT-04','WS-ABA-LIVE'].includes(id) ? path.join(folder,'workspace-B') : null,
       input_dir:path.join(workspace,'inputs'), output_dir:path.join(workspace,'output'),
       result_path:path.join(folder,'result.json'), scenario_id:scenarios[id] ?? null,
       permission_mode:['INT-02','INT-03'].includes(id) ? 'default' : 'full',
-      timeout_s:config.caseTimeoutSeconds ?? c.benchmark?.timeout_s ?? 180,
+      timeout_s:config.caseTimeoutSeconds ?? c.benchmark?.timeout_s ?? (hasSpecialDriver(id) ? 600 : 180),
       inputs:[], attachments:[], expected:c.expected ?? {}, trace:c.trace ?? {},
       catalog_sha256:catalogHash, pythonPath:pythonPath ?? null,
     };
+    const internal = builtinCaseIds.has(id);
+    if (internal) {
+      job.builtin_catalog_sha256 = builtinCatalogHash;
+      job.transport = c.transport;
+      if (recoveryCaseIds.includes(id)) job.recovery_catalog_sha256 = recoveryCatalogHash;
+    }
     if (!Number.isSafeInteger(job.timeout_s) || job.timeout_s <= 0 || job.timeout_s * 1000 > 2147483647) throw new Error('题目超时配置无效 '+id);
-    if (!conversation.has(id) && !scenarios[id]) job.blockedReason = prerequisites[id] ?? '本项目尚未为此用例配置前置动作和验收驱动。';
+    if (hasSpecialDriver(id)) {
+      if (c.driver === 'scenario' && (internal || c.source === 'mobilework-v1.1')) job.special_driver = id;
+      else job.blockedReason = '同名专项用例的来源或驱动与内部数据集不符。';
+    } else if (!conversation.has(id) && !scenarios[id]) job.blockedReason = '本项目尚未为此用例配置前置动作和验收驱动。';
     if (conversation.has(id) && (c.driver !== 'conversation' || c.source !== 'mobilework-v1.1')) {
       job.blockedReason = '同名用例的来源或驱动与已支持的内部对话题不符。';
     }
     await mkdir(path.dirname(folder), {recursive:true});
     await mkdir(folder); // Existing run folders must never be overwritten.
     for (const dir of [job.input_dir,job.output_dir,job.peerWorkspace].filter(Boolean)) await mkdir(dir,{recursive:true});
-    const assetRoot = path.resolve(root,c.asset_root ?? 'mobilework/');
+    const assetRoot = root && path.resolve(root,c.asset_root ?? 'mobilework/');
     const inputNames = new Set();
     for (const rel of c.external_data || c.source === 'workbuddy-official' ? [] : c.input?.files ?? []) {
       const origin = await sourceFile(assetRoot,rel,root);
       const sourceName = path.basename(origin);
       const relative = rel.includes('/inputs/') ? rel.split('/inputs/').slice(1).join('/inputs/') : sourceName;
-      const controllerOnly = !conversation.has(id) && id !== 'INT-02' && id !== 'INT-03';
+      const controllerOnly = !conversation.has(id) && !['INT-02','INT-03','BND-OPS-02'].includes(id);
       const parent = job.permission_mode === 'default' ? path.join(folder,'approval-fixture') :
         controllerOnly ? path.join(folder,'fixtures') : job.input_dir;
       const target = path.join(parent,relative);

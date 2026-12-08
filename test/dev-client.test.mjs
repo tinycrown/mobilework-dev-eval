@@ -2,15 +2,218 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {once} from 'node:events';
-import {spawn} from 'node:child_process';
+import {execFile,spawn} from 'node:child_process';
+import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import {mkdtemp,mkdir,writeFile,readFile,rm} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {runCampaign} from '../src/campaign.mjs';
-import {observeEngine} from '../src/dev-observation.mjs';
+import {createNetworkObserver,desktopTransitionGuard,observeEngine,reconcileCapturedPromptReceipts} from '../src/dev-observation.mjs';
+import {canAttachDesktop,serverApi} from '../src/dev-client.mjs';
 
 const binary=process.env.MOBILEWORK_EVAL_TEST_ELECTRON;
+test('the editor alone cannot qualify a desktop still connecting to the workspace service', () => {
+  const status={editor:true,login:false};
+  assert.equal(canAttachDesktop({...status,workspaceService:'waiting'}),false);
+  assert.equal(canAttachDesktop({...status,workspaceService:'ready'}),true);
+  assert.equal(canAttachDesktop({...status,workspaceService:'unobserved'}),true);
+  assert.equal(canAttachDesktop({...status,login:true,workspaceService:'ready'}),false);
+});
+
+test('a cold runtime can publish its lease after the editor loads', async t => {
+  const endpoint=createServer((req,res)=>{
+    assert.equal(req.headers['x-mw-registry-epoch'],'fixture:1');
+    res.end(JSON.stringify({items:[]}));
+  });
+  endpoint.listen(0,'127.0.0.1');
+  await once(endpoint,'listening');
+  t.after(()=>endpoint.close());
+  const origin='http://127.0.0.1:'+endpoint.address().port;
+  let reads=0, startupSignal;
+  const client={async send(_method,_params,{signal}){
+    startupSignal=signal;
+    const value=++reads===1 ? {running:false} : {running:true,baseUrl:origin,token:'fixture',registryEpoch:'fixture:1'};
+    return {result:{value}};
+  }};
+  const api=await serverApi(client,new AbortController().signal,650);
+  assert.equal(reads,2);
+  // A completed startup budget must not cancel subsequent business requests.
+  if(!startupSignal.aborted)await once(startupSignal,'abort');
+  assert.deepEqual(await api.request('GET','/workspaces'),{items:[]});
+});
+
+test('lease polling reports its own timeout and preserves caller cancellation', async () => {
+  const client={async send(){return {result:{value:{running:false}}};}};
+  const controller=new AbortController();
+  await assert.rejects(serverApi(client,controller.signal,20),e=>e.blocked && /租约超时/.test(e.message));
+  const pending=serverApi(client,controller.signal,5000);
+  const reason=new Error('user cancelled');
+  controller.abort(reason);
+  await assert.rejects(pending,e=>e===reason);
+});
+
+test('an opt-in Node submit preserves the authoritative 204 response receipt', async t => {
+  const operationId='op_'+'b'.repeat(64);
+  const server=createServer((req,res)=>{
+    assert.equal(req.method,'POST');
+    if(req.url==='/rejected'){
+      res.writeHead(409,{'content-type':'application/json','x-mw-operation-id':operationId});
+      res.end('{}');
+      return;
+    }
+    if(req.url==='/legacy')res.writeHead(204,{'X-MW-Operation-Id':'client-placeholder'});
+    else res.writeHead(204,{'X-MW-Operation-Id':operationId});
+    res.end();
+  }).listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(()=>server.close());
+  const client={async send(){return {result:{value:{
+    running:true,baseUrl:'http://127.0.0.1:'+server.address().port,token:'fixture',registryEpoch:'fixture:1',
+  }}};}};
+  const api=await serverApi(client,new AbortController().signal,1000);
+  assert.equal(await api.request('POST','/submit',{}),null);
+  assert.deepEqual(await api.requestPromptReceipt('/submit',{}),{
+    status:204,operationId,operation_id_source:'response_header',
+  });
+  assert.deepEqual(await api.requestPromptReceipt('/legacy',{}),{
+    status:204,operationId:null,operation_id_source:null,
+  });
+  await assert.rejects(api.requestPromptReceipt('/rejected',{}),error=>error.httpStatus===409);
+});
+
+test('CDP attaches a response operation ID only to a scoped 204 prompt POST', () => {
+  const operationId='op_'+'a'.repeat(64);
+  const origin='http://127.0.0.1:8000';
+  const route='/workspace/ws_test/mobilecoder/session/ses_one/prompt_async';
+  const url=origin+route;
+  const rows=[];
+  const observer=createNetworkObserver(()=>{});
+  observer.scope(origin,['ws_test'],rows);
+  const request=(id,{method='POST',target=url,headers={},redirectResponse}={})=>
+    observer.observe('Network.requestWillBeSent',{requestId:id,wallTime:1,timestamp:10,redirectResponse,
+      request:{method,url:target,headers,postData:'{"messageID":"msg_one","model":{"providerID":"fixture","modelID":"chat","unused":"excluded"}}'}});
+  const reply=(id,{target=url,status=204,value=operationId}={})=>
+    observer.observe('Network.responseReceived',{requestId:id,timestamp:10.125,response:{status,url:target,
+      headers:{'X-Mw-Operation-ID':value}}});
+  request('valid',{headers:{'X-MW-Operation-Id':'old'}});
+  reply('valid');
+  request('preflight',{method:'OPTIONS'});
+  reply('preflight');
+  request('rejected');
+  reply('rejected',{status:409});
+  request('legacy',{headers:{'x-mw-operation-id':'old'}});
+  reply('legacy',{value:'malformed'});
+  request('redirected');
+  request('redirected',{target:'http://127.0.0.1:8001'+route,redirectResponse:{status:307}});
+  reply('redirected',{target:'http://127.0.0.1:8001'+route});
+
+  const receipt=rows[0];
+  assert.equal(receipt.operationId,operationId);
+  assert.equal(receipt.operation_id_source,'response_header');
+  assert.equal(receipt.http_status,204);
+  assert.equal(receipt.response_at,1125);
+  assert.equal(receipt.sessionId,'ses_one');
+  assert.equal(receipt.messageID,'msg_one');
+  assert.deepEqual(receipt.requestedModel,{providerID:'fixture',modelID:'chat'});
+  assert.equal(rows[1].operationId,null);
+  assert.equal(rows[2].operationId,null);
+  assert.equal(rows[3].operationId,'old');
+  assert.equal(rows[3].operation_id_source,'request_header');
+  assert.equal(rows[4].operationId,null);
+  assert.equal(rows[4].http_status,undefined);
+});
+
+test('desktop transition waits for a settled submission and first-send route', () => {
+  const turn = {index:1, submitted_at:100, desktop_submit_state:'attempted', status:'timeout'};
+  const pending = reason => ({status:'unresolved',reason,turnIndex:1});
+  assert.equal(desktopTransitionGuard([{status:'blocked'}]),null);
+  assert.deepEqual(desktopTransitionGuard([turn]),pending('SUBMISSION_RECEIPT_UNCONFIRMED'));
+  const accepted={...turn,submission_http_status:204,stop_requested:true};
+  assert.deepEqual(desktopTransitionGuard([accepted]),pending('ENGINE_TERMINAL_UNCONFIRMED'));
+  const terminal={...accepted,engine_terminal_observed_at:200};
+  assert.deepEqual(desktopTransitionGuard([terminal]),pending('DESKTOP_ROUTE_UNCONFIRMED'));
+  assert.equal(desktopTransitionGuard([{...terminal,desktop_user_message_observed_at:190}]),null);
+  assert.deepEqual(desktopTransitionGuard([{...terminal,status:'completed',submission_correlation:'ambiguous-http'}]),pending('SUBMISSION_AMBIGUOUS'));
+  assert.equal(desktopTransitionGuard([{...turn,desktop_submit_state:'not-submitted'}]),null);
+  const direct={...accepted,submit_channel:'desktop-loopback-engine',abortReceipt:{acknowledged:true}};
+  assert.deepEqual(desktopTransitionGuard([direct]),pending('ENGINE_TERMINAL_UNCONFIRMED'));
+  assert.equal(desktopTransitionGuard([{...direct,engine_user_message_verified_at:190,engine_terminal_verified_at:200}]),null);
+  const navigation={workspaceId:'ws_one',peerWorkspaceId:'ws_two',scenario_evidence:{workspace:{
+    sessionId:'ses_one',parent_message_id:'msg_one',switches:[{target_id:'ws_two',navigation_attempted_at:180,entered_at:190}]}},
+  };
+  assert.deepEqual(desktopTransitionGuard([],navigation),{status:'unresolved',reason:'DESKTOP_NAVIGATION_UNCONFIRMED'});
+  navigation.scenario_evidence.workspace.switches.push({target_id:'ws_one',navigation_attempted_at:210,entered_at:215});
+  assert.equal(desktopTransitionGuard([],navigation),null);
+});
+
+test('approval receipts use the response header of the successful exact workspace request',()=>{
+  const observer=createNetworkObserver(()=>{});
+  const origin='http://127.0.0.1:8000', rows=[];
+  const base=origin+'/workspace/ws_test/mobilecoder/permission/per_one/reply';
+  const operationId='op_'+'b'.repeat(64);
+  observer.scope(origin,['ws_test'],rows);
+  for (const [requestId,target,status] of [
+    ['success',base,200],['directory-mismatch',base+'?directory=other',200],
+    ['rejected',base,409],['wrong-workspace',base.replace('ws_test','ws_foreign'),200],
+  ]) {
+    observer.observe('Network.requestWillBeSent',{requestId,wallTime:1,timestamp:10,
+      request:{method:'POST',url:base,headers:{},postData:'{"reply":"once"}'}});
+    observer.observe('Network.responseReceived',{requestId,timestamp:10.125,
+      response:{url:target,status,headers:{'X-MW-Operation-Id':operationId}}});
+  }
+  assert.equal(rows[0].operationId,operationId);
+  assert.equal(rows[0].operation_id_source,'response_header');
+  assert.equal(rows[0].permission_reply,'once');
+  assert.ok(rows.slice(1).every(row=>row.operationId===null));
+});
+
+test('a receipt arriving during a later case is backfilled only to the original case',()=>{
+  const observer=createNetworkObserver(()=>{});
+  const origin='http://127.0.0.1:8000';
+  const first={workspaceId:'ws_old',workspace_network:[],turns:[
+    {index:1,sessionId:'ses_old',messageID:'msg_old',submitted_at:950,ended_at:1100,status:'completed'},
+  ]};
+  const next={workspaceId:'ws_new',workspace_network:[],turns:[]};
+  const url=origin+'/workspace/ws_old/mobilecoder/session/ses_old/prompt_async';
+  observer.scope(origin,[first.workspaceId],first.workspace_network);
+  observer.observe('Network.requestWillBeSent',{requestId:'old',wallTime:1,timestamp:10,
+    request:{method:'POST',url,postData:'{"messageID":"msg_old"}'}});
+  observer.reset();
+  observer.scope(origin,[next.workspaceId],next.workspace_network);
+  const operationId='op_'+'f'.repeat(64);
+  observer.observe('Network.responseReceived',{requestId:'old',timestamp:10.5,
+    response:{url,status:204,headers:{'X-MW-Operation-Id':operationId}}});
+  assert.equal(reconcileCapturedPromptReceipts(next),0);
+  assert.equal(next.workspace_network.length,0);
+  assert.equal(reconcileCapturedPromptReceipts(first),1);
+  assert.equal(first.turns[0].operationId,operationId);
+  assert.equal(first.turns[0].submission_late_receipt_at,1500);
+  assert.equal(reconcileCapturedPromptReceipts(first),0);
+});
+
+test('a dev deadline survives garbage collection and still respects parent cancellation', async () => {
+  const moduleUrl = new URL('../src/dev-client.mjs', import.meta.url).href;
+  const script = `
+    import assert from 'node:assert/strict';
+    import {setTimeout as sleep} from 'node:timers/promises';
+    import {deadline} from ${JSON.stringify(moduleUrl)};
+    const parent = new AbortController();
+    const cancelled = deadline(30000, parent.signal);
+    parent.abort(new Error('cancelled'));
+    assert.equal(cancelled.reason, parent.signal.reason);
+
+    const pending = deadline(500, new AbortController().signal);
+    const end = Date.now() + 2000;
+    do {
+      await sleep(20);
+      globalThis.gc();
+    } while (!pending.aborted && Date.now() < end);
+    assert.equal(pending.reason?.name, 'TimeoutError');
+  `;
+  await promisify(execFile)(process.execPath, ['--expose-gc', '--input-type=module', '-e', script], {timeout:10000});
+});
+
 test('an in-flight engine error and long tool result survive in the scoped redacted receipt',async t=>{
   const dir=await mkdtemp(path.join(os.tmpdir(),'dev-eval-engine-receipt-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
@@ -32,26 +235,50 @@ test('an in-flight engine error and long tool result survive in the scoped redac
 });
 const fixtureHtml = `<!doctype html><meta charset=utf-8><title>MobileWork test fixture</title>
 <div data-testid="workspace-section-header">Synthetic workspace</div>
-<div contenteditable="true" data-lexical-editor="true" id="prompt"></div>
-<button aria-label="权限">完全访问权限</button><button aria-label="运行任务">Send</button>
-<div data-session-messages id="messages"></div>
+<div data-testid="workspace-scroll"><div id="ws_test"><div data-workspace-row-header><div data-workspace-actions>
+<button type="button" id="new-task" data-slot="tooltip-trigger">New task</button>
+<button aria-haspopup="menu" data-slot="tooltip-trigger">Workspace menu</button>
+</div></div></div></div>
+<div contenteditable="true" data-lexical-editor="true" id="prompt" style="white-space:pre-wrap"></div>
+<div data-home-guide="composer"><button aria-label="权限">完全访问权限</button><button aria-label="运行任务">Send</button></div>
+<div data-session-messages="true" id="messages"></div>
+<div data-session-messages="true" aria-hidden="true" id="hidden-messages"></div>
 <script>
 const editor=document.querySelector('#prompt');let index=0;
+editor.addEventListener('beforeinput',event=>{
+ // Preserve embedded newlines in a text node, as Lexical's controlled text insertion does.
+ if(event.inputType==='insertText' && event.data?.includes('\\n')){
+   event.preventDefault();
+   editor.append(document.createTextNode(event.data));
+ }
+});
+document.querySelector('#new-task').onclick=()=>{
+ localStorage.setItem('openwork.react.newTaskDraftWorkspace','ws_test');
+ location.hash='#/workspace/ws_test/session';
+ void fetch('/workspace/ws_test/sessions');
+};
 window.__MOBILEWORK_ELECTRON__={invokeDesktop:async name=> name==='appBuildInfo'
   ? {version:'fixture',openworkDevMode:true}
-  : {running:true,baseUrl:location.origin,ownerToken:'fixture-local',lease:{registryEpoch:'test:1',workspaces:[{id:'ws_test'}]}}};
+  : {running:true,baseUrl:location.origin,ownerToken:'fixture-local',serverInstanceId:'fixture-server',
+     identity:{accountId:'fixture-account',authSessionId:'fixture-login',identityGeneration:1},
+     lease:{registryEpoch:'test:1',workspaces:[{id:'ws_test'}]}}};
 document.querySelector('[aria-label=运行任务]').onclick=async()=>{
  const prompt=editor.innerText.trim(), n=++index, sid='ses_fixture';
  const root='#/workspace/ws_test/session';
- if(!location.hash.startsWith(root))throw Error('Wrong workspace');
- const msg=document.createElement('div');msg.dataset.messageRole='user';msg.dataset.messageId='usr_'+n;
+ if(!location.hash.startsWith(root)||localStorage.getItem('openwork.react.newTaskDraftWorkspace')!=='ws_test')throw Error('Wrong draft target');
+ const msg=document.createElement('div');msg.dataset.messageRole='user';msg.dataset.messageId='msg_'+n;
  msg.innerText=prompt;messages.appendChild(msg);editor.innerText='';
+ const wrong=msg.cloneNode(true);wrong.dataset.messageId='msg_unrelated_'+n;messages.appendChild(wrong);
+ document.querySelector('#hidden-messages').appendChild(msg.cloneNode(true));
  location.hash=root+'/'+sid;
- const response=await fetch('/workspace/ws_test/mobilecoder/session/'+sid+'/prompt_async',{
-   method:'POST',headers:{'x-mw-operation-id':'op_'+n},body:JSON.stringify({messageID:'usr_'+n,prompt})});
- const answer=await response.json();
+ const session='/workspace/ws_test/mobilecoder/session/'+sid;
+ const response=await fetch(session+'/prompt_async',{
+   method:'POST',body:JSON.stringify({messageID:'msg_'+n,prompt,model:{providerID:'fixture',modelID:'chat'}})});
+ if(response.status!==204)throw Error('Prompt not accepted');
+ const history=await (await fetch(session+'/message')).json();
+ const answer=history.find(entry=>entry.info.parentID==='msg_'+n);
  const view=document.createElement('div');view.dataset.messageRole='assistant';view.dataset.messageId='asst_'+n;
- const text=document.createElement('div');text.className='markdown-content prose';text.innerText=answer.text;
+ const text=document.createElement('div');text.className='markdown-content prose';text.innerText=answer.parts.find(p=>p.type==='text').text;
  view.appendChild(text);messages.appendChild(view);
 };
 </script>`;
@@ -73,15 +300,17 @@ test('existing hidden Electron target: register a test workspace, send two UI tu
     if(route==='/workspaces/local'){
       workspaces.push({id:'ws_test',path:data.folderPath,workspaceType:'local'});res.end('{}');return;
     }
+    if(route==='/workspace/ws_test/sessions'){res.end('[]');return;}
     if(route.endsWith('/prompt_async')){
       calls.push(data);
       const n=calls.length, text=n===1?'收到':'BOX-281';
+      if(n===2)await new Promise(resolve=>setTimeout(resolve,700));
       sessions.push({info:{role:'user',id:data.messageID,sessionID:'ses_fixture'},parts:[{type:'text',text:data.prompt}]},
         {info:{role:'assistant',id:'asst_'+n,parentID:data.messageID,sessionID:'ses_fixture',finish:'stop',modelID:'fixture',
           tokens:{input:10,output:3},time:{completed:Date.now()}},
         parts:[{type:'tool',tool:'read',id:'part_'+n,callID:'call_'+n,state:{status:'completed',input:{filePath:'fixture.txt'},output:'scoped fixture output'}},
           {type:'reasoning',text:'excluded-private-part'},{type:'text',text}]});
-      res.end(JSON.stringify({text}));return;
+      res.writeHead(204,{'X-MW-Operation-Id':'op_'+String(n).repeat(64)});res.end();return;
     }
     if(route.endsWith('/message')){res.end(JSON.stringify(sessions));return;}
     res.writeHead(404);res.end('{}');
@@ -102,7 +331,7 @@ test('existing hidden Electron target: register a test workspace, send two UI tu
   });
   const source=path.join(root,'dataset');await mkdir(source);
   const c={case_id:'SES-02',title:'Synthetic two-turn fixture',source:'mobilework-v1.1',group:'mobilework-basic-15',driver:'conversation',
-    asset_root:'mobilework/',input:{files:[],prompt:'测试柜编号是什么？只回编号。'},expected:{oracle:{answer:'BOX-281'}}};
+    asset_root:'mobilework/',input:{files:[],prompt:'读取编号：\n第一行\n\n再读两行\n第四行\n测试柜编号是什么？只回编号。'},expected:{oracle:{answer:'BOX-281'}}};
   await writeFile(path.join(source,'catalog.jsonl'),JSON.stringify(c)+'\n');
   const keep=process.env.MW_DEV_EVAL_KEEP_DEMO==='1';
   const outputDir=keep?fileURLToPath(new URL('../runs/demo-synthetic-electron',import.meta.url)):path.join(root,'out');
@@ -112,20 +341,29 @@ test('existing hidden Electron target: register a test workspace, send two UI tu
   const result=await runCampaign(config,{signal:AbortSignal.timeout(19000),log:text=>{logs.push(text);if(process.env.MW_FIXTURE_DEBUG)console.log(text);}});
   const row=JSON.parse(await readFile(path.join(result.dir,'cases/SES-02/result.json'),'utf8'));
   assert.equal(row.status,'completed',JSON.stringify({logs,reason:row.reason,target:result.state.target}));
+  assert.equal(row.renderer_workspace.ready,true);
   assert.equal(result.state.target.build.version,'fixture');
   assert.equal(calls.length,2);
+  assert.equal(row.turns[1].draft_check.observed_line_breaks,5);
+  assert.equal(row.turns[1].draft_check.matches,true);
+  assert.equal(calls[1].prompt,c.input.prompt);
   assert.equal(row.turns[1].visible_text,'BOX-281');
-  assert.equal(row.turns[1].operationId,'op_2');
-  assert.equal(row.turns[1].tools[0].owner_messageID,'usr_2');
+  assert.equal(row.turns[1].operationId,'op_'+'2'.repeat(64));
+  assert.equal(row.turns[1].operation_id_source,'response_header');
+  assert.deepEqual(row.turns[1].requested_model,{providerID:'fixture',modelID:'chat'});
+  const acceptanceStages=row.desktop_stages.filter(stage=>stage.name==='http-acceptance');
+  assert.deepEqual(acceptanceStages.map(stage=>stage.status),['completed','completed']);
+  assert.ok(acceptanceStages[1].elapsed_ms>=600);
+  assert.equal(row.turns[1].tools[0].owner_messageID,'msg_2');
   assert.equal(row.turns[1].tools[0].input.filePath,'fixture.txt');
   assert.equal(row.turns[1].tools[0].output,'scoped fixture output');
   const receipt=await readFile(path.join(result.dir,'cases/SES-02',row.turns[1].engine_receipt),'utf8');
   assert.match(receipt,/scoped fixture output/);
-  assert.doesNotMatch(receipt,/excluded-private-part|usr_1|asst_1/);
+  assert.doesNotMatch(receipt,/excluded-private-part|msg_1|asst_1/);
   assert.equal(workspaces[0].path,row.workspace);
   assert.ok(!JSON.stringify(row).includes('fixture-local'));
   const events=await readFile(path.join(result.dir,'events.ndjson'),'utf8');
-  assert.match(events,/op_2/);assert.doesNotMatch(events,/fixture-local/);
+  assert.ok(events.includes('op_'+'2'.repeat(64)));assert.doesNotMatch(events,/fixture-local/);
   assert.match(await readFile(path.join(result.dir,'报告.md'),'utf8'),/SES-02/);
   if(keep){
     const note='采集演示：专用隐藏 Electron 测试窗口与受控本地模型回执。此记录用于验证自动化项目，不计入 MobileWork 产品成绩。';

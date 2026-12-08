@@ -31,5 +31,6 @@ export function saveJson(file, data) {
 }
 
 export function errorDetail(error) {
-  return { type: error?.name || 'Error', message: cleanText(error?.message ?? error), ...(error?.code ? {code: error.code} : {}) };
+  return { type: error?.name || 'Error', message: cleanText(error?.message ?? error),
+    ...(error?.code ? {code: error.code} : {}), ...(error?.connectionPhase ? {connectionPhase: error.connectionPhase} : {}) };
 }

@@ -1,16 +1,25 @@
 import path from 'node:path';
 import { mkdir, mkdtemp } from 'node:fs/promises';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { prepareCases, gradeCase } from './cases.mjs';
 import { createCollector } from './collector.mjs';
-import { inspectProduct, catalogHash, compareBuild } from './product.mjs';
+import { inspectProduct, compareBuild } from './product.mjs';
 import { lockClient } from './lock.mjs';
+import { isCdpUnavailable } from './lib-cdp.mjs';
 import { errorDetail, saveJson } from './storage.mjs';
 import { writeReport } from './report.mjs';
+import { passesStrictCase } from './grade.mjs';
+import { runSpecialCase } from './special-cases.mjs';
+import { desktopTransitionGuard, pendingDesktopNavigation, pendingDesktopReplyRecovery, reconcileCapturedPromptReceipts } from './dev-observation.mjs';
+
+const usesDesktop = job => !job.special_driver || job.transport === 'desktop' ||
+  (job.transport == null && !['BND-SES-03','BND-OPS-02','MEM-01','MEM-03','MOD-07'].includes(job.case_id));
 
 function initialRow(job) {
   return { case_id:job.case_id, title:job.title, run_id:job.run_id, status:job.blockedReason ? 'blocked' : 'planned',
     blockedReason:job.blockedReason ?? null, scenario:job.scenario_id, permission_mode:job.permission_mode,
-    workspace:job.workspace, output_dir:job.output_dir, prompts:job.prompts, turns:[] };
+    workspace:job.workspace, output_dir:job.output_dir, prompts:job.prompts, turns:[], transport:job.transport ?? null };
 }
 
 function enrichTurns(job, row) {
@@ -26,50 +35,187 @@ async function grade(job,row) {
   catch (error) { row.grading = {business:'unverified',evidence:'partial',checks:[],missing:['评分器异常'],error:errorDetail(error)}; }
 }
 
-export async function runCampaign(config, {mode='run', signal=new AbortController().signal, log=console.log, connect}={}) {
+function desktopFlowConfirmed(job,row) {
+  return !job.special_driver && job.prompts.length>0 && row.turns.length===job.prompts.length &&
+    row.turns.every(turn=>turn.status==='completed' && turn.desktop_reply_readback?.status==='confirmed') &&
+    !pendingDesktopNavigation(row);
+}
+
+export async function runCampaign(config, {mode='run', signal=new AbortController().signal, log=console.log,
+  connect, baseline, strict=false, lateRecoveryTimeoutMs=180_000, lateRecoveryPollMs=2_000}={}) {
   await mkdir(config.outputDir,{recursive:true});
   const stamp = new Date().toISOString().replace(/[:.]/g,'-');
   const runDir = await mkdtemp(path.join(config.outputDir,stamp+'-'));
   log('本次记录 ' + runDir);
   const state = { runId:path.basename(runDir), mode, status:'checking', started_at:Date.now(), endpoint:config.cdpUrl,
-    dataset:config.datasetRoot, selected:config.caseIds, output:runDir };
+    dataset:config.datasetRoot, selected:config.caseIds, output:runDir, platform:process.platform+'-'+process.arch,
+    exitGate:strict?'strict':'workflow' };
   const rows = [];
-  let jobs = [], client, collector, release;
-  await writeReport(runDir,state,rows);
+  const persistReport = () => writeReport(runDir,state,rows,{plan:config.validationPlan,baseline});
+  let jobs = [], client, collector, release, finalReport;
+  async function closeDesktop() {
+    const closing = client;
+    client = undefined;
+    try { await closing?.close(); } catch (error) { state.disconnectError = errorDetail(error); }
+  }
+  await persistReport();
   try {
-    state.product = await inspectProduct(config);
+    state.product = await inspectProduct(config,{live:mode!=='plan',signal});
     if (mode !== 'probe') {
-      state.dataset_sha256 = await catalogHash(config.datasetRoot);
-      jobs = await prepareCases(config,runDir);
+      if (!config.validationPlan || config.caseIds.length) jobs = await prepareCases(config,runDir);
+      state.dataset_sha256 = jobs.find(job=>job.catalog_sha256)?.catalog_sha256 ?? null;
+      state.recovery_catalog_sha256 = jobs.find(job=>job.recovery_catalog_sha256)?.recovery_catalog_sha256 ?? null;
+      state.builtin_catalog_sha256 = jobs.find(job=>job.builtin_catalog_sha256)?.builtin_catalog_sha256 ?? null;
       for (const job of jobs) {
         const row = initialRow(job);
         rows.push(row);
         if (row.blockedReason) await grade(job,row);
         await saveJson(job.result_path,row);
       }
-      await writeReport(runDir,state,rows);
+      await persistReport();
     }
     if (mode === 'plan') state.status='planned';
+    else if (config.validationPlan && !jobs.length) {
+      state.status='blocked';
+      state.error={message:'当前执行范围没有可运行用例，详见未运行的链路检查点。'};
+    }
     else if (mode==='run' && rows.length && rows.every(row=>row.blockedReason)) {
       state.status='blocked';
       state.error={message:'所选用例均缺少专项驱动，详见逐题记录。'};
     } else {
-      release = await lockClient(config.cdpUrl);
       const logFiles=[...new Set([...state.product.traceFiles,...config.logFiles])];
-      collector=createCollector(runDir,{logFiles});
-      const connectDev=connect ?? (await import('./dev-client.mjs')).connectDev;
-      log('正在连接现有 dev 客户端 ' + config.cdpUrl);
-      client=await connectDev({...config,runDir}, {signal,onEvent:(method,params)=>collector.onEvent(method,params)});
-      state.target=client.targetInfo;
-      state.buildVerification=compareBuild(state.product,state.target?.build);
-      if (Object.values(state.buildVerification).includes(false)) throw Error('当前 dev 窗口报告的版本或提交与 clientRoot 不一致');
+      collector=createCollector(runDir,{logFiles,productTraceFiles:state.product.traceFiles});
+      let permanentDesktopError, lastConnectError, originalDesktop;
+      async function getDesktop(attachSignal=signal) {
+        attachSignal.throwIfAborted();
+        if (permanentDesktopError) throw permanentDesktopError;
+        if (client?.healthy === false) await closeDesktop();
+        if (client) return client;
+        try {
+          release ??= await lockClient(config.cdpUrl);
+          attachSignal.throwIfAborted();
+          const connectDev=connect ?? (await import('./dev-client.mjs')).connectDev;
+          log('正在连接现有 dev 客户端 ' + config.cdpUrl);
+          client=await connectDev({...config,runDir}, {signal,attachSignal,onEvent:(method,params)=>collector.onEvent(method,params)});
+          attachSignal.throwIfAborted();
+          if (client.healthy === false) throw Object.assign(Error('CDP 连接已断开'), {code:'CDP_CONNECTION_LOST'});
+          const target = client.targetInfo;
+          state.buildVerification = compareBuild(state.product, target?.build);
+          if (Object.values(state.buildVerification).includes(false)) {
+            if (!originalDesktop) state.target = target;
+            throw Error('当前 dev 窗口报告的版本或提交与 clientRoot 不一致');
+          }
+          const binding = client.connectionBinding;
+          // A replacement must belong to the same inspected window, login and service.
+          // Keep the binding in memory because it includes account and login identifiers.
+          if (originalDesktop && (!originalDesktop.binding ||
+            !isDeepStrictEqual(binding, originalDesktop.binding) ||
+            target?.rendererBundle !== originalDesktop.rendererBundle ||
+            !isDeepStrictEqual(target?.build, originalDesktop.build))) {
+            throw Object.assign(Error('重新连接时无法确认原测试窗口的版本、登录身份或工作区服务'), {
+              code:'DESKTOP_TARGET_CHANGED',
+            });
+          }
+          originalDesktop ??= {
+            binding: Array.isArray(binding) && binding.length && binding.every(value => value != null && value !== '')
+              ? [...binding] : null,
+            build: target?.build && { ...target.build },
+            rendererBundle: target?.rendererBundle,
+          };
+          state.target = target;
+          lastConnectError = undefined;
+          return client;
+        } catch (error) {
+          if (!originalDesktop && error.targetInfo) state.target = error.targetInfo;
+          if (attachSignal.aborted) {
+            await closeDesktop();
+            attachSignal.throwIfAborted();
+          }
+          lastConnectError = Object.assign(error, {blocked:true});
+          if (!isCdpUnavailable(error) && !['CDP_CONNECT_TIMEOUT','WORKSPACE_RENDERER_NOT_READY'].includes(error.code)) {
+            permanentDesktopError = lastConnectError;
+          }
+          await closeDesktop();
+          throw lastConnectError;
+        }
+      }
+      if (mode==='probe') await getDesktop();
+      let pendingDesktop;
+      async function recheckDesktop(scope,{reconnect=true}={}) {
+        if (!pendingDesktop) return;
+        const {job,row,save}=pendingDesktop;
+        try {
+          const desktop=reconnect ? await getDesktop(scope) : client;
+          if (desktop?.healthy===false) return;
+          if (!await desktop?.reconcileTransition?.(job,row,{signal:scope,save})) return;
+          signal.throwIfAborted();
+          row.desktop_transition_guard={...row.desktop_transition_guard,status:'resolved',confirmed_at:Date.now()};
+          if (row.status==='timeout' && row.flow_recovery?.status==='completed' &&
+              desktopFlowConfirmed(job,row)) {
+            row.flow_recovery.original_case={status:row.status,ended_at:row.ended_at,error:row.error,reason:row.reason};
+            row.status='completed';
+            row.ended_at=row.flow_recovery.confirmed_at??Date.now();
+            delete row.error;
+            delete row.reason;
+          }
+          await grade(job,row);
+          await save();
+          delete state.desktopTransitionGuard;
+          delete state.error;
+          pendingDesktop=undefined;
+          log('['+job.case_id+'] 已通过只读核对确认原桌面状态');
+        } catch (error) {
+          if (error.code==='DESKTOP_TARGET_CHANGED') {
+            permanentDesktopError=Object.assign(error,{blocked:true});
+            await closeDesktop();
+          } else if (client?.healthy===false || isCdpUnavailable(error)) await closeDesktop();
+          row.desktop_transition_guard.last_recheck_error=errorDetail(error);
+          await save();
+          signal.throwIfAborted();
+        }
+      }
+      async function checkDesktopBeforeTransition({reconnect=true}={}) {
+        if (!pendingDesktop) return;
+        const { job, row }=pendingDesktop;
+        if (!pendingDesktopReplyRecovery(job,row)) {
+          await recheckDesktop(AbortSignal.any([signal,AbortSignal.timeout(reconnect?6000:4000)]),{reconnect});
+          if (!pendingDesktop || !pendingDesktopReplyRecovery(job,row)) return;
+        }
+        if (pendingDesktop.lateRecoveryAttempted || permanentDesktopError || lateRecoveryTimeoutMs<=0) return;
+        pendingDesktop.lateRecoveryAttempted=true;
+        const deadline=AbortSignal.timeout(lateRecoveryTimeoutMs);
+        const recovery=AbortSignal.any([signal,deadline]);
+        log('['+job.case_id+'] 已受理的尾轮超时，正在核对原请求的引擎和桌面终态');
+        while (!recovery.aborted) {
+          await recheckDesktop(AbortSignal.any([recovery,AbortSignal.timeout(6000)]));
+          signal.throwIfAborted();
+          if (!pendingDesktop || permanentDesktopError || recovery.aborted) break;
+          try { await sleep(lateRecoveryPollMs,undefined,{signal:recovery}); }
+          catch (error) { signal.throwIfAborted(); if (!deadline.aborted) throw error; }
+        }
+      }
       state.status=mode==='probe'?'ready':'running';
-      await writeReport(runDir,state,rows);
+      await persistReport();
       if(mode==='run') {
         for(const [i,job] of jobs.entries()) {
           signal.throwIfAborted();
           const row=rows[i];
           if (job.blockedReason) { log('['+job.case_id+'] 受阻：'+job.blockedReason); continue; }
+          if (state.desktopTransitionGuard && usesDesktop(job)) {
+            await checkDesktopBeforeTransition();
+          }
+          if (state.desktopTransitionGuard && usesDesktop(job)) {
+            const {blockingCaseId,reason}=state.desktopTransitionGuard;
+            row.status='blocked';
+            row.desktop_transition_guard={status:'blocked',blockingCaseId,reason};
+            row.error=state.error;
+            row.blockedReason=row.reason=state.error.message;
+            await grade(job,row);
+            await saveJson(job.result_path,row);
+            await persistReport();
+            log('['+job.case_id+'] 受阻：'+row.reason);
+            continue;
+          }
           row.status='running'; row.started_at=Date.now();
           collector.setCase(job.case_id);
           const save=async () => {
@@ -78,30 +224,66 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
             await saveJson(job.result_path,row);
           };
           await save();
-          await writeReport(runDir,state,rows);
+          await persistReport();
           log('['+job.case_id+'] '+job.title);
           const timeout = AbortSignal.timeout(Math.ceil(job.timeout_s*1000));
           const scope=AbortSignal.any([signal,timeout]);
           try {
-            await client.run(job,row,{signal:scope,save});
-            scope.throwIfAborted();
-            row.status='completed';
+            if (job.special_driver) {
+              await runSpecialCase(job,row,{signal:scope,save,config:{...config,runDir},product:state.product,
+                getDesktop:()=>getDesktop(scope)});
+            } else {
+              const desktop=await getDesktop(scope);
+              await desktop.run(job,row,{signal:scope,save});
+            }
+            if (scope.aborted && desktopFlowConfirmed(job,row)) signal.throwIfAborted();
+            else scope.throwIfAborted();
+            if (row.status==='running') row.status='completed';
           } catch (error) {
-            row.status=signal.aborted?'cancelled':timeout.aborted || error.name==='TimeoutError'?'timeout':error.blocked?'blocked':'failed';
+            if (error.code === 'DESKTOP_TARGET_CHANGED') {
+              permanentDesktopError = Object.assign(error, {blocked:true});
+              await closeDesktop();
+            } else if (client?.healthy === false || isCdpUnavailable(error)) {
+              // A case that already submitted may still be running. Reconnect only for the next case.
+              await closeDesktop();
+            }
+            row.status=signal.aborted?'cancelled':timeout.aborted?'timeout':
+              error.status==='precondition-unmet'?'precondition-unmet':
+                error.blocked||error.status==='blocked'?'blocked':error.name==='TimeoutError'?'timeout':'failed';
             row.error=errorDetail(error);row.reason=row.error.message;
             const turn=row.turns.at(-1);
             if(turn?.status==='running'){turn.status=row.status;turn.ended_at=Date.now();turn.reason=row.reason;}
           } finally {
+            const pendingReply=pendingDesktopReplyRecovery(job,row);
+            const guard=row.desktop_transition_guard ?? (usesDesktop(job) ? desktopTransitionGuard(row.turns,row) : null)
+              ?? (pendingReply ? {status:'unresolved',reason:'DESKTOP_REPLY_READBACK_UNCONFIRMED',
+                turnIndex:pendingReply.turn.index} : null);
+            if (guard?.status==='unresolved') {
+              row.desktop_transition_guard=guard;
+              pendingDesktop={job,row,save};
+              state.desktopTransitionGuard={status:'unresolved',blockingCaseId:job.case_id,
+                reason:guard.reason};
+              state.error={
+                type:'Error',
+                code:'DESKTOP_PRIOR_SUBMISSION_UNRESOLVED',
+                message:'用例 '+job.case_id+' 的桌面提交状态尚未确认，已暂停依赖该桌面会话的后续用例。',
+              };
+            }
             row.ended_at=Date.now();
             await grade(job,row);
             await save();
             collector.setCase(null);
-            await writeReport(runDir,state,rows);
+            await persistReport();
           }
           log('['+job.case_id+'] '+row.status+' / '+row.grading.business+' / '+row.grading.evidence);
         }
         signal.throwIfAborted();
-        state.status='completed';
+        if (pendingDesktop) await checkDesktopBeforeTransition({reconnect:false});
+        state.status=state.desktopTransitionGuard || rows.every(r=>['blocked','precondition-unmet'].includes(r.status))
+          ? 'blocked' : 'completed';
+        if (state.status==='blocked' && !state.desktopTransitionGuard && (permanentDesktopError || lastConnectError)) {
+          state.error=errorDetail(permanentDesktopError ?? lastConnectError);
+        }
       }
     }
   } catch (error) {
@@ -116,22 +298,41 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
       await saveJson(jobs[i].result_path,row);
     }
   } finally {
-    try { await client?.close(); } catch(error) {state.disconnectError=errorDetail(error);}
+    await closeDesktop();
     try {
       if (collector) {
         state.capture=await collector.close();
         if (state.capture.writeErrors || state.capture.observerErrors) {
           state.captureError={message:'采集异常：写入错误 '+state.capture.writeErrors+' 次，事件解析错误 '+state.capture.observerErrors+' 次。'};
         }
+        for (const [index, job] of jobs.entries()) {
+          const row = rows[index];
+          const lateReceipts=reconcileCapturedPromptReceipts(row);
+          const traces=collector.reconcileDesktopTraces(job,row);
+          if (!lateReceipts && !traces) continue;
+          if (job.case_id==='FLOW-SESSION-E2E') {
+            await (await import('./full-chain.mjs')).updateDesktopEvidenceChecks(job,row);
+          }
+          await grade(job,row);
+          await saveJson(job.result_path,row);
+          log('['+job.case_id+'] 原轮回执与后台链路核对后证据 '+row.grading.evidence);
+        }
       }
     } catch(error) {state.captureError=errorDetail(error);}
     try { await release?.(); } finally {
       state.ended_at=Date.now();
-      await writeReport(runDir,state,rows);
+      finalReport = await persistReport();
     }
   }
   log('报告 '+path.join(runDir,'报告.md'));
-  const accepted=state.status==='ready' || state.status==='planned' || (state.status==='completed' &&
-    rows.every(r=>r.status==='completed' && r.grading?.business==='passed' && r.grading?.evidence==='complete'));
-  return {dir:runDir,state,rows,exitCode:accepted && !state.captureError ? 0 : 2};
+  const {validation,comparison} = finalReport;
+  const standalone = config.validationPlan ? new Set(config.validationPlan.standaloneCaseIds ?? []) : null;
+  const casesToGate = standalone ? rows.filter(row=>standalone.has(row.case_id)) : rows;
+  const workflowCompleted=state.status==='completed' && rows.every(row=>row.status==='completed');
+  const strictlyAccepted=(!validation || validation.scopeStatus==='passed') && casesToGate.every(passesStrictCase);
+  const accepted=(state.status==='ready' || state.status==='planned' ||
+    (workflowCompleted && (!strict || strictlyAccepted))) &&
+    (!strict || !state.captureError) && (!comparison || comparison.comparable);
+  return {dir:runDir,state,rows,validation,comparison,
+    exitCode:accepted ? 0 : 2};
 }

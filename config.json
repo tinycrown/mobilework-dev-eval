@@ -20,7 +20,19 @@
     "MEM-03",
     "OPS-C03",
     "MOD-07",
-    "OPS-C20"
+    "OPS-C20",
+    "SES-STOP-MATRIX",
+    "SES-LEASE-RESTART",
+    "SES-SSE-LOCAL",
+    "MEM-FIRST-REQUEST",
+    "MEM-ACCOUNT-ISOLATION",
+    "FILE-RETRY-PARTIAL",
+    "FILE-OUTBOX-COLLISION",
+    "FILE-DELIVERY-HTTP",
+    "WS-ABA-LIVE",
+    "SES-RELOAD-LIVE",
+    "SES-SSE-LIVE",
+    "FILE-DESKTOP-E2E"
   ],
   "logFiles": []
 }

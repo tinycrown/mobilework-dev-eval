@@ -1,9 +1,11 @@
 import path from 'node:path';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { sha256File } from './hash.mjs';
+import { findAcceptedPromptRequest, findPromptReceipt, findRoundReceipts, submissionReceiptLabel, validOperationId } from './submission-receipt.mjs';
 
 const exec = promisify(execFile);
 const officeAudit = fileURLToPath(new URL('./office_audit.py',import.meta.url));
@@ -11,6 +13,13 @@ const decimal = s => typeof s === 'string' && /^\d+(?:\.\d+)?$/.test(s)
   ? s.replace(/(\.\d*?)0+$/,'$1').replace(/\.$/,'') : null;
 const check = (label, result, detail) => ({label,status: result == null ? 'unverified' : result ? 'passed' : 'failed',detail});
 const filename = p => path.basename(p).toLowerCase();
+const sessions = new Set(['SES-01','SES-02']);
+const singleAttachments = new Set(['FIL-01','FIL-02','FIL-03']);
+
+export function passesStrictCase(row) {
+  return row.status==='completed' && row.grading?.business==='passed' &&
+    row.grading.evidence==='complete' && !row.grading.manualReview?.some(item=>item.status==='pending');
+}
 
 async function safeOutput(job, name) {
   if (!name || path.basename(name) !== name) throw new Error('无效输出文件名');
@@ -26,8 +35,12 @@ async function jsonFile(file) {
 
 function checkApproval(job, row, turn) {
   const a = row.scenario_evidence?.approval;
-  if (!a?.request_id || !a.read?.callID || !a.read?.messageID || !a.http_reply || !a.child_session_id) return [check('审批请求、子调用和按钮回执',null)];
   const allow = job.case_id === 'INT-02';
+  if (!a?.request_id || !a.read?.callID || !a.read?.messageID || !a.http_reply || !a.child_session_id) {
+    const checks=[check('审批请求、子调用和按钮回执',null)];
+    if (!allow && turn.visible_text?.includes('PERM-7653')) checks.push(check('拒绝用例的可见回复不应返回夹具记录码',false));
+    return checks;
+  }
   const r = a.http_reply;
   const joined = (a.final_reads ?? []).find(x => x.callID === a.read.callID && x.messageID === a.read.messageID);
   return [
@@ -58,17 +71,16 @@ function readInput(tool) {
   if (!input || typeof input !== 'object') return [];
   return Object.entries(input).filter(([key,val]) => /path|file|uri/i.test(key) && typeof val === 'string').map(([,val])=>val);
 }
-function simpleAttachmentChecks(job,row,turn) {
+function simpleAttachmentChecks(job,row,turn,{engine=false}={}) {
   const name = filename(job.attachments[0]);
   const draft = row.scenario_evidence?.in_draft;
   const reads = (turn.tools ?? []).filter(t => t.callId && readInput(t).some(p => filename(p) === name));
   const oracle = job.expected.oracle;
-  const checks = [
-    check('本题单一附件出现在草稿', Array.isArray(draft) ? isDeepStrictEqual(draft.map(filename), [name]) : null),
-    check('本轮工具实际读取 '+name, reads.length > 0 || null),
-  ];
+  const checks = [check('本轮工具实际读取 '+name, reads.length > 0 || null)];
+  if (!engine) checks.unshift(check('本题单一附件出现在草稿',
+    Array.isArray(draft) ? isDeepStrictEqual(draft.map(filename), [name]) : null));
   // Accept complete, unambiguous answer forms; leave paraphrases for review.
-  const plain = String(turn.visible_text ?? '').replace(/[\x60*_]/g,'').trim();
+  const plain = String((engine ? turn.text : turn.visible_text) ?? '').replace(/[\x60*_]/g,'').trim();
   const parts = plain.split(/[\n;；。]+/).map(s => s.trim().replace(/^[-•]\s*/,'')).filter(Boolean);
   if (job.case_id === 'FIL-01') {
     const fields = parts.flatMap(s => s.split(/\s*[,，、]\s*/));
@@ -97,16 +109,28 @@ function simpleAttachmentChecks(job,row,turn) {
   return checks;
 }
 
-function checkFiles(job,row,turn) {
+function checkFiles(job,row,turn,{engine=false}={}) {
   const draft = row.scenario_evidence?.in_draft;
   const names=job.attachments.map(filename);
-  const checks=[check('同一草稿的三个附件',Array.isArray(draft) ? isDeepStrictEqual(draft.map(filename).sort(),[...names].sort()) : null)];
-  const text = turn.visible_text ?? '';
+  const checks=engine ? [] : [check('同一草稿的三个附件',
+    Array.isArray(draft) ? isDeepStrictEqual(draft.map(filename).sort(),[...names].sort()) : null)];
+  const text = (engine ? turn.text : turn.visible_text) ?? '';
   const values=[/MW-TEST-021/,/(?<![\d.])100(?:\.0+)?(?![\d.])/,/黎明/];
+  const oracle=job.expected.oracle;
+  const literal=value=>typeof value==='string' && value.length ?
+    new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')) : null;
+  const engineValues=engine ? {
+    'work-order.txt':literal(oracle?.order),
+    'orders.csv':Number.isSafeInteger(oracle?.total) ?
+      new RegExp('(?<![\\d.])'+oracle.total+'(?:\\.0+)?(?![\\d.])') : null,
+    'delivery.docx':literal(oracle?.owner),
+  } : null;
   const mentions=[...text.matchAll(/work-order\.txt|orders\.csv|delivery\.docx/ig)];
   names.forEach((name,i) => {
     const snippets=mentions.flatMap((m,idx)=>m[0].toLowerCase()===name ? [text.slice(m.index,mentions[idx+1]?.index ?? text.length)] : []);
-    checks.push(check(name+' 的值',values[i].test(text) ? snippets.some(s=>values[i].test(s)) || null : false));
+    const pattern=engine ? engineValues[name] : values[i];
+    const matched=pattern ? (pattern.test(text) ? snippets.some(s=>pattern.test(s)) || null : false) : null;
+    checks.push(check(name+' 的值',matched));
     const read=(turn.tools ?? []).some(tool=>readInput(tool).some(p=>path.win32.basename(p.replaceAll('/','\\')).toLowerCase()===name));
     checks.push(check(name+' 的本轮实际读取',read || null));
   });
@@ -131,15 +155,30 @@ async function officeChecks(job) {
     }
   }
 }
-async function checkOps(job,turns) {
+async function checkOps(job,turns,artifactScope) {
   const checks=[];
   const files = new Map();
   for(const name of job.expected.files ?? []) {
     try {
       const {file,stat}=await safeOutput(job,name);
+      if (artifactScope) {
+        const {source,turn}=artifactScope;
+        const captured=source==='engine-terminal-snapshot' && turn.outputs.find(output=>output.name===name);
+        const verified=captured ? captured.bytes===stat.size && captured.sha256===await sha256File(file)
+          : source==='historical-audit' && stat.mtimeMs>=turn.submitted_at && stat.mtimeMs<=turn.engine_terminal_observed_at;
+        if (!verified) {
+          checks.push(check('已生成 '+name,null,'无法将当前文件与本轮引擎终态关联'));
+          continue;
+        }
+      }
       checks.push(check('已生成 '+name,stat.size>0));
       if (stat.size) files.set(name,file);
-    } catch(e) { checks.push(check('已生成 '+name,e.code==='ENOENT' ? false : null,e.message)); }
+    } catch(e) {
+      const captured=artifactScope?.source==='engine-terminal-snapshot' &&
+        artifactScope.turn.outputs.some(output=>output.name===name);
+      const absentAtTerminal=!artifactScope || (artifactScope.source==='engine-terminal-snapshot' && !captured);
+      checks.push(check('已生成 '+name,e.code==='ENOENT' && absentAtTerminal ? false : null,e.message));
+    }
   }
   const ref = (await jsonFile(job.reference_path)).expected;
   if(job.case_id==='OPS-C09' || job.case_id==='OPS-C03') {
@@ -174,10 +213,118 @@ async function checkOps(job,turns) {
     const {size}=await lstat(files.get('处置复盘.md'));
     const count=size>12000 ? Infinity : Array.from((await readFile(files.get('处置复盘.md'),'utf8')).replace(/\s+/g,'')).length;
     checks.push(check('复盘字数不超过500',count>0 && count<=500));
-    checks.push(check('复盘结论与原始事实、未决事项逐项对应',null,'开放文本需复核'));
   }
   if(job.case_id!=='OPS-C03' && files.size===(job.expected.files??[]).length) checks.push(...await officeChecks(job));
   return checks;
+}
+
+async function verifiedEngineReceipt(job,row,turn,index) {
+  if (!turn || turn.index!==index || !row.workspaceId || row.workspace!==job.workspace ||
+      row.output_dir!==job.output_dir || !turn.sessionId || !turn.messageID || !turn.submit_request_id ||
+      turn.submission_correlation==='ambiguous-http' ||
+      turn.submission_http_status!==204 || !Number.isFinite(turn.submitted_at) ||
+      !Number.isFinite(turn.engine_terminal_observed_at) || turn.engine_terminal_observed_at<turn.submitted_at ||
+      !Number.isFinite(turn.ended_at) || turn.ended_at<turn.engine_terminal_observed_at ||
+      turn.engine_receipt!=='turns/'+String(index).padStart(2,'0')+'-engine.json' ||
+      typeof turn.last_snapshot_sha256!=='string') return null;
+  const request=findAcceptedPromptRequest(row.workspace_network ?? turn.network ?? [],row.workspaceId,turn);
+  if (!request || request.request_id!==turn.submit_request_id || !Number.isFinite(request.started_at) ||
+      request.started_at>turn.engine_terminal_observed_at) return null;
+
+  let receipt;
+  try {
+    const root=await realpath(job.folder);
+    const file=path.join(root,turn.engine_receipt);
+    if (!(await lstat(file)).isFile() || await realpath(file)!==file) return null;
+    receipt=await jsonFile(file);
+  } catch { return null; }
+  if (receipt?.sessionId!==turn.sessionId || receipt.messageID!==turn.messageID || !Array.isArray(receipt.messages) ||
+      createHash('sha256').update(JSON.stringify(receipt)).digest('hex')!==turn.last_snapshot_sha256) return null;
+  const users=receipt.messages.filter(message=>message?.role==='user' &&
+    message.sessionId===turn.sessionId && message.id===turn.messageID);
+  const replies=receipt.messages.filter(message=>message?.role==='assistant' &&
+    message.sessionId===turn.sessionId && message.parentID===turn.messageID);
+  const terminal=replies.at(-1);
+  if (users.length!==1 || !terminal?.id || terminal.id!==turn.assistant_message_id ||
+      !Number.isFinite(terminal.time?.completed) || !['stop','end_turn'].includes(terminal.finish) || terminal.error) return null;
+  const tools=replies.flatMap(reply=>(reply.parts ?? []).filter(part=>part.type==='tool' && part.callId));
+  return {user:users[0],terminal,tools};
+}
+
+function engineResult(engineChecks,engineOutputSource) {
+  const engineBusiness=engineChecks.some(item=>item.status==='failed')?'failed':
+    engineChecks.length && engineChecks.every(item=>item.status==='passed')?'passed':'unverified';
+  return {engineBusiness,engineOutputSource,engineChecks};
+}
+
+async function checkOpsEngineTerminal(job,row,turn,{rescanHistoricalOutputs}) {
+  const receipt=await verifiedEngineReceipt(job,row,turn,1);
+  if (!receipt) return null;
+  const {terminal,tools}=receipt;
+  const source=turn.engine_output_assistant_id===terminal.id && Array.isArray(turn.outputs)
+    ? 'engine-terminal-snapshot' : rescanHistoricalOutputs && turn.engine_output_assistant_id==null ? 'historical-audit' : 'unverified';
+  let engineChecks;
+  try { engineChecks=await checkOps(job,[{tools}],{source,turn}); }
+  catch (error) { engineChecks=[check('完整产物检查',null,error.message)]; }
+  return engineResult(engineChecks,source);
+}
+
+const inboxMarker = /^(?:\.\.\/)?\.mobilework\/inbox\/[^\r\n\]]+$/;
+const portablePath = value => path.posix.normalize(value.replaceAll('\\','/'));
+
+function originalAttachmentReads(job,receipt) {
+  const markers=(receipt.user.parts??[]).filter(part=>part.type==='text')
+    .map(part=>/^(?:\[附件文件:[^\r\n\]]+\])+(?=\r?\n<mobilework-attachment-policy>)/.exec(part.text??'')?.[0]??'')
+    .flatMap(header=>[...header.matchAll(/\[附件文件:([^\r\n\]]+)\]/g)].map(match=>portablePath(match[1])))
+    .filter(value=>inboxMarker.test(value) && !value.replace(/^\.\.\//,'').split('/').includes('..'));
+  const names=new Set(job.attachments.map(filename));
+  const byName=new Map();
+  for (const value of new Set(markers)) {
+    const name=path.posix.basename(value).toLowerCase();
+    if (names.has(name)) byName.set(name,byName.has(name)?null:value);
+  }
+  const claimed=[...byName.values()].filter(Boolean);
+  const samePath=(value,marker)=>{
+    const candidate=portablePath(value);
+    if (candidate===marker) return true;
+    return path.isAbsolute(value) && !marker.startsWith('../') &&
+      path.relative(path.resolve(job.workspace,marker),value)==='';
+  };
+  return receipt.tools.filter(tool=>['read','read_document'].includes(tool.name) &&
+    typeof tool.output==='string' && tool.output.trim() &&
+    readInput(tool).some(value=>claimed.some(marker=>samePath(value,marker))));
+}
+
+async function checkInputFingerprints(job) {
+  const checks=[];
+  for (const asset of job.inputs) {
+    try {checks.push(check('输入指纹 '+asset.source,(await sha256File(asset.path))===asset.sha256));}
+    catch(e) {checks.push(check('输入指纹 '+asset.source,e.code==='ENOENT' ? false : null,e.message));}
+  }
+  return checks;
+}
+
+async function checkConversationEngine(job,row,turns,inputFingerprints) {
+  if (!turns.length || turns.length!==job.prompts.length) return null;
+  const receipts=await Promise.all(turns.map((turn,index)=>verifiedEngineReceipt(job,row,turn,index+1)));
+  if (receipts.some(receipt=>!receipt)) return null;
+  const receipt=receipts.at(-1);
+  const text=(receipt.terminal.parts??[]).filter(part=>part.type==='text').map(part=>part.text??'').join('');
+  const checks=[
+    check('引擎原始轮次属于同一会话且用户消息各自独立',
+      new Set(turns.map(turn=>turn.sessionId)).size===1 && new Set(turns.map(turn=>turn.messageID)).size===turns.length),
+    ...await inputFingerprints(),
+  ];
+  if (sessions.has(job.case_id)) {
+    checks.push(check('最终引擎回复精确匹配',typeof job.expected.oracle?.answer==='string' ?
+      text.trim()===job.expected.oracle.answer : null));
+  } else {
+    const engineTurn={text,tools:originalAttachmentReads(job,receipt)};
+    const fileChecks=singleAttachments.has(job.case_id) ? simpleAttachmentChecks(job,row,engineTurn,{engine:true}) :
+      checkFiles(job,row,engineTurn,{engine:true});
+    checks.push(...fileChecks);
+  }
+  return engineResult(checks,'engine-terminal-receipt');
 }
 
 function evidenceGaps(job,row,turns) {
@@ -187,10 +334,10 @@ function evidenceGaps(job,row,turns) {
   if (turns.length !== job.prompts.length) gaps.push('预定轮数');
   for(const [i,t] of turns.entries()){
     const prefix='第 '+(i+1)+' 轮 ';
-    for(const k of ['sessionId','messageID','assistant_message_id','started_at','submitted_at','first_visible_observed_at','ended_at','operationId']){
+    for(const k of ['sessionId','messageID','assistant_message_id','started_at','submitted_at','first_visible_observed_at','ended_at']){
       if (!t[k]) gaps.push(prefix+k);
     }
-    if (!Array.isArray(t.network) || !t.network.some(n=>n.sessionId === t.sessionId && n.operationId === t.operationId && n.request_id)) gaps.push(prefix+'同操作的会话 HTTP 回执');
+    if (!findPromptReceipt(row.workspace_network ?? t.network ?? [],row.workspaceId,t)) gaps.push(prefix+'同用户消息的 HTTP 204 操作回执');
     if (!t.text || !t.visible_text) gaps.push(prefix+'引擎及窗口正文');
     if (!Array.isArray(t.tools) || t.tools.some(x=>!x.callId || !x.status)) gaps.push(prefix+'工具调用清单/终态');
     if (['SES-01','SES-02'].includes(job.case_id) && ![t.traceId,...(t.network??[]).map(n=>n.traceId),...(t.steps??[]).map(s=>s.traceId)].some(Boolean)) gaps.push(prefix+'traceId');
@@ -199,11 +346,14 @@ function evidenceGaps(job,row,turns) {
   if (['FIL-01','FIL-02','FIL-03','FIL-21'].includes(job.case_id) && !job.attachments.every(f=>turn?.tools?.some(t=>t.callId && readInput(t).some(p=>filename(p)===filename(f))))) gaps.push('逐附件标识与实际读取关联');
   if (job.case_id==='INT-02'||job.case_id==='INT-03') {
     const a=row.scenario_evidence?.approval;
-    if(!a?.request_id || !a.read?.callID || !a.child_session_id || !a.http_reply?.operationId || !a.http_reply?.request_id) gaps.push('审批申请、子调用和应答操作 ID');
+    if(!a?.request_id || !a.read?.callID || !a.child_session_id || !a.http_reply?.request_id ||
+      a.http_reply.operation_id_source!=='response_header' || !validOperationId(a.http_reply.operationId))
+      gaps.push('审批申请、子调用和应答操作 ID');
   }
   if (job.case_id==='INT-04') {
-    const ids=row.scenario_evidence?.workspace?.switches?.map(a=>a.operationId) ?? [];
-    if (ids.length!==2 || ids.some(x=>!x) || new Set(ids).size!==2) gaps.push('两次工作区切换的独立 operationId');
+    const switches=row.scenario_evidence?.workspace?.switches ?? [];
+    if (switches.length!==2 || switches.some(item=>item.operation_id_source!=='response_header' || !validOperationId(item.operationId)) ||
+      new Set(switches.map(item=>item.operationId)).size!==2) gaps.push('两次工作区切换的独立 operationId');
   }
   if (job.case_id.startsWith('OPS-')) {
     const tools=turns.flatMap(t=>t.tools??[]);
@@ -214,23 +364,58 @@ function evidenceGaps(job,row,turns) {
   return gaps;
 }
 
-export async function gradeCase(job,row) {
-  const turns=Array.isArray(row.turns)?row.turns:[];
-  const missing=evidenceGaps(job,row,turns);
-  const reported=turns.some(t=>t.submitted_at || t.sessionId);
-  const checks=[];
-  const complete=turns.length>0 && turns.length===job.prompts.length && turns.every(t=>t.status==='completed');
+async function gradeSpecial(job,row) {
+  const special=row.special;
+  const checks=Array.isArray(special?.checks)?special.checks.filter(c=>
+    typeof c?.label==='string' && ['passed','failed','unverified'].includes(c.status)):[];
+  const missing=[...(Array.isArray(special?.missing)?special.missing:[])];
+  if(!checks.length || checks.length!==special?.checks?.length) missing.push('专项验收项');
+  if(!special?.scope) missing.push('实际执行范围');
+  if(row.status!=='completed') missing.push(row.reason ?? '本题完成终态');
+  const artifacts=Array.isArray(special?.artifacts)?special.artifacts:[];
+  const root=await realpath(job.folder);
+  let files=0;
+  for(const file of artifacts) {
+    if(typeof file!=='string' || !file || path.isAbsolute(file)) {missing.push('无效证据路径');continue;}
+    const resolved=await realpath(path.resolve(root,file)).catch(()=>null);
+    const rel=resolved && path.relative(root,resolved);
+    const inside=rel && rel!=='..' && !rel.startsWith('..'+path.sep) && !path.isAbsolute(rel);
+    const stat=inside?await lstat(resolved):null;
+    if(stat?.isFile() && stat.size>0) files++;
+    else missing.push('缺少证据文件 '+file);
+  }
+  if(!files) missing.push('本次执行的原始证据文件');
+  if(checks.some(c=>c.status==='unverified')) missing.push('仍有验收项未核验');
+  const business=checks.some(c=>c.status==='failed') ? 'failed' :
+    row.status==='completed' && files>0 && special?.scope && checks.length>0 &&
+    checks.length===special.checks.length && checks.every(c=>c.status==='passed') ? 'passed' : 'unverified';
+  const outsideScope=Array.isArray(special?.outsideScope)?[...new Set(special.outsideScope)]:[];
+  return {business,evidence:files?missing.length?'partial':'complete':'missing',checks,missing:[...new Set(missing)],
+    ...(outsideScope.length?{outsideScope}:{})};
+}
+
+export async function gradeCase(job,row,{rescanHistoricalOutputs=false}={}) {
   if (row.case_id!==job.case_id || row.run_id!==job.run_id) {
     return {business:'unverified',evidence:'missing',checks:[],missing:['结果记录与用例执行编号不匹配']};
   }
+  if(job.special_driver) return gradeSpecial(job,row);
+  const turns=Array.isArray(row.turns)?row.turns:[];
+  const missing=evidenceGaps(job,row,turns);
+  const receipts=findRoundReceipts(row,job.prompts.length);
+  if(!receipts && turns.length===job.prompts.length) missing.push(submissionReceiptLabel);
+  const reported=turns.some(t=>t.submitted_at || t.sessionId);
+  const checks=[];
+  let engineGrade;
+  let assetChecks;
+  const inputFingerprints=()=>assetChecks??=checkInputFingerprints(job);
+  const complete=turns.length>0 && turns.length===job.prompts.length && turns.every(t=>t.status==='completed');
+  const manualReview=job.case_id==='OPS-C03' && complete && row.status==='completed'
+    ? [{label:'复盘结论与原始事实、未决事项逐项对应',status:'pending',artifact:'处置复盘.md'}] : [];
   if(complete) {
     const sessionIds=turns.map(t=>t.sessionId), userIds=turns.map(t=>t.messageID);
     checks.push(check('已完成预期轮次并可关联同一会话',sessionIds.every(Boolean) && userIds.every(Boolean) ?
       new Set(sessionIds).size===1 && new Set(userIds).size===turns.length : null));
-    for (const asset of job.inputs) {
-      try {checks.push(check('输入指纹 '+asset.source,(await sha256File(asset.path))===asset.sha256));}
-      catch(e) {checks.push(check('输入指纹 '+asset.source,e.code==='ENOENT' ? false : null,e.message));}
-    }
+    checks.push(...await inputFingerprints());
     const turn=turns.at(-1);
     if (['SES-01','SES-02'].includes(job.case_id)) {
       for (const key of ['text','visible_text']) checks.push(check('最终回复 '+key+' 精确匹配',turn[key]!=null ? turn[key].trim()===job.expected.oracle.answer : null));
@@ -243,9 +428,21 @@ export async function gradeCase(job,row) {
     } else checks.push(check('专项验收',null,job.blockedReason));
   } else {
     checks.push(check('完成本题前置条件和全部轮次',null,row.reason ?? job.blockedReason ?? '缺少预期终态'));
+    if (job.case_id==='OPS-C09' && job.prompts.length===1 && turns.length===1) {
+      engineGrade=await checkOpsEngineTerminal(job,row,turns[0],{rescanHistoricalOutputs});
+    }
+  }
+  if (sessions.has(job.case_id) || singleAttachments.has(job.case_id) || job.case_id==='FIL-21') {
+    engineGrade=await checkConversationEngine(job,row,turns,inputFingerprints);
+  }
+  for (const issue of row.verification_issues ?? []) {
+    checks.push(check(issue.label,null,issue.error?.message));
+    missing.push(issue.label);
   }
   if (!complete || row.status!=='completed') missing.push('本题完成终态');
   const business=checks.some(c=>c.status==='failed')?'failed':
     row.status==='completed' && checks.length && checks.every(c=>c.status==='passed')?'passed':'unverified';
-  return {business,evidence:!reported?'missing':missing.length?'partial':'complete',checks,missing};
+  return {business,evidence:!reported?'missing':missing.length?'partial':'complete',checks,
+    evidenceChecks:[check(submissionReceiptLabel,receipts?true:null)],missing,...engineGrade,
+    ...(manualReview.length ? {manualReview} : {})};
 }

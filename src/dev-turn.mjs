@@ -1,32 +1,204 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { evaluate } from "./lib-cdp.mjs";
+import { evaluate, evaluateReadOnly } from "./lib-cdp.mjs";
+import { isEngineObservationTimeout, measureDesktopStage, readEngineForPoll,
+  recordDesktopPromptRequest as recordSubmission, recordResultVerification, submissionObservationMs } from "./dev-observation.mjs";
 import { maybeApprove, verifyApproval } from "./unified-approval.mjs";
-import { switchWhileRunning, verifyWorkspaceTurn } from "./unified-workspace-active.mjs";
+import { switchWhileRunning } from "./unified-workspace-active.mjs";
+import { errorDetail } from "./storage.mjs";
 
 const input='[contenteditable="true"][data-lexical-editor="true"]';
 const fileInput='div:has(> div [data-composer-toolbar-items]) > input[type="file"][multiple]';
-function page(client,fn,...args){return evaluate(client,"("+fn.toString()+")("+args.map(v=>JSON.stringify(v)).join(",")+")",{timeoutMs:5000});}
+const activeTranscript='[data-session-messages="true"]:not([aria-hidden="true"])';
+const modelRejection='[data-error-code="MW104030002"][data-failure-identity="composerModelUnavailable"]';
+const workspacePreparationFailure='[role="alert"][aria-busy="false"]:has([role="progressbar"])';
+const desktopReplyReadbackMs=60000;
+const desktopReplyReadbackTimeout=cause=>Object.assign(Error("引擎已结束，桌面正文读回达到独立时限",{cause}),{
+  name:"TimeoutError",code:"DESKTOP_REPLY_READBACK_TIMEOUT"
+});
+function pageExpression(fn,args){
+  return "("+fn.toString()+")("+args.map(v=>JSON.stringify(v)).join(",")+")";
+}
+function routeExpression(route,fn,args){
+  return "(()=>{if(location.hash!=="+JSON.stringify(route)+")throw Error('当前窗口已离开本题会话');return "+pageExpression(fn,args)+";})()";
+}
+function page(client,fn,...args){return evaluate(client,pageExpression(fn,args),{timeoutMs:5000});}
 function inRoute(client,route,fn,...args){
-  const expression="(()=>{if(location.hash!=="+JSON.stringify(route)+")throw Error('当前窗口已离开本题会话');return ("+fn.toString()+")("+args.map(v=>JSON.stringify(v)).join(",")+");})()";
-  return evaluate(client,expression,{timeoutMs:5000});
+  return evaluate(client,routeExpression(route,fn,args),{timeoutMs:5000});
+}
+function readPage(client,signal,fn,...args){
+  return evaluateReadOnly(client,pageExpression(fn,args),{timeoutMs:5000,signal});
+}
+function readInRoute(client,signal,route,fn,...args){
+  return evaluateReadOnly(client,routeExpression(route,fn,args),{timeoutMs:5000,signal});
 }
 async function until(signal,fn,label,budget=30000){
   const end=Date.now()+budget;
   do{signal.throwIfAborted();const value=await fn();if(value)return value;await sleep(300,undefined,{signal});}while(Date.now()<end);
   throw Error(label+"，等待超时");
 }
-function labels(sel){
-  const root=document.querySelector(sel)?.parentElement?.parentElement;
-  return [...(root?.querySelectorAll("div.truncate.font-medium")??[])].filter(n=>n.getClientRects().length &&
-    n.parentElement?.parentElement?.querySelector(":scope > button[title]")).map(el=>el.textContent.trim()).sort();
+function draftAttachments(sel,record,operation){
+  const picker=document.querySelector(sel);
+  const root=picker?.closest('[data-home-guide="composer"]') ?? picker?.parentElement?.parentElement;
+  const visible=el=>el?.getClientRects().length && !el.closest('[aria-hidden="true"]');
+  const chips=[...(root?.querySelectorAll("div.truncate.font-medium")??[])].filter(visible).flatMap(element=>{
+    const remove=element.parentElement?.parentElement?.querySelector(":scope > button[title]");
+    return visible(remove) ? [{name:element.textContent.trim(),remove}] : [];
+  });
+  const names=chips.map(chip=>chip.name).sort();
+  if(!operation)return names;
+  if(location.hash!==record.route || localStorage.getItem("openwork.react.newTaskDraftWorkspace")!==record.workspaceId)
+    return {status:"preserved",reason:"draft-target-changed"};
+  if(!root?.matches('[data-home-guide="composer"]') || document.querySelectorAll(sel).length!==1 ||
+    JSON.stringify(names)!==JSON.stringify(record.names))
+    return {status:"preserved",reason:"attachments-changed"};
+  const editor=root.querySelector('[contenteditable="true"][data-lexical-editor="true"]');
+  if(!visible(editor) || editor.innerText.trim() || editor.querySelector('[contenteditable=false]') ||
+    [...document.querySelectorAll('[role="dialog"][aria-modal="true"],button[aria-label="停止"]')].some(visible))
+    return {status:"preserved",reason:"draft-not-empty-or-active"};
+  const key=Symbol.for("mobilework.eval.draft-attachment-claim");
+  if(operation==="claim"){
+    window[key]={token:record.token,buttons:new WeakSet(chips.map(chip=>chip.remove))};
+    return {status:"claimed"};
+  }
+  const claim=window[key];
+  if(claim?.token!==record.token || !chips.every(chip=>claim.buttons.has(chip.remove) && !chip.remove.disabled))
+    return {status:"preserved",reason:"attachment-ownership-unconfirmed"};
+  const next=chips[0];
+  if(!next?.remove.isConnected)return {status:"preserved",reason:"attachment-ownership-unconfirmed"};
+  if(chips.length===1)delete window[key];
+  next.remove.click();
+  return {status:"attempted",attachment:next.name};
 }
-async function addFiles(client,job,signal,evidence,route){
+
+async function openWorkspaceDraft(client, workspaceId, route, signal, network) {
+  // The workspace row action both navigates and binds the first-send target.
+  // A raw workspace hash can render a loading view without a composer.
+  const before=await readPage(client,signal,()=>location.hash);
+  const safeDraft=(selector,attachmentSelector)=>{
+    const visible=el=>el.getClientRects().length>0&&!el.closest('[aria-hidden="true"]');
+    const editor=[...document.querySelectorAll(selector)].find(visible);
+    const attachments=[...document.querySelectorAll(attachmentSelector)]
+      .flatMap(control=>[...(control.closest('[data-home-guide="composer"]')?.querySelectorAll('div.truncate.font-medium')??[])]);
+    return !editor?.innerText.trim() && !editor?.querySelector('[contenteditable=false]') &&
+      !attachments.some(el=>visible(el)&&el.parentElement?.parentElement?.querySelector(':scope > button[title]')) &&
+      ![...document.querySelectorAll('button[aria-label="停止"]')].some(visible);
+  };
+  await until(signal,()=>readPage(client,signal,()=>!!document.querySelector('[data-testid="workspace-section-header"]')),
+    "等待工作区列表就绪");
+  async function expandList() {
+    await inRoute(client,before,()=>{
+      if(!document.querySelector('[data-testid="workspace-scroll"]'))
+        document.querySelector('button#workspace-heading')?.click();
+    });
+  }
+  await expandList();
+  // Desktop registration can precede the renderer fetching the new list.
+  if(!await readPage(client,signal,id=>!!document.getElementById(id),workspaceId)){
+    assert(await readInRoute(client,signal,before,safeDraft,input,fileInput),"当前桌面有草稿或任务正在运行，不能刷新工作区列表");
+    await client.send("Page.reload");
+    await until(signal,()=>readPage(client,signal,()=>!!document.querySelector('[data-testid="workspace-section-header"]')),"等待工作区列表重新加载");
+    await expandList();
+  }
+  const workspaceAction=(id,click)=>{
+    const item=document.getElementById(id);
+    if(!item?.closest('[data-testid="workspace-scroll"]'))return false;
+    const buttons=item.querySelectorAll('[data-workspace-row-header] [data-workspace-actions] > button[data-slot="tooltip-trigger"]:not([aria-haspopup])');
+    if(buttons.length!==1 || buttons[0].disabled || !buttons[0].getClientRects().length)return false;
+    if(click)buttons[0].click();
+    return true;
+  };
+  await until(signal,()=>readInRoute(client,signal,before,workspaceAction,workspaceId,false),"未找到本题工作区行的新建任务入口");
+  // Evaluate the last safety check in the same command as the UI action.
+  const action=`(()=>{if(location.hash!==${JSON.stringify(before)})return false;
+    return ${pageExpression(safeDraft,[input,fileInput])}&&${pageExpression(workspaceAction,[workspaceId,true])};})()`;
+  const navigation={networkIndex:network.length,startedAt:Date.now()};
+  assert(await evaluate(client,action,{signal}),"桌面状态已变化，未打开本题草稿");
+  await until(signal,()=>readPage(client,signal,(id,h,s)=>{
+    const editor=document.querySelector(s);
+    return location.hash===h && localStorage.getItem("openwork.react.newTaskDraftWorkspace")===id &&
+      !!editor && !editor.innerText.trim();
+  },workspaceId,route,input),"新任务草稿尚未绑定本题工作区");
+  return navigation;
+}
+
+export function rendererWorkspaceState(workspaceId, workspacePath, origin, route, ignoreCase){
+  const sameRoute=location.hash===route;
+  const state=window.__openwork?.slice?.('route');
+  if(!state)return {source:'network',sameRoute};
+  const entry=state.workspaces?.find(item=>item.id===workspaceId);
+  const normalize=value=>{
+    const normalized=String(value??'').replace(/\\/g,'/').replace(/\/+$/,'');
+    return ignoreCase?normalized.toLowerCase():normalized;
+  };
+  let sameOrigin=false;
+  try{sameOrigin=new URL(state.baseUrl).origin===origin;}catch{}
+  return {source:'inspector',sameRoute,sameOrigin,connected:state.connected===true,
+    tokenPresent:state.tokenPresent===true,loading:state.loading===true||entry?.loading===true,
+    workspaceLoading:entry?.loading===true,
+    workspaceMatches:Boolean(entry && entry.workspaceType!=='remote' && normalize(entry.path)===normalize(workspacePath)),
+    bound:state.selectedWorkspaceId===workspaceId && !state.selectedSessionId,
+    routeError:Boolean(state.routeError||entry?.error)};
+}
+
+export function rendererWorkspaceReceipt(network,workspaceId,navigation){
+  const listPath='/workspace/'+encodeURIComponent(workspaceId)+'/sessions';
+  return network.slice(navigation.networkIndex).find(request=>request.workspaceId===workspaceId &&
+    request.path===listPath && request.method==='GET' && request.started_at>=navigation.startedAt &&
+    request.http_status===200 && Number.isFinite(request.finished_at) && request.finished_at>=request.started_at && !request.error);
+}
+
+export function rendererWorkspaceReady(state,receipt){
+  if(!state?.sameRoute)return false;
+  if(state.source==='network')return !!receipt;
+  return state.source==='inspector' && state.sameOrigin && state.connected && state.tokenPresent &&
+    state.workspaceMatches && state.bound && !state.routeError && !state.workspaceLoading &&
+    (!state.loading || !!receipt);
+}
+
+async function waitForRendererWorkspace({client,signal,row,ws,network,workspaceServiceOrigin},route,navigation){
+  const args=[ws.id,ws.path,workspaceServiceOrigin,route,path.sep==='\\'];
+  let marker=navigation;
+  for(let attempt=0;attempt<2;attempt++){
+    const end=Date.now()+12000;
+    do{
+      signal.throwIfAborted();
+      const state=await readPage(client,signal,rendererWorkspaceState,...args);
+      if(!state?.sameRoute)throw Object.assign(Error('等待工作区连接时离开了本题草稿'),{code:'DESKTOP_DRAFT_ROUTE_CHANGED',blocked:true});
+      row.renderer_workspace={...state,refreshRequested:attempt>0};
+      // A background route refresh can outlive the current workspace's successful session response.
+      const receipt=rendererWorkspaceReceipt(network,ws.id,marker);
+      if(rendererWorkspaceReady(state,receipt)){
+        row.renderer_workspace.ready=true;
+        if(receipt)row.renderer_workspace.request_id=receipt.request_id;
+        return;
+      }
+      await sleep(600,undefined,{signal});
+    }while(Date.now()<end);
+    if(attempt===0){
+      marker={networkIndex:network.length,startedAt:Date.now()};
+      const {source,sameOrigin,connected,workspaceMatches}=row.renderer_workspace;
+      const refreshWorkspace=source==='network' || (sameOrigin && connected && workspaceMatches);
+      await inRoute(client,route,(id,scoped)=>{
+        const event=scoped ? new CustomEvent('mobilework:workspace-sessions-changed',{detail:{workspaceId:id}})
+          : new Event('openwork-server-settings-changed');
+        window.dispatchEvent(event);
+      },ws.id,refreshWorkspace);
+    }
+  }
+  throw Object.assign(Error('本题工作区已登记，桌面尚未确认可用连接，未发送题面'),{code:'DESKTOP_WORKSPACE_ROUTE_UNREADY',blocked:true});
+}
+async function addFiles(client,job,signal,evidence,route,workspaceId){
   const paths=job.attachments;
+  const existing=await readInRoute(client,signal,route,draftAttachments,fileInput);
+  if(existing.length){
+    evidence.preexisting_draft_files=existing;
+    throw Object.assign(Error("新任务草稿已有附件，无法确认本轮附件归属"),{status:"precondition-unmet"});
+  }
   if(!paths.length)return;
   const root=await realpath(job.input_dir);
   for(const f of paths){
@@ -35,35 +207,87 @@ async function addFiles(client,job,signal,evidence,route){
     assert(rel && !rel.startsWith(".."+path.sep) && rel!==".." && !path.isAbsolute(rel) && (await stat(f)).isFile(),"附件不在本题输入目录");
   }
   const names=paths.map(f=>path.basename(f)).sort();
-  assert.equal(await inRoute(client,route,s=>document.querySelectorAll(s).length,fileInput),1,"无法定位本轮附件控件");
+  assert.equal(await readInRoute(client,signal,route,s=>document.querySelectorAll(s).length,fileInput),1,"无法定位本轮附件控件");
   const {root:doc}=await client.send("DOM.getDocument");
   const {nodeId}=await client.send("DOM.querySelector",{nodeId:doc.nodeId,selector:fileInput});
   assert(nodeId,"附件输入控件已变化");
+  // Node IDs were obtained on the current connection. Do not reattach between this check and the write.
   await inRoute(client,route,()=>true);
   await client.send("DOM.setFileInputFiles",{nodeId,files:paths});
-  await until(signal,async()=>JSON.stringify(await page(client,labels,fileInput))===JSON.stringify(names),"草稿未出现全部附件");
-  evidence.in_draft=names;
-
+  await until(signal,async()=>{
+    let observed;
+    try{observed=await readInRoute(client,signal,route,draftAttachments,fileInput);}
+    catch(error){
+      signal.throwIfAborted();
+      if(error.code!=="CDP_TIMEOUT")throw error;
+      return;
+    }
+    evidence.observed_draft_files=observed;
+    return JSON.stringify(observed)===JSON.stringify(names);
+  },"草稿未出现全部附件");
+  evidence.in_draft=evidence.observed_draft_files;
+  const record={route,workspaceId,token:randomUUID(),names};
+  const claim=await inRoute(client,route,draftAttachments,fileInput,record,"claim");
+  if(claim?.status==="claimed")evidence.draft_attachments=record;
 }
 
-async function permission(client,mode,signal,route){
+function draftPermissionControl(label,action,confirmFull){
+  const visible=el=>el?.getClientRects().length && !el.closest('[aria-hidden="true"],[data-closed]');
+  const dialogs=()=>[...document.querySelectorAll('[role="dialog"][data-slot="dialog-content"]')].filter(visible);
+  // 打开模态确认框后，Base UI 会从可访问树隐藏输入区。只在已发起切档后查已打开的确认框。
+  if(action==="confirm" && confirmFull){
+    const active=dialogs();
+    if(active.length){
+      if(active.length!==1 || active[0].querySelector("h2")?.innerText.trim()!=="确认开启完全访问权限")return false;
+      const buttons=[...active[0].querySelectorAll("button")].filter(el=>
+        visible(el) && !el.disabled && el.innerText.trim()==="同意并开启");
+      if(buttons.length!==1)return false;
+      buttons[0].click();
+      return true;
+    }
+  }
+  const triggers=[...document.querySelectorAll('[data-home-guide="composer"] button[aria-label="权限"]')]
+    .filter(el=>visible(el) && !el.disabled);
+  if(triggers.length!==1)return false;
+  const trigger=triggers[0];
+  if(action==="read")return trigger.innerText.trim()===label;
+  if(action==="open"){
+    if(trigger.innerText.trim()===label)return "already-selected";
+    if(confirmFull && dialogs().length)return false;
+    if(trigger.getAttribute("aria-expanded")!=="true")trigger.click();
+    return "opened";
+  }
+  if(action==="select"){
+    const popupId=trigger.getAttribute("aria-controls");
+    const popup=popupId && document.getElementById(popupId);
+    if(!visible(popup) || popup.getAttribute("data-slot")!=="popover-content" ||
+      (confirmFull && dialogs().length))return false;
+    const options=[...popup.querySelectorAll("button[aria-pressed]")]
+      .filter(el=>visible(el) && !el.disabled && el.innerText.trim()===label);
+    if(options.length!==1)return false;
+    options[0].click();
+    return true;
+  }
+  return action==="confirm" && confirmFull && trigger.innerText.trim()===label;
+}
+
+export async function setDraftPermission(client,mode,signal,route){
   const label=mode==="full"?"完全访问权限":"默认权限";
-  const sel='button[aria-label="权限"]';
-  if(await inRoute(client,route,(s,l)=>document.querySelector(s)?.innerText.trim().includes(l),sel,label))return;
-  assert(await inRoute(client,route,s=>{const b=document.querySelector(s);if(!b||b.disabled)return false;b.click();return true;},sel),"新任务的权限选择器尚未就绪");
-  await until(signal,()=>inRoute(client,route,l=>{
-    const b=[...document.querySelectorAll("button[aria-pressed]")].find(el=>el.innerText.trim()===l);
-    if(!b)return false;b.click();return true;
-  },label),"未发现本题权限选项");
-  await until(signal,()=>inRoute(client,route,(s,l)=>{
-    const b=[...document.querySelectorAll('[role=dialog] button')].find(el=>el.innerText.trim()==="同意并开启");if(b)b.click();
-    return document.querySelector(s)?.innerText.trim().includes(l);
-  },sel,label),"未确认新任务权限");
+  const full=mode==="full";
+  const read=()=>readInRoute(client,signal,route,draftPermissionControl,label,"read",full);
+  if(await read())return;
+  const opened=await inRoute(client,route,draftPermissionControl,label,"open",full);
+  assert(opened,"新任务的权限选择器尚未就绪或其他弹窗已打开");
+  if(opened==="already-selected")return;
+  await until(signal,()=>inRoute(client,route,draftPermissionControl,label,"select",full),"未发现本题权限选项");
+  if(full)await until(signal,()=>inRoute(client,route,draftPermissionControl,label,"confirm",full),"未找到本题完全访问权限确认框");
+  await until(signal,read,"未确认新任务权限");
 }
 
-async function inventory(dir){
+export async function inventory(dir,expectedNames){
   const items=[];
   async function walk(d){for(const file of await readdir(d,{withFileTypes:true})){
+    if(expectedNames && (!file.isFile() || !expectedNames.includes(file.name)))continue;
     const loc=path.join(d,file.name);
     if(file.isDirectory()&&!file.isSymbolicLink()){await walk(loc);continue;}
     if(!file.isFile())continue;
@@ -72,14 +296,377 @@ async function inventory(dir){
   }}
   await walk(dir);return items;
 }
+
+function draftTextOrSubmit(selector,expected,submit,clearWorkspace,phase){
+  const editor=document.querySelector(selector);
+  if(!editor)return clearWorkspace?{status:"preserved",reason:"editor-missing"}:null;
+  let value=editor.innerText.replace(/\r\n/g,"\n");
+  const last=editor.lastElementChild?.lastChild;
+  // Lexical 0.35 renders one extra BR at the caret after a terminal LineBreakNode.
+  // Only remove that DOM placeholder, preserving the actual trailing line break(s).
+  if(last?.nodeName==="BR" && last.previousSibling?.nodeName==="BR" &&
+      last.parentElement.tagName==="P" && editor.querySelector("[data-lexical-text]") && value.endsWith("\n\n"))
+    value=value.slice(0,-1);
+  if(clearWorkspace){
+    const route="#/workspace/"+encodeURIComponent(clearWorkspace)+"/session";
+    if(location.hash!==route || localStorage.getItem("openwork.react.newTaskDraftWorkspace")!==clearWorkspace)
+      return {status:"preserved",reason:"draft-target-changed"};
+    if(document.querySelectorAll(selector).length!==1 || document.activeElement!==editor ||
+        editor.querySelector('[contenteditable=false]') || document.querySelector('[role=dialog],button[aria-label="停止"]'))
+      return {status:"preserved",reason:"editor-not-exclusively-active"};
+    if(!expected || value!==expected)return {status:"preserved",reason:"text-changed"};
+    const selection=document.getSelection(), range=document.createRange();
+    if(!selection)return {status:"preserved",reason:"selection-unavailable"};
+    range.selectNodeContents(editor);
+    if(phase==="select"){
+      // Ask Lexical to select the full editor model as well as its DOM range.
+      editor.dispatchEvent(new KeyboardEvent("keydown",{key:"a",code:"KeyA",keyCode:65,which:65,
+        ctrlKey:true,bubbles:true,cancelable:true}));
+      return {status:"selected"};
+    }
+    if(!selection.rangeCount || selection.isCollapsed || !editor.contains(selection.anchorNode) ||
+        !editor.contains(selection.focusNode) || selection.getRangeAt(0).toString()!==range.toString())
+      return {status:"preserved",reason:"selection-changed"};
+    // Dispatch to this verified editor, never to the current global keyboard focus.
+    editor.dispatchEvent(new KeyboardEvent("keydown",{key:"Delete",code:"Delete",keyCode:46,which:46,
+      bubbles:true,cancelable:true}));
+    return {status:"attempted"};
+  }
+  if(submit){
+    if(value!==expected)throw Error("发送前本题草稿已变化");
+    const button=document.querySelector('button[aria-label="运行任务"]:not(:disabled)');
+    if(!button)throw Error("发送按钮已变化");
+    button.click();
+  }
+  return value;
+}
+
+export async function clearFailedDraft(client,row,turn,ownedWorkspaces){
+  const inputRecord=turn?.draft_input;
+  const attachments=row.scenario_evidence?.draft_attachments;
+  if(!ownedWorkspaces.has(row.workspaceId) || (!inputRecord && !attachments))return {status:"preserved",reason:"no-owned-input"};
+  if(turn?.submitted_at!=null || turn?.messageID || turn?.sessionId)return {status:"preserved",reason:"send-attempted-or-session"};
+  const route="#/workspace/"+encodeURIComponent(row.workspaceId)+"/session";
+  const clearAttachments=async()=>{
+    if(attachments.route!==route || attachments.workspaceId!==row.workspaceId)
+      return {status:"preserved",reason:"attachment-ownership-unconfirmed"};
+    const names=[...attachments.names],removed=[];
+    while(names.length){
+      const result=await page(client,draftAttachments,fileInput,{...attachments,names},"remove");
+      const index=names.indexOf(result?.attachment);
+      if(result?.status!=="attempted" || index<0){
+        const preserved=removed.length===0 && result?.status==="preserved";
+        return {status:preserved?"preserved":"unverified",reason:result?.reason??"attachment-removal-unconfirmed",attachments:removed};
+      }
+      names.splice(index,1);
+      // Wait for React to apply each removal before clicking the next chip.
+      await until(AbortSignal.timeout(2000),async()=>{
+        const remaining=await inRoute(client,route,draftAttachments,fileInput);
+        return JSON.stringify(remaining)===JSON.stringify(names);
+      },"桌面尚未确认已移除本题附件");
+      removed.push(result.attachment);
+    }
+    return {status:"cleared",attachments:removed};
+  };
+  if(!inputRecord)return clearAttachments();
+  if(inputRecord.route!==route || !inputRecord.started_empty || !inputRecord.input_completed_at)
+    return {status:"preserved",reason:"input-ownership-unconfirmed"};
+  const expected=turn.prompt.replace(/\r\n/g,"\n");
+  const selected=await page(client,draftTextOrSubmit,input,expected,false,row.workspaceId,"select");
+  if(selected.status!=="selected")return selected;
+  const result=await page(client,draftTextOrSubmit,input,expected,false,row.workspaceId,"delete");
+  if(result.status!=="attempted")return result;
+  const verified=await page(client,(selector,h,id)=>{
+    const editor=document.querySelector(selector);
+    return location.hash===h && localStorage.getItem("openwork.react.newTaskDraftWorkspace")===id &&
+      !!editor && !editor.textContent && !editor.innerText.replace(/\n/g,"");
+  },input,route,row.workspaceId);
+  if(verified && attachments){
+    const removed=await clearAttachments();
+    return {...result,status:removed.status==="cleared"?"cleared":"unverified",attachments:removed};
+  }
+  return {...result,status:verified?"cleared":"unverified"};
+}
+
+async function preparePrompt(client,route,prompt,signal,turn){
+  const text=prompt.replace(/\r\n/g,"\n");
+  await until(signal,()=>readInRoute(client,signal,route,s=>{
+    const el=document.querySelector(s);return !!el && el.getAttribute("aria-readonly")!=="true";
+  },input),"本题输入框未就绪");
+  const state=await inRoute(client,route,s=>{
+    const el=document.querySelector(s);
+    if(!el||el.getAttribute("aria-readonly")==="true")return null;
+    el.focus();
+    return {value:el.innerText.replace(/\r\n/g,"\n"),focused:document.activeElement===el,
+      empty:!el.textContent && !el.innerText.replace(/\n/g,"") && !el.querySelector('[contenteditable=false]')};
+  },input);
+  assert(state?.focused,"本题输入框未获得焦点");
+  if(state.value!==text){
+    assert(state.empty,"本题编辑器已有其他草稿，保留原文");
+    assert(await readInRoute(client,signal,route,s=>document.activeElement===document.querySelector(s),input),"输入前已离开本题编辑器");
+    signal.throwIfAborted();
+    // One text input keeps the newlines in Lexical without Enter shortcuts or paste-chip conversion.
+    await client.send("Input.insertText",{text},{signal});
+    turn.draft_input={route,started_empty:true,input_completed_at:Date.now()};
+  }
+  const actual=await readInRoute(client,signal,route,draftTextOrSubmit,input,text,false);
+  turn.draft_check={matches:actual===text,expected_chars:text.length,observed_chars:actual?.length??null,
+    expected_line_breaks:text.split("\n").length-1,observed_line_breaks:typeof actual==="string"?actual.split("\n").length-1:null};
+  assert(turn.draft_check.matches,"本题输入框文本或换行与题面不符 "+JSON.stringify(turn.draft_check));
+  await until(signal,()=>readInRoute(client,signal,route,()=>!!document.querySelector('button[aria-label="运行任务"]:not(:disabled)')),"发送入口未就绪");
+}
+
+
+function submissionActivity(network,start,workspaceId,submittedAt,priorSession){
+  const sessionPath="/workspace/"+encodeURIComponent(workspaceId)+"/mobilecoder/session";
+  const creations=new Map(),prompts=[];
+  for(const request of network.slice(start)){
+    if(request.method!=="POST" || request.workspaceId!==workspaceId ||
+      !Number.isFinite(request.started_at) || request.started_at<submittedAt)continue;
+    if(!priorSession && request.path===sessionPath && request.request_id)creations.set(request.request_id,request);
+    const {sessionId,messageID}=request;
+    if(typeof sessionId!=="string" || !/^ses_[\w-]+$/.test(sessionId) ||
+      (priorSession && priorSession!==sessionId))continue;
+    const promptPath=sessionPath+"/"+encodeURIComponent(sessionId);
+    if(request.path===promptPath+"/prompt_async" || request.path===promptPath+"/message")prompts.push(request);
+  }
+  return {creation:creations.size===1 ? creations.values().next().value : null,ambiguousCreation:creations.size>1,prompts};
+}
+
+function submittedRequests({prompts}){
+  const identities=new Map();
+  for(const request of prompts){
+    const {sessionId,messageID}=request;
+    if(!(request.http_status>=200 && request.http_status<300) ||
+      typeof messageID!=="string" || !/^msg_[\w-]+$/.test(messageID))continue;
+    const key=sessionId+"/"+messageID;
+    const prior=identities.get(key);
+    if(!prior || (prior.http_status!==204 && request.http_status===204) ||
+      (prior.http_status===request.http_status && prior.operation_id_source!=="response_header" &&
+        request.operation_id_source==="response_header")){
+      identities.set(key,request);
+    }
+  }
+  return [...identities.values()];
+}
+
+function updateSessionCreation(turn,creation){
+  if(!creation){
+    delete turn.create_session_http;
+    return;
+  }
+  turn.create_session_http={request_id:creation.request_id,started_at:creation.started_at,
+    response_at:creation.response_at??null,http_status:creation.http_status??null};
+}
+
+function workAwaitingAcceptance({creation,ambiguousCreation,prompts}){
+  if(prompts.length){
+    const ids=new Set(prompts.map(({sessionId,messageID})=>sessionId+"/"+messageID));
+    return ids.size===1 && prompts.some(request=>request.request_id && /^msg_[\w-]+$/.test(request.messageID??"") &&
+      !request.http_status && !request.error && !request.finished_at);
+  }
+  if(ambiguousCreation)return false;
+  if(!creation)return true;
+  if(creation.error)return false;
+  // The renderer still has to process the create response and submit the prompt.
+  return (creation.http_status>=200 && creation.http_status<300) || (!creation.http_status && !creation.finished_at);
+}
+
+function reconcileSubmission(turn,candidates){
+  const submit=candidates[0];
+  if(candidates.length>1 || turn.submission_correlation==="ambiguous-http" ||
+    (submit && turn.messageID && (submit.sessionId!==turn.sessionId || submit.messageID!==turn.messageID))){
+    turn.submission_correlation="ambiguous-http";
+  }else if(submit){
+    recordSubmission(turn,submit);
+    turn.submission_correlation=turn.desktop_user_message_observed_at ? "http+dom" : "http";
+  }
+}
+
+function markSubmissionCheckpoint(turn,candidates){
+  const deadline=turn.submitted_at+submissionObservationMs;
+  const receipt=candidates.length===1 && candidates[0].http_status===204 ? candidates[0] : null;
+  if(turn.submission_wait_checkpoint_at || Date.now()<deadline ||
+    (Number.isFinite(receipt?.response_at) && receipt.response_at<=deadline))return false;
+  turn.submission_wait_checkpoint_at=deadline;
+  return true;
+}
+
+function updateHttpAcceptance(stage,turn){
+  if(turn.submission_correlation==="ambiguous-http"){
+    stage.status="unverified";
+    stage.elapsed_ms=null;
+    return;
+  }
+  if(turn.submission_http_status!==204)return;
+  stage.status="completed";
+  const responseAt=turn.submission_http_response_at;
+  if(Number.isFinite(responseAt) && responseAt>=turn.submitted_at)
+    stage.elapsed_ms=Math.round(responseAt-turn.submitted_at);
+}
+
+function boundReply(messages,turn){
+  assert(Array.isArray(messages),"引擎消息列表格式不符");
+  const sameSession=({info})=>info?.sessionID==null || info.sessionID===turn.sessionId;
+  const hasUser=messages.some(message=>sameSession(message) && message.info?.role==="user" && message.info.id===turn.messageID);
+  if(!hasUser)return null;
+  return messages.filter(message=>sameSession(message) && message.info?.role==="assistant" && message.info.parentID===turn.messageID).at(-1)??null;
+}
+
+function terminalReply(reply){
+  return Boolean(reply?.info.id && !reply.info.error && reply.info.time?.completed && reply.info.finish &&
+    !["tool-calls","unknown"].includes(reply.info.finish));
+}
+
+function replyText(reply){
+  return (reply.parts??[]).filter(part=>part.type==="text"&&!part.synthetic&&!part.ignored).map(part=>part.text).join("");
+}
+
+async function observeSubmittedUser({client,signal,readEngine,save,job},turn,activity,before,prompt,draftRoute,priorSession){
+  const acceptanceDeadline=turn.submitted_at+submissionObservationMs;
+  const stop=new AbortController();
+  const observerSignal=AbortSignal.any([signal,stop.signal]);
+  let completedSubmission=null;
+  let receiptObservedAt=null;
+  const background=(async()=>{
+    while(!observerSignal.aborted){
+      const candidates=submittedRequests(activity());
+      if(candidates.length>1){
+        turn.submission_correlation="ambiguous-http";
+        return;
+      }
+      const request=candidates[0];
+      if(request){
+        if(!turn.messageID){
+          recordSubmission(turn,request);
+          turn.submission_correlation="http";
+          await save();
+        }
+        try{
+          const messages=await readEngine("/session/"+encodeURIComponent(request.sessionId)+"/message",observerSignal);
+          if(turn.engine_user_message_observed_at && turn.engine_terminal_observed_at){
+            if(terminalReply(boundReply(messages,turn)))completedSubmission=request;
+            return;
+          }
+        }catch(error){
+          if(observerSignal.aborted)return;
+          turn.pre_ui_engine_read_error=errorDetail(error);
+          if(!isEngineObservationTimeout(error))return;
+        }
+      }
+      await sleep(300,undefined,{signal:observerSignal});
+    }
+  })().catch(error=>{
+    if(!observerSignal.aborted)turn.pre_ui_engine_read_error=errorDetail(error);
+  });
+  const needle=prompt.trim().replace(/\s+/g," ").slice(0,45);
+  let observed;
+  let observedAt;
+  try{
+    while(!observed){
+      signal.throwIfAborted();
+      const candidates=submittedRequests(activity());
+      const accepted=candidates.length===1 ? candidates[0] : null;
+      const sessionId=accepted?.sessionId??priorSession;
+      const expectedRoute=sessionId ? draftRoute+"/"+encodeURIComponent(sessionId) : null;
+      const dom=await readSubmittedTurnDom(client,signal,turn,(prior,needle,routePrefix,expected,expectedId,ambiguous,panel,card,failureOverlay)=>{
+        const route=location.hash.split("?")[0];
+        if(expected ? route!==expected : !route.startsWith(routePrefix+"/") && route!==routePrefix)
+          return {route,state:"other-route"};
+        const rejected=expected && [...document.querySelectorAll(card)].some(el=>el.getClientRects().length && !el.closest('[aria-hidden="true"]'));
+        const nodes=[...document.querySelectorAll(panel+' [data-message-role="user"][data-message-id]')]
+          .filter(el=>el.getClientRects().length && !el.closest('[aria-hidden="true"]') && !prior.includes(el.dataset.messageId));
+        const user=ambiguous ? null : expectedId ? nodes.find(el=>el.dataset.messageId===expectedId)
+          : nodes.length===1 && nodes[0].innerText.replace(/\s+/g," ").includes(needle) ? nodes[0] : null;
+        const preparationFailed=route===routePrefix && [...document.querySelectorAll(failureOverlay)].some(el=>
+          el.getClientRects().length && el.querySelector('h1')?.innerText.trim()==='工作区准备失败');
+        return {id:user?.dataset.messageId,route,rejected,preparationFailed,state:user ? "matched" : "user-not-visible"};
+      },before.users,needle,draftRoute,expectedRoute,accepted?.messageID??null,candidates.length>1,activeTranscript,modelRejection,workspacePreparationFailure);
+      if(dom?.state)turn.last_desktop_user_probe=dom.state;
+      if(accepted && dom?.route===expectedRoute
+        && !turn.desktop_session_route_observed_at){
+        turn.desktop_session_route_observed_at=Date.now();
+        await save();
+      }
+      const currentActivity=activity();
+      const currentlyAccepted=submittedRequests(currentActivity);
+      updateSessionCreation(turn,currentActivity.creation);
+      if(markSubmissionCheckpoint(turn,currentlyAccepted))await save();
+      if(!priorSession && dom?.route===draftRoute && dom.preparationFailed && !before.preparationFailed &&
+        !currentActivity.creation && !currentActivity.ambiguousCreation && !currentActivity.prompts.length){
+        turn.desktop_submit_state="not-submitted";
+        turn.desktop_rejection={code:"DESKTOP_WORKSPACE_PREPARATION_FAILED",stage:"before-session-create",observed_at:Date.now()};
+        throw Object.assign(Error("客户端报告工作区准备失败，未创建会话"),{code:turn.desktop_rejection.code,blocked:true});
+      }
+      if(priorSession && dom?.rejected && !before.modelRejected && !currentActivity.prompts.length){
+        turn.desktop_submit_state="not-submitted";
+        turn.desktop_rejection={code:"MW104030002",stage:"before-http",observed_at:Date.now()};
+        throw Object.assign(Error("客户端在发送前拦截了续问，模型已不可用（MW104030002）"),
+          {code:turn.desktop_rejection.code,blocked:true});
+      }
+      if(dom?.id){
+        observed=dom;
+        observedAt=Date.now();
+        break;
+      }
+      // The renderer may still be processing the same click before its first HTTP request.
+      // A 204 starts its own UI confirmation window, still bounded by the case signal.
+      const receipt=currentlyAccepted.length===1 && currentlyAccepted[0].http_status===204 ? currentlyAccepted[0] : null;
+      const acceptedAt=receipt?.response_at;
+      if(receipt)receiptObservedAt??=Date.now();
+      const confirmationStartedAt=Number.isFinite(acceptedAt) && acceptedAt>=turn.submitted_at ? acceptedAt : receiptObservedAt;
+      const deadline=receipt ? confirmationStartedAt+submissionObservationMs : acceptanceDeadline;
+      const remaining=deadline-Date.now();
+      if(remaining<=0){
+        if(!receipt && !currentlyAccepted.length && turn.desktop_submit_state==="attempted" &&
+          workAwaitingAcceptance(currentActivity)){
+          await sleep(300,undefined,{signal});
+          continue;
+        }
+        // A durable, successful turn can wait for its exact bubble on the owned route.
+        const receiptRoute=receipt && draftRoute+"/"+encodeURIComponent(receipt.sessionId);
+        const ownRoute=!dom || dom.route===receiptRoute || (!priorSession && dom.route===draftRoute);
+        if(ownRoute && receipt?.request_id && receipt.request_id===completedSubmission?.request_id &&
+          receipt.sessionId===completedSubmission.sessionId && receipt.messageID===completedSubmission.messageID
+          && Date.now()<turn.started_at+job.timeout_s*1000){
+          turn.desktop_confirmation_deferred_at??=Date.now();
+          await sleep(1000,undefined,{signal});
+          continue;
+        }
+        const message=receipt
+          ? "请求已受理，等待本轮桌面用户消息超时"
+          : "等待本轮提交受理或桌面用户消息超时";
+        throw Object.assign(Error(message),{name:"TimeoutError",code:"DESKTOP_USER_MESSAGE_TIMEOUT"});
+      }
+      await sleep(Math.min(300,remaining),undefined,{signal});
+    }
+  }finally{
+    stop.abort();
+    await background;
+  }
+  assert(observed.route.startsWith(draftRoute+"/"),"本轮会话没有进入指定工作区");
+  const sid=decodeURIComponent(observed.route.slice(draftRoute.length+1).split(/[?#]/)[0]);
+  assert(/^ses_[\w-]+$/.test(sid)&&(!priorSession||sid===priorSession),"续轮会话发生变化");
+  assert(!turn.messageID || (turn.sessionId===sid && turn.messageID===observed.id),"桌面用户消息与已受理的提交标识不一致");
+  const accepted=submittedRequests(activity()).find(request=>request.sessionId===sid && request.messageID===observed.id);
+  if(accepted)recordSubmission(turn,accepted);
+  turn.sessionId=sid;
+  turn.messageID=observed.id;
+  turn.submission_correlation=accepted?"http+dom":"dom";
+  turn.desktop_session_route_observed_at??=observedAt;
+  turn.desktop_user_message_observed_at=observedAt;
+  return sid;
+}
+
 export async function exerciseDesktopJob(context){
-  const {job,row,ws,peer,client,signal,readEngine,save,network=[]}=context;
+  const {job,row,ws,peer,client,signal,readEngine,save,afterEngineTerminal,afterTurn,onCheckpoint,registerSubmissionObserver,network=[]}=context;
   if(job.scenario_id && !["workspace-switch-mid-turn","permission","permission-deny"].includes(job.scenario_id))
     throw Object.assign(Error("当前 public 客户端未接入该专项的操作及验收 "+job.scenario_id),{blocked:true});
   const draftRoute="#/workspace/"+encodeURIComponent(ws.id)+"/session";
-  await page(client,h=>{if(location.hash!==h)location.hash=h;},draftRoute);
-  await until(signal,()=>page(client,(s,h)=>location.hash===h&&!!document.querySelector(s)&&!document.querySelector(s).innerText.trim(),input,draftRoute),"未进入本题空白草稿");
+  const navigation=await measureDesktopStage(row,"draft-route",()=>openWorkspaceDraft(client,ws.id,draftRoute,signal,network));
+  if(context.workspaceServiceOrigin)await measureDesktopStage(row,"renderer-workspace",()=>waitForRendererWorkspace(context,draftRoute,navigation));
   row.workspaceId=ws.id;row.scenario_evidence={};
+  await onCheckpoint?.("workspace-ready",{workspaceId:ws.id});
   const approval=["permission","permission-deny"].includes(job.scenario_id);
   if(approval){
     assert(job.permission_mode==="default" && !job.attachments.length && path.isAbsolute(job.approval_file),"审批专项需要默认权限及独立目录下的单个真实夹具");
@@ -88,8 +675,9 @@ export async function exerciseDesktopJob(context){
     assert(["approval-read.txt","approval-only.txt"].includes(path.basename(target)) && (await lstat(target)).isFile() &&
       (await readdir(path.dirname(target))).length===1,"审批样本目录或文件不符");
   }
-  await addFiles(client,job,signal,row.scenario_evidence,draftRoute);
-  await permission(client,job.permission_mode,signal,draftRoute);
+  await measureDesktopStage(row,"attachments",()=>addFiles(client,job,signal,row.scenario_evidence,draftRoute,ws.id));
+  if(job.attachments.length)await onCheckpoint?.("attachments-staged",{workspaceId:ws.id,files:row.scenario_evidence.in_draft});
+  await measureDesktopStage(row,"permission",()=>setDraftPermission(client,job.permission_mode,signal,draftRoute));
   let priorSession;
   let prompts=job.prompts;
   if(approval)prompts=[(prompts[0]??"请委派子任务读取审批测试文件。")+"\n用内置 general 子任务，仅使用 read 读取此夹具 "+job.approval_file+"。审批被拒绝时返回失败原因，禁止另走其他路径。"];
@@ -97,56 +685,185 @@ export async function exerciseDesktopJob(context){
   for(const [i,prompt] of prompts.entries()){
     const started=Date.now(),turn={prompt,index:row.turns.length+1,status:"running",started_at:started,operationId:null,operation_id_source:null};
     row.turns.push(turn);await save();
-    const existing=await page(client,()=>[...document.querySelectorAll('[data-message-role="user"][data-message-id]')].map(el=>el.dataset.messageId));
     const activeRoute=priorSession?draftRoute+"/"+encodeURIComponent(priorSession):draftRoute;
-    await until(signal,()=>inRoute(client,activeRoute,(s,t)=>{
-      const el=document.querySelector(s);if(!el)return false;
-      if(el.innerText.trim()!==t.trim()){
-        el.focus();const a=getSelection(),r=document.createRange();r.selectNodeContents(el);a.removeAllRanges();a.addRange(r);
-        document.execCommand("insertText",false,t);return false;
-      }
-      return !!document.querySelector('button[aria-label="运行任务"]:not(:disabled)');
-    },input,prompt),"有效草稿或发送入口未就绪");
+    const before=await measureDesktopStage(row,"editor",async()=>{
+      const state=await readPage(client,signal,(card,failureOverlay)=>({
+        users:[...document.querySelectorAll('[data-message-role="user"][data-message-id]')].map(el=>el.dataset.messageId),
+        modelRejected:[...document.querySelectorAll(card)].some(el=>el.getClientRects().length && !el.closest('[aria-hidden="true"]')),
+        preparationFailed:[...document.querySelectorAll(failureOverlay)].some(el=>
+          el.getClientRects().length && el.querySelector('h1')?.innerText.trim()==='工作区准备失败'),
+      }),modelRejection,workspacePreparationFailure);
+      await preparePrompt(client,activeRoute,prompt,signal,turn);
+      return state;
+    });
     const netStart=network.length;
+    const previousSession=priorSession;
+    let acceptance;
+    const activity=()=>submissionActivity(network,netStart,ws.id,turn.submitted_at,previousSession);
+    const sampleSubmission=()=>{
+      const current=activity();
+      const candidates=submittedRequests(current);
+      updateSessionCreation(turn,current.creation);
+      markSubmissionCheckpoint(turn,candidates);
+      reconcileSubmission(turn,candidates);
+      if(acceptance)updateHttpAcceptance(acceptance,turn);
+      if(turn.sessionId)turn.network=network.slice(netStart).filter(request=>request.sessionId===turn.sessionId);
+    };
     turn.submitted_at=Date.now();
-    await inRoute(client,activeRoute,()=>{const b=document.querySelector('button[aria-label="运行任务"]:not(:disabled)');if(!b)throw Error("发送按钮已变化");b.click();});
-    const observed=await until(signal,()=>page(client,(prior,needle)=>{
-      const nodes=[...document.querySelectorAll('[data-session-messages] [data-message-role="user"][data-message-id]')]
-        .filter(el=>el.getClientRects().length && !prior.includes(el.dataset.messageId));
-      if(nodes.length!==1||!nodes[0].innerText.replace(/\s+/g," ").includes(needle))return null;
-      return {id:nodes[0].dataset.messageId,route:location.hash};
-    },existing,prompt.trim().replace(/\s+/g," ").slice(0,45)),"本轮用户消息与路由未关联",60000);
-    assert(observed.route.startsWith(draftRoute+"/"),"本轮会话没有进入指定工作区");
-    const sid=decodeURIComponent(observed.route.slice(draftRoute.length+1).split(/[?#]/)[0]);
-    assert(/^ses_[\w-]+$/.test(sid)&&(!priorSession||sid===priorSession),"续轮会话发生变化");
-    priorSession=sid;turn.sessionId=sid;turn.messageID=observed.id;await save();
+    turn.desktop_submit_state="attempted";
+    registerSubmissionObserver?.(sampleSubmission);
+    await save();
+    try{
+      await measureDesktopStage(row,"submit-action",async()=>{
+        if(signal.aborted){
+          turn.desktop_submit_state="not-submitted";
+          signal.throwIfAborted();
+        }
+        const draft=await inRoute(client,activeRoute,draftTextOrSubmit,input,prompt.replace(/\r\n/g,"\n"),true);
+        if(draft===null){
+          turn.desktop_submit_state="not-submitted";
+          throw Object.assign(Error("发送时本题输入框已消失"),{code:"DESKTOP_SUBMIT_NOT_DISPATCHED"});
+        }
+      });
+    }catch(error){
+      sampleSubmission();
+      throw error;
+    }
+    turn.desktop_submit_action_returned_at=Date.now();
+    await onCheckpoint?.("send-clicked",{workspaceId:ws.id,index:turn.index});
+    acceptance={name:"http-acceptance",status:"unverified",elapsed_ms:null};
+    row.desktop_stages.push(acceptance);
+    const sid=await measureDesktopStage(row,"desktop-user-message",async()=>{
+      try{
+        return await observeSubmittedUser(context,turn,activity,before,prompt,draftRoute,previousSession);
+      }finally{
+        sampleSubmission();
+      }
+    });
+    priorSession=sid;await save();
+    await onCheckpoint?.("user-message-observed",{workspaceId:ws.id,index:turn.index,sessionId:sid,messageId:turn.messageID});
     if(job.scenario_id==="workspace-switch-mid-turn")await switchWhileRunning(context,turn,draftRoute);
-    let messages;
-    const final=await until(signal,async()=>{
-      messages=await readEngine("/session/"+encodeURIComponent(sid)+"/message");
-      assert(Array.isArray(messages),"引擎消息列表格式不符");
+    let terminal=null, visibleRunningId=null, checkpointAssistantId=null, inventoriedAssistantId=null;
+    let readbackLimit, readbackSignal, consecutiveTimeouts=0;
+    const readbackExpired=()=>readbackLimit?.aborted ||
+      Date.now()-turn.desktop_reply_readback.started_at>=desktopReplyReadbackMs;
+    const checkReadbackDeadline=()=>{
+      signal.throwIfAborted();
+      if(readbackExpired())throw desktopReplyReadbackTimeout();
+    };
+    const readReply=async(scope=signal)=>{
+      turn.engine_reply_reads=(turn.engine_reply_reads??0)+1;
+      const observed=await readEngineForPoll(readEngine,"/session/"+encodeURIComponent(sid)+"/message",scope,turn,save);
+      if(!observed)return;
+      const {data:messages}=observed;
+      const reply=boundReply(messages,turn);
       if(approval && !row.scenario_evidence.approval)await maybeApprove(context,sid,turn,messages);
-      const answers=messages.filter(m=>m.info?.role==="assistant"&&m.info?.parentID===turn.messageID);
-      const last=answers.at(-1);if(!last)return;
-      const visual=await page(client,id=>{
-        const el=document.querySelector('[data-message-role="assistant"][data-message-id="'+CSS.escape(id)+'"]');
-        if(!el?.getClientRects().length)return null;
-        const prose=[...el.querySelectorAll(".markdown-content.prose")].filter(n=>n.getClientRects().length).map(n=>n.innerText).join("\n");
-        return {text:prose,stopped:!document.querySelector('button[aria-label="停止"]')};
-      },last.info.id);
+      if(reply?.info.error)throw Error("引擎返回错误 "+JSON.stringify(reply.info.error).slice(0,800));
+      return reply;
+    };
+    const final=await measureDesktopStage(row,"engine-and-desktop-reply",()=>until(signal,async()=>{
+      const last=terminal??await readReply();
+      if(!last)return;
+      if(terminalReply(last)){
+        terminal=last;
+        // Artifact evidence belongs to the exact engine terminal even if the renderer cannot read back its final card.
+        if(job.case_id==='OPS-C09' && inventoriedAssistantId!==last.info.id){
+          inventoriedAssistantId=last.info.id;
+          await recordResultVerification(row,'引擎结束时的产物快照',async()=>{
+            turn.outputs=await inventory(job.output_dir,job.expected.files);
+            turn.engine_output_assistant_id=last.info.id;
+          });
+          await save();
+        }
+        if(afterEngineTerminal && checkpointAssistantId!==last.info.id){
+          await afterEngineTerminal(turn);
+          checkpointAssistantId=last.info.id;
+        }
+        if(!readbackLimit){
+          readbackLimit=AbortSignal.timeout(desktopReplyReadbackMs);
+          readbackSignal=AbortSignal.any([signal,readbackLimit]);
+          turn.desktop_reply_readback={status:"waiting",assistant_id:last.info.id,
+            started_at:Date.now(),budget_ms:desktopReplyReadbackMs};
+          await save();
+        }
+        turn.desktop_reply_readback.assistant_id=last.info.id;
+        checkReadbackDeadline();
+      }
+      if(!terminal && last.info.id===visibleRunningId)return;
+      const beforeTimeouts=turn.cdp_read_timeouts;
+      const visual=await readSubmittedTurnDom(client,readbackSignal??signal,turn,(id,route,panel)=>{
+        if(location.hash!==route)return null;
+        const selector=panel+' [data-message-role="assistant"][data-message-id="'+CSS.escape(id)+'"] .markdown-content.prose';
+        const prose=[...document.querySelectorAll(selector)].filter(n=>n.getClientRects().length && !n.closest('[aria-hidden="true"]')).map(n=>n.innerText).join("\n");
+        return {text:prose,stopped:![...document.querySelectorAll('button[aria-label="停止"]')].some(b=>b.getClientRects().length)};
+      },last.info.id,draftRoute+"/"+encodeURIComponent(sid),activeTranscript);
+      if(terminal)checkReadbackDeadline();
+      if(!terminal && visual?.text)visibleRunningId=last.info.id;
       if(visual?.text&&!turn.first_visible_observed_at){turn.first_visible_observed_at=Date.now();turn.visible_text=visual.text;await save();}
-      if(last.info.error)throw Error("引擎返回错误 "+JSON.stringify(last.info.error).slice(0,800));
-      if(!last.info.time?.completed||!last.info.finish||["tool-calls","unknown"].includes(last.info.finish)||!visual?.stopped||!visual.text)return;
-      return {last,visual,answers};
-    },"未取得本轮引擎终态与界面正文",job.timeout_s*1000);
-    turn.text=final.last.parts.filter(p=>p.type==="text"&&!p.synthetic&&!p.ignored).map(p=>p.text).join("");
+      if(terminal && beforeTimeouts!==turn.cdp_read_timeouts){
+        consecutiveTimeouts++;
+        const pause=Math.min(2000,300*consecutiveTimeouts)-300;
+        if(pause)await sleep(pause,undefined,{signal:readbackSignal});
+      }else consecutiveTimeouts=0;
+      if(!terminal||!visual?.stopped||!visual.text)return;
+      // Revalidate once the desktop catches up. A replacement assistant or changed body
+      // must get a fresh DOM observation before it can complete the turn.
+      const confirmed=await readReply(readbackSignal);
+      checkReadbackDeadline();
+      if(confirmed===undefined)return;
+      terminal=terminalReply(confirmed)?confirmed:null;
+      if(!terminal){
+        // An authoritative read superseded the earlier terminal. Resume engine observation.
+        delete turn.desktop_reply_readback;
+        readbackLimit=readbackSignal=undefined;
+        consecutiveTimeouts=0;
+        await save();
+      }
+      if(!terminal || confirmed.info.id!==last.info.id || confirmed.info.finish!==last.info.finish ||
+        confirmed.info.time.completed!==last.info.time.completed || replyText(confirmed)!==replyText(last))return;
+      return {last:confirmed,visual};
+    },"未取得本轮引擎终态与界面正文",job.timeout_s*1000).catch(async error=>{
+      const readback=turn.desktop_reply_readback;
+      if(!readback)throw error;
+      const timeout=!signal.aborted && readbackExpired();
+      const caseTimedOut=signal.aborted && signal.reason?.name==="TimeoutError";
+      if(timeout && error.code!=="DESKTOP_REPLY_READBACK_TIMEOUT")error=desktopReplyReadbackTimeout(error);
+      const status=timeout || caseTimedOut || error.name==="TimeoutError" ? "timeout" : signal.aborted ? "cancelled" : "unavailable";
+      const reason=timeout ? "readback-budget" : signal.aborted
+        ? (status==="timeout" ? "case-deadline" : "case-cancelled")
+        : error.code==="CDP_CONNECTION_LOST" ? "cdp-disconnected" : "readback-error";
+      Object.assign(readback,{status,reason,ended_at:Date.now()});
+      await save();
+      throw error;
+    })).finally(sampleSubmission);
+    assert(turn.submission_correlation!=="ambiguous-http","本轮请求回执与桌面用户消息无法唯一关联");
+    turn.text=replyText(final.last);
+    Object.assign(turn.desktop_reply_readback,{status:"confirmed",ended_at:Date.now()});
     turn.visible_text=final.visual.text;turn.assistant_message_id=final.last.info.id;
-    turn.network=network.slice(netStart).filter(e=>e.sessionId===sid);
-    const submit=turn.network.find(n=>n.method==="POST" && /\/(prompt_async|message)$/.test(n.path) && (!n.messageID || n.messageID===turn.messageID));
-    turn.operationId=submit?.operationId??null;turn.submit_request_id=submit?.request_id??null;
-    turn.operation_id_source=turn.operationId?"request_header":null;
-    turn.ended_at=Date.now();turn.status="completed";turn.outputs=await inventory(job.output_dir);await save();
-    if(approval)await verifyApproval(context);
-    if(job.scenario_id==="workspace-switch-mid-turn")verifyWorkspaceTurn(row,turn);
+    turn.ended_at=Date.now();turn.status="completed";turn.desktop_submit_state="settled";
+    await save();
+    await recordResultVerification(row,'产物快照',async()=>{turn.outputs=await inventory(job.output_dir);});
+    if(approval){
+      const verificationSignal=AbortSignal.any([signal,AbortSignal.timeout(5000)]);
+      await recordResultVerification(row,'审批响应与原子调用核验',()=>verifyApproval({
+        ...context,readEngine:route=>readEngine(route,verificationSignal),
+      }));
+    }
+    await save();
+    await afterTurn?.(turn,i);
+  }
+}
+
+// Only use this for DOM reads after submission: retrying a click could send twice.
+export async function readSubmittedTurnDom(client,signal,turn,read,...args){
+  signal.throwIfAborted();
+  try{
+    return await evaluate(client,pageExpression(read,args),{timeoutMs:5000,signal});
+  }catch(error){
+    signal.throwIfAborted();
+    if(error.code!=="CDP_TIMEOUT"||error.method!=="Runtime.evaluate")throw error;
+    turn.cdp_read_timeouts=(turn.cdp_read_timeouts??0)+1;
+    turn.last_cdp_read_timeout_at=Date.now();
+    return null;
   }
 }

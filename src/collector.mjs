@@ -1,6 +1,7 @@
 import { closeSync, createReadStream, fstatSync, mkdirSync, openSync, readSync, writeFileSync, writeSync } from "node:fs";
 import path from "node:path";
 import { createTraceIndex } from "./trace-index.mjs";
+import { findAcceptedPromptRequest, validOperationId } from "./submission-receipt.mjs";
 
 const limitPending = 2400;
 const maxLine = 1024 * 1024;
@@ -152,12 +153,14 @@ async function readAddedLines(fd, start, end, partial, consume) {
   return { tooLong, partial: length > 0 || discard };
 }
 
-export function createCollector(runDir, { logFiles = [] } = {}) {
+export function createCollector(runDir, { logFiles = [], productTraceFiles = [] } = {}) {
   mkdirSync(runDir, { recursive: true });
   const fds = new Map();
   const initial = [...new Set(logFiles)].map((file,i) => ({ file, index:i+1, cursor: initialOffset(file) }));
   const traceIndex = createTraceIndex(runDir);
   const owners = new Map(), requests = new Map(), known = new Map();
+  const productRegistries = new Set(productTraceFiles.map(file => path.resolve(file)));
+  const turnTraceRecords = new Map();
   let active = null, sequence = 0, pending = [], closed = false;
   const stats = { started: iso(), events: {}, cases: {}, observedErrors: 0, pendingDropped: 0,
     unmatched: 0, ambiguous: 0, observerErrors: 0, writeErrors: 0, openRequestsAtClose: 0, backend: [] };
@@ -169,6 +172,7 @@ export function createCollector(runDir, { logFiles = [] } = {}) {
       stats.events[item.kind] = (stats.events[item.kind] ?? 0) + 1;
       if (item.caseId) stats.cases[item.caseId] = (stats.cases[item.caseId] ?? 0) + 1;
       if (item.kind === "request-failed" || item.kind === "renderer-exception" || item.httpStatus >= 400) stats.observedErrors++;
+      return sequence;
     } catch { stats.writeErrors++; }
   }
   function register(caseId, ids) {
@@ -216,6 +220,11 @@ export function createCollector(runDir, { logFiles = [] } = {}) {
   function noteRow(caseId, row) {
     if (closed || !caseId || !row) return;
     register(caseId, identifiers(row));
+    for (const check of row.special?.checks ?? []) {
+      if(typeof check.label!=='string')continue;
+      changed(caseId+'/special/'+check.label,{kind:'scenario-check',caseId,runId:row.run_id,
+        label:check.label,status:check.status});
+    }
     for (const [i, turn] of (row.turns ?? []).entries()) {
       register(caseId, identifiers(turn));
       for (const message of turn.steps ?? []) register(caseId, { ...identifiers(message), messageId: message.id });
@@ -267,7 +276,8 @@ export function createCollector(runDir, { logFiles = [] } = {}) {
       if (method === "DevEval.rendererHealth") {
         write("events.ndjson", { kind: "renderer-health", caseId: active, attribution: "renderer-window",
           documentState: ["loading","interactive","complete"].includes(p.state) ? p.state : undefined,
-          login: p.login === true, editor: p.editor === true, workspace: p.workspace === true });
+          login: p.login === true, editor: p.editor === true, workspace: p.workspace === true,
+          workspaceService:['ready','waiting','unobserved'].includes(p.workspaceService) ? p.workspaceService : undefined });
       } else if (method === "Network.requestWillBeSent") {
         const r = p.request, rm = routeMeta(r.url); if (!rm) return;
         const prior = requests.get(p.requestId);
@@ -362,7 +372,7 @@ export function createCollector(runDir, { logFiles = [] } = {}) {
           const sourceTime = row?.at ?? row?.ts ?? row?.timestamp;
           const when = typeof sourceTime === "number" ? safeNumber(sourceTime) :
             typeof sourceTime === "string" && /^\d{4}-\d\d-\d\dT[0-9:.+Z-]{8,32}$/.test(sourceTime) ? sourceTime : undefined;
-          write("backend.ndjson", { kind: "backend", caseId, source: src.source, sourceIndex:index, ids, sourceTime: when,
+          const item = { kind: "backend", caseId, source: src.source, sourceIndex:index, ids, sourceTime: when,
             event: safeName(row.event ?? row.name) ??
               (src.source === "model-trace-registry.ndjson" ? "model.trace" :
                src.source === "engine-trace-registry.ndjson" ? "engine.trace" : undefined),
@@ -370,7 +380,17 @@ export function createCollector(runDir, { logFiles = [] } = {}) {
             component: safeName(row.component ?? row.module), tool: safeName(row.tool ?? row.toolName),
             status: safeName(row.status), httpStatus: safeNumber(row.httpStatus ?? row.status_code),
             durationMs: safeNumber(row.durationMs ?? row.duration_ms), tokens: safeNumber(row.tokens),
-            codes: diagnostics([row.error?.code, row.causeCode, row.code]).codes });
+            codes: diagnostics([row.error?.code, row.causeCode, row.code]).codes };
+          const seq = write("backend.ndjson", item);
+          if (seq && productRegistries.has(path.resolve(file)) &&
+            (src.source === "engine-trace-registry.ndjson" || src.source === "model-trace-registry.ndjson") &&
+            ids.sessionId && ids.messageId && /^[0-9a-f]{32}$/.test(ids.traceId ?? "") &&
+            ids.traceId !== "0".repeat(32) && /^[0-9a-f]{16}$/.test(ids.spanId ?? "") &&
+            ids.spanId !== "0".repeat(16) && Number.isFinite(when)) {
+            const key = caseId + "/" + ids.sessionId + "/" + ids.messageId;
+            if (!turnTraceRecords.has(key)) turnTraceRecords.set(key, []);
+            turnTraceRecords.get(key).push({ seq, source: src.source, ids, sourceTime: when });
+          }
         });
         Object.assign(src, truncated);
       } catch (e) { src.problem = e.code ?? "read-error"; }
@@ -383,6 +403,56 @@ export function createCollector(runDir, { logFiles = [] } = {}) {
     pending = []; requests.clear(); owners.clear(); known.clear();
     return stats;
   }
+
+  function reconcileDesktopTraces(job, row) {
+    if (!closed || (job.special_driver && job.case_id!=="FLOW-SESSION-E2E") ||
+        job.case_id !== row.case_id || !job.run_id || job.run_id !== row.run_id ||
+        row.status !== "completed" || !row.turns.every(turn => turn.status === "completed")) return 0;
+    let matched = 0;
+    for (const turn of row.turns) {
+      if (turn.trace_evidence || turn.submission_correlation==="ambiguous-http" ||
+          (!turn.engine_user_message_observed_at && !turn.assistant_message_id)) continue;
+      const receipt=findAcceptedPromptRequest(row.workspace_network ?? turn.network ?? [],row.workspaceId,turn);
+      if (!receipt) continue;
+      const operationId=receipt.operation_id_source==="response_header" && validOperationId(receipt.operationId)
+        ? receipt.operationId : null;
+      if (!Number.isFinite(row.started_at) || !Number.isFinite(turn.ended_at) || !Number.isFinite(row.ended_at) ||
+          receipt.started_at < row.started_at || turn.ended_at > row.ended_at || receipt.started_at >= turn.ended_at) continue;
+      const key = row.case_id + "/" + turn.sessionId + "/" + turn.messageID;
+      const records = (turnTraceRecords.get(key) ?? []).filter(({ids, sourceTime}) =>
+        sourceTime >= receipt.started_at && sourceTime <= turn.ended_at &&
+        (!ids.caseExecutionId || ids.caseExecutionId === row.run_id) &&
+        (!ids.workspaceId || ids.workspaceId === row.workspaceId) &&
+        (!operationId || !ids.operationId || ids.operationId === operationId));
+      const engine = records.filter(record => record.source === "engine-trace-registry.ndjson");
+      const model = records.filter(record => record.source === "model-trace-registry.ndjson" && record.ids.modelCallId);
+      const engineTraceIds = new Set(engine.map(record => record.ids.traceId));
+      const shared = new Set(model.map(record => record.ids.traceId).filter(traceId => engineTraceIds.has(traceId)));
+      if (shared.size !== 1) continue;
+      const [traceId] = shared;
+      const transportTrace=/^00-([0-9a-f]{32})-[0-9a-f]{16}-[0-9a-f]{2}$/i.exec(receipt.traceparent??"")?.[1];
+      if (transportTrace && transportTrace.toLowerCase()!==traceId) continue;
+      const matchingEngine = engine.filter(record => record.ids.traceId === traceId);
+      const matchingModel = model.filter(record => record.ids.traceId === traceId);
+      const exactModelSpans = matchingModel.flatMap(record => {
+        const engineSeq = matchingEngine.filter(item => item.ids.spanId === record.ids.spanId).map(item => item.seq);
+        return engineSeq.length ? [{spanId:record.ids.spanId, modelCallId:record.ids.modelCallId, modelSeq:record.seq, engineSeq}] : [];
+      });
+      turn.traceId ??= traceId;
+      turn.trace_evidence = {
+        source: "backend-registries",
+        traceId, requestId:receipt.request_id,
+        journal: "../../backend.ndjson",
+        exactModelSpans,
+        records: [...matchingEngine, ...matchingModel]
+          .map(({seq, source, sourceTime, ids}) => ({seq, source, sourceTime, spanId: ids.spanId,
+            ...(ids.modelCallId ? {modelCallId: ids.modelCallId} : {})})),
+      };
+      matched++;
+    }
+    return matched;
+  }
+
   write("events.ndjson", { kind: "capture-start" });
-  return { onEvent, noteRow, setCase, close };
+  return { onEvent, noteRow, setCase, close, reconcileDesktopTraces };
 }

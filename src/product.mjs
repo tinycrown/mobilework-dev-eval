@@ -1,13 +1,103 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const exec = promisify(execFile);
-export async function inspectProduct(config) {
+
+async function lookupWindowsDesktop(cdpUrl,signal) {
+  if (process.platform!=='win32' || !cdpUrl) return null;
+  const port=Number(new URL(cdpUrl).port);
+  if (!Number.isInteger(port) || port<1 || port>65535) return null;
+  const script=String.raw`
+$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+function Read-Switch([string]$line,[string]$name) {
+  $key=[regex]::Escape('--'+$name)
+  $match=[regex]::Match($line,'(?:^|\s)(?:"'+$key+'=(?<value>[^"]+)"|'+$key+'(?:=|\s+)(?:"(?<value>[^"]+)"|(?<value>[^\s"]+)))(?=\s|$)')
+  if($match.Success){$match.Groups['value'].Value}
+}
+function Get-Owners {
+  Get-NetTCPConnection -State Listen -LocalPort ${port} -ErrorAction SilentlyContinue |
+    Where-Object {$_.LocalAddress -in '127.0.0.1','::1','0.0.0.0','::'} |
+    Select-Object -ExpandProperty OwningProcess -Unique
+}
+function Write-BindingError([string]$message) {
+  [pscustomobject]@{error=$message} | ConvertTo-Json -Compress
+}
+$owners=@(Get-Owners)
+if($owners.Count -eq 0){return}
+if($owners.Count -ne 1){Write-BindingError '调试端口对应多个监听进程'; return}
+$owner=$owners[0]
+$processes=@(Get-CimInstance Win32_Process -Filter "ProcessId = $owner OR ParentProcessId = $owner")
+$main=$processes | Where-Object ProcessId -eq $owner | Select-Object -First 1
+if($main.Name -ne 'electron.exe' -or !$main.ExecutablePath){
+  Write-BindingError '调试端口未由可确认的 Electron 进程监听'; return
+}
+$renderers=@($processes | Where-Object {
+  $_.ParentProcessId -eq $owner -and $_.ExecutablePath -ieq $main.ExecutablePath -and
+  (Read-Switch $_.CommandLine 'type') -eq 'renderer' -and
+  (Read-Switch $_.CommandLine 'remote-debugging-port') -eq '${port}'
+})
+$profiles=@(Read-Switch $main.CommandLine 'user-data-dir'; foreach($child in $renderers){Read-Switch $child.CommandLine 'user-data-dir'})
+$appPaths=@(foreach($child in $renderers){Read-Switch $child.CommandLine 'app-path'})
+$current=@(Get-Owners)
+$again=Get-CimInstance Win32_Process -Filter "ProcessId = $owner"
+if($current.Count -ne 1 -or $current[0] -ne $owner -or $again.CreationDate -ne $main.CreationDate){
+  Write-BindingError '读取运行目录期间调试进程已更换'; return
+}
+[pscustomobject]@{pid=$owner; exe=$main.ExecutablePath; profiles=$profiles; appPaths=$appPaths} | ConvertTo-Json -Compress
+`;
+  let stdout;
+  try {
+    ({stdout}=await exec('powershell.exe',['-NoProfile','-NonInteractive','-Command',script],
+      {windowsHide:true,timeout:8000,signal}));
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw Error(error.killed?'读取 Windows 调试进程信息超时':'无法读取 Windows 调试进程信息',{cause:error});
+  }
+  const instance=stdout.trim()?JSON.parse(stdout):null;
+  if (instance?.error) throw Error(instance.error);
+  return instance;
+}
+
+async function resolveRuntimeProfile(config,lookup,signal) {
+  const instance=await lookup(config.cdpUrl,signal);
+  if (!instance) return null;
+  const root=await realpath(config.clientRoot);
+  const exe=await realpath(instance.exe);
+  const relative=path.relative(root,exe);
+  if (!Number.isInteger(instance.pid) || instance.pid<=0 || !relative || path.isAbsolute(relative) ||
+      relative.split(path.sep)[0]==='..' || path.basename(exe).toLowerCase()!=='electron.exe') {
+    throw Error('调试端口的 Electron 进程与被测工作树不一致');
+  }
+  const appRoot=await realpath(path.join(root,'apps','desktop','electron'));
+  for (const appPath of instance.appPaths??[]) {
+    if (!path.isAbsolute(appPath) || path.relative(appRoot,await realpath(appPath))!=='') {
+      throw Error('调试窗口的应用目录与被测工作树不一致');
+    }
+  }
+  const users=[];
+  for (const profile of instance.profiles??[]) {
+    if (!path.isAbsolute(profile)) throw Error('调试进程的 Electron 用户目录不是绝对路径');
+    const resolved=await realpath(profile);
+    if (!users.some(item=>path.relative(item,resolved)==='')) users.push(resolved);
+  }
+  if (users.length>1 || (users.length===0 && !config.electronUserData)) {
+    throw Error('无法唯一确认当前调试进程的 Electron 用户目录');
+  }
+  const configured=config.electronUserData?await realpath(config.electronUserData):null;
+  const userDataDir=users[0] ?? configured;
+  if (configured && path.relative(userDataDir,configured)!=='') {
+    throw Error('配置的 Electron 用户目录与当前调试进程不一致');
+  }
+  return {pid:instance.pid,userDataDir};
+}
+
+export async function inspectProduct(config,{live=true,signal,lookupDesktop=lookupWindowsDesktop}={}) {
   const root = config.clientRoot;
   const meta = { checkout: root, traceFiles: [], warnings: [] };
   try {
@@ -18,16 +108,32 @@ export async function inspectProduct(config) {
   } catch (error) { meta.warnings.push('产品版本信息不可用：' + error.message); }
   try { meta.commit = (await exec('git',['-C',root,'rev-parse','HEAD'],{ timeout:3000,windowsHide:true })).stdout.trim(); }
   catch { meta.commit = null; }
+  if (meta.commit) {
+    try {
+      const {stdout:diff} = await exec('git',['-C',root,'diff','--no-ext-diff','--no-textconv','--binary','HEAD','--'],
+        { encoding:'buffer', maxBuffer:16*1024*1024, timeout:8000, windowsHide:true });
+      meta.trackedDiffSha256=createHash('sha256').update(diff).digest('hex');
+      meta.trackedChanges=diff.length>0;
+    } catch { meta.warnings.push('被测工作树的跟踪文件修改指纹不可用'); }
+  }
   try {
     const mod = async file => import(pathToFileURL(path.join(root,file)).href);
     const {default:identity} = await mod('apps/desktop/electron/app-identity.cjs');
     const {resolveElectronUserDataDir} = await mod('packages/mobilework-paths/index.mjs');
     const {createDesktopPathContext} = await mod('apps/desktop/electron/desktop-path-context.mjs');
     const {dataDirName} = identity.resolveAppIdentity({dev:true});
-    const userData = config.electronUserData || resolveElectronUserDataDir(process.env,{dev:true,homeDir:homedir(),dirName:dataDirName});
+    const runtime=live?await resolveRuntimeProfile(config,lookupDesktop,signal):null;
+    const userData=runtime?.userDataDir || config.electronUserData ||
+      resolveElectronUserDataDir(process.env,{dev:true,homeDir:homedir(),dirName:dataDirName});
     const paths = createDesktopPathContext({systemHomeDir:homedir(), userDataDir:userData, dataDirName, dev:true});
+    if (runtime) meta.desktopRuntime=runtime;
+    meta.modelProxyPortFile=paths.runtime.modelProxyPortPath;
     meta.traceFiles = [paths.runtime.modelTraceRegistryPath,paths.runtime.engineTraceRegistryPath].filter(Boolean);
-  } catch (error) { meta.warnings.push('未能推导产品遥测文件，可用 logFiles 指定：' + error.message); }
+  } catch (error) {
+    signal?.throwIfAborted();
+    meta.runtimeBindingError=error.message;
+    meta.warnings.push('未能确认产品运行目录：'+error.message);
+  }
   return meta;
 }
 export async function catalogHash(root) {
