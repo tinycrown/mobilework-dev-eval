@@ -1,11 +1,12 @@
 import {execFile} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {createRequire} from 'node:module';
-import {mkdir,readFile,writeFile,copyFile,link,unlink} from 'node:fs/promises';
+import {mkdir,readFile,writeFile,copyFile,link,rm} from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {promisify,isDeepStrictEqual} from 'node:util';
 import {resolveModelProxy} from './special-model.mjs';
+import {pythonCandidates,resolveBun} from './runtime-tools.mjs';
 import {sha256File} from './hash.mjs';
 
 const execute = promisify(execFile);
@@ -31,7 +32,7 @@ async function shell(file,args,options={}) {
 async function replay(job,s,config,signal) {
   const out=path.join(job.folder,'late-replay');
   await mkdir(out);
-  const bun=config.bunPath || path.join(config.clientRoot,'apps/desktop/resources/sidecars',binary('bun'));
+  const bun=resolveBun(config);
   const fixture=job.inputs[0];
   const run=await shell(bun,['run','--tsconfig-override',path.join(config.clientRoot,'apps/app/tsconfig.json'),script('late-session.ts'),
     fixture.path,out,config.clientRoot,job.run_id],{cwd:job.workspace,signal,timeout:60000});
@@ -61,10 +62,21 @@ const tool={type:'function',function:{name:'execute_order_etl',description:'在�
  type:'object',required:['runtime',...queryKeys],properties:{runtime:{type:'string',enum:['python','node']},...Object.fromEntries(queryKeys.map(key=>[key,{type:'string'}]))}}}};
 const system='你负责订单 ETL，需实际调用工具并自行编写 SQLite 查询。工具按 runtime 启动相应进程并用你的四条查询生成工作簿和摘要。表 orders(order_id TEXT,region TEXT,status TEXT,amount TEXT,amount_cents INTEGER)，每条原始 CSV 一行；空金额和 invalid 的 amount_cents 为 NULL，有效数是精确整数分。仅允许单条只读 SELECT/WITH，不修改表。details 输出去重有效 paid 行四列 order_id,region,status,amount；regions 输出 region,region_cents（按区域有效paid金额分）；anomalies 返回所有去重无效金额行四列，保留 status；counts 返回一行 input_rows,exact_duplicates_removed,unique_rows,paid_valid_rows,total_cents,missing_amount_all_unique_rows,invalid_amount_all_unique_rows。工具用 anomalies 筛出 paid 无效订单号、用 regions 转金额字符串。请自行实现去重和过滤。不要猜参考数值。';
 
-async function ask(proxy,body,signal) {
-  const r=await fetch(proxy.baseURL+'/chat/completions',{method:'POST',redirect:'error',
-    headers:{'content-type':'application/json'},body:JSON.stringify(body),
-    signal:AbortSignal.any([signal,AbortSignal.timeout(120000)])});
+async function ask(proxy,body,signal,timeoutMs=120000) {
+  const localTimeout=AbortSignal.timeout(timeoutMs);
+  let r;
+  try {
+    r=await fetch(proxy.baseURL+'/chat/completions',{method:'POST',redirect:'error',
+      headers:{'content-type':'application/json'},body:JSON.stringify(body),
+      signal:AbortSignal.any([signal,localTimeout])});
+  } catch (error) {
+    if (localTimeout.aborted && !signal.aborted) {
+      throw Object.assign(Error('模型代理非流式请求在 '+Math.round(timeoutMs/1000)+'s 内未返回',{cause:error}),{
+        name:'TimeoutError',code:'MODEL_PROXY_FETCH_TIMEOUT'
+      });
+    }
+    throw error;
+  }
   if(!r.ok)throw blocked('客户端模型代理返回 HTTP '+r.status);
   const data=await r.json(),message=data.choices?.[0]?.message;
   const call=message?.tool_calls?.find(x=>x.function?.name===tool.function.name);
@@ -87,7 +99,7 @@ async function orders(job,s,context) {
     if(!['EXDEV','EPERM','EACCES','ENOTSUP'].includes(e.code))throw e;
     await copyFile(process.execPath,node);
   }
-  try { await runOrders(job,s,context,evidence,bin,node); } finally { await unlink(node); }
+  try { await runOrders(job,s,context,evidence,bin,node); } finally { await rm(node,{force:true,maxRetries:5,retryDelay:100}).catch(()=>{}); }
 }
 async function runOrders(job,s,{config,signal,save,product},evidence,bin,node) {
   const env={SystemRoot:process.env.SystemRoot,windir:process.env.windir,PATH:bin,
@@ -114,7 +126,8 @@ async function runOrders(job,s,{config,signal,save,product},evidence,bin,node) {
   await saveJson(path.join(evidence,'model-request.json'),body); s.artifacts.push('fallback/model-request.json');
   const requestRecord={startedAt:new Date().toISOString(),providerID:proxy.providerID};
   s.modelRequests=[requestRecord];s.toolExecutions=[];await save();
-  const request=await ask(proxy,body,signal);
+  const fetchTimeoutMs=Math.min(Math.max(120000,Math.round((job.timeout_s??300)*600)),300000);
+  const request=await ask(proxy,body,signal,fetchTimeoutMs);
   Object.assign(requestRecord,request.evidence,{endedAt:new Date().toISOString()});
   s.model=request.evidence;
   await saveJson(path.join(evidence,'model-plan.json'),request);
@@ -145,10 +158,14 @@ async function runOrders(job,s,{config,signal,save,product},evidence,bin,node) {
   // Independent audit process uses a separate environment, after Node exits.
   const auditJob=path.join(evidence,'audit-job.json');
   await saveJson(auditJob,{case_id:job.case_id,inputs:[source],output_dir:job.output_dir});
-  const py=job.pythonPath || (process.platform==='win32'?path.join(config.clientRoot,'apps/desktop/resources/sidecars/python/python.exe'):'python3');
-  const audit=await shell(py,[path.join(here,'office_audit.py'),auditJob],{signal,timeout:45000});
+  let audit;
+  for(const py of pythonCandidates(job.pythonPath,config.clientRoot)){
+    const args=py==='py'?['-3']:[];
+    audit=await shell(py,[...args,'-I','-X','utf8',path.join(here,'office_audit.py'),auditJob],{signal,timeout:45000});
+    if(audit.exitCode===0)break;
+  }
   await saveJson(path.join(evidence,'office-audit.json'),audit);s.artifacts.push('fallback/office-audit.json');
-  if(audit.exitCode!==0)add(s,'独立解析工作簿并同原始 CSV 核对',null,'独立审计器不可用');
+  if(audit?.exitCode!==0)add(s,'独立解析工作簿并同原始 CSV 核对',null,'独立审计器不可用');
   else s.checks.push(...JSON.parse(audit.stdout));
 }
 export async function runSpecialFaults(job,row,context) {

@@ -49,8 +49,8 @@ test('only the read-only preview is retried after a CDP timeout',async()=>{
       assert.deepEqual(await result,{name:'receipt.md'});
       assert.deepEqual(calls,['transcript','click','preview','preview']);
     }else{
-      await assert.rejects(result,error=>error===timeout);
-      assert.deepEqual(calls,['transcript','click']);
+      assert.deepEqual(await result,{name:'receipt.md'});
+      assert.deepEqual(calls,['transcript','click','preview']);
     }
   }
 });
@@ -148,15 +148,20 @@ test('a workspace registration outside the case directory prevents desktop submi
 });
 
 test('INT-05 sends via the renderer and verifies the scoped engine receipt before opening the real preview',async t=>{
-  for (const variant of ['original prompt','mismatched persisted prompt','desktop output unavailable']) await t.test(variant,async t=>{
+  for (const variant of ['original prompt','delayed skill discovery','incomplete skill catalog','mismatched persisted prompt',
+    'desktop output unavailable','engine evidence unavailable','preview unavailable']) await t.test(variant,async t=>{
     const {job,skillFile,orderFile,outputFile}=await receiptFixture(t);
     const correctPrompt=variant!=='mismatched persisted prompt';
     const desktopAvailable=variant!=='desktop output unavailable';
+    const engineEvidenceAvailable=variant!=='engine evidence unavailable';
+    const previewAvailable=variant!=='preview unavailable';
+    const engineChecks=['passed',!correctPrompt?'failed':engineEvidenceAvailable?'passed':'unverified',
+      correctPrompt&&engineEvidenceAvailable?'passed':'unverified','unverified'];
     const signal=AbortSignal.timeout(5000);
     const ws={id:'ws_fixture',path:job.workspace},sid='ses_fixture',messageID='msg_user';
     const owner='msg_delivery',finalId='msg_final',operationId='op_'+'a'.repeat(64);
     const row={turns:[]},network=[],actions=[];
-    let draft='',submittedPrompt,lastSavedChecks;
+    let draft='',submittedPrompt,lastSavedChecks,skillReads=0;
     const save=async()=>{ lastSavedChecks=row.special?.checks.map(check=>check.status); };
     const baseRoute='#/workspace/'+ws.id+'/session';
     const editor={
@@ -199,6 +204,7 @@ test('INT-05 sends via the renderer and verifies the scoped engine receipt befor
         actions.push('card');
       }else if(expression.includes('const tabs=')){
         actions.push('preview');
+        if(!previewAvailable)throw Object.assign(Error('预览内容等待超时'),{name:'TimeoutError'});
         value={name:'receipt.md',values:['MW-TEST-021','SKILL-3751']};
       }else if(expression.includes('modelRejected:')){
         value={users:[],modelRejected:false};
@@ -207,7 +213,7 @@ test('INT-05 sends via the renderer and verifies the scoped engine receipt befor
         dom.location.hash=baseRoute+'/'+sid;
         value={id:messageID,route:dom.location.hash,state:'matched'};
       }else if(expression.includes('.markdown-content.prose')){
-        assert.deepEqual(lastSavedChecks,['passed','passed','passed','unverified']);
+        assert.deepEqual(lastSavedChecks,engineChecks);
         if (!desktopAvailable) throw Object.assign(Error('桌面回读已断开'),{code:'CDP_CONNECTION_LOST'});
         value={text:'已交付',stopped:true};
       }else if(expression.includes('const picker=document.querySelector')){
@@ -221,8 +227,18 @@ test('INT-05 sends via the renderer and verifies the scoped engine receipt befor
     const tool=(tool,callID,input,output)=>({type:'tool',tool,callID,state:{status:'completed',input,output}});
     const parent={role:'assistant',sessionID:sid,parentID:messageID};
     const readEngine=async route=>{
-      if(route==='/skill')return [{name:'qa-receipt',scope:'project',location:skillFile,content:await readFile(skillFile,'utf8')}];
-      if(route==='/session/'+sid)return {id:sid,directory:job.workspace};
+      if(route==='/skill'){
+        skillReads++;
+        assert.equal(submittedPrompt,undefined);
+        if(variant==='delayed skill discovery'&&skillReads===1)
+          throw Object.assign(Error('技能目录暂未就绪'),{code:'WORKSPACE_REQUEST_TIMEOUT'});
+        if(variant==='incomplete skill catalog'&&skillReads===1)return [{name:'qa-receipt',scope:'global',location:skillFile,content:'尚未刷新'}];
+        return [{name:'qa-receipt',scope:'project',location:skillFile,content:await readFile(skillFile,'utf8')}];
+      }
+      if(route==='/session/'+sid){
+        if(!engineEvidenceAvailable)throw Object.assign(Error('会话证据读取超时'),{code:'WORKSPACE_REQUEST_TIMEOUT'});
+        return {id:sid,directory:job.workspace};
+      }
       assert.equal(route,'/session/'+sid+'/message');
       assert.ok(submittedPrompt);
       await writeFile(outputFile,'工单 MW-TEST-021 和核验 SKILL-3751');
@@ -244,23 +260,30 @@ test('INT-05 sends via the renderer and verifies the scoped engine receipt befor
       readWorkspace:async()=>({state:'applied',appliedRevision:'abc'}),
     })};
     const run=runSpecialInteraction(job,row,{getDesktop:async()=>desktop,signal,save});
-    if(correctPrompt&&desktopAvailable){
+    if(desktopAvailable){
       await run;
-      assert.deepEqual(row.special.checks.map(check=>check.status),Array(4).fill('passed'));
-      assert.deepEqual(actions,['input','send','card','preview']);
-      assert.equal(row.special.receipt.callId,'call_file');
-      assert.equal(row.special.submission.operationId,operationId);
-      assert.equal(row.special.submission.channel,'desktop');
-      assert.deepEqual(row.special.submission.partIds,['prt_prompt']);
+      const previewAttempted=correctPrompt&&engineEvidenceAvailable;
+      assert.deepEqual(row.special.checks.map(check=>check.status),previewAttempted&&previewAvailable ? Array(4).fill('passed') : engineChecks);
+      assert.deepEqual(actions,previewAttempted?['input','send','card','preview']:['input','send']);
+      assert.equal(skillReads,['delayed skill discovery','incomplete skill catalog'].includes(variant)?2:1);
+      if(variant==='delayed skill discovery')assert.equal(row.special.engine_poll_timeouts,1);
+      assert.equal(row.turns[0].status,'completed');
       assert.equal(row.turns[0].assistant_message_id,finalId);
-      assert.equal(row.special.preview.name,'receipt.md');
+      if(previewAttempted){
+        assert.equal(row.special.receipt.callId,'call_file');
+        assert.equal(row.special.submission.operationId,operationId);
+        assert.equal(row.special.submission.channel,'desktop');
+        assert.deepEqual(row.special.submission.partIds,['prt_prompt']);
+      }
+      if(previewAttempted&&previewAvailable)assert.equal(row.special.preview.name,'receipt.md');
+      else assert.equal(row.special.preview,undefined);
+      if(!previewAvailable)assert.equal(row.special.checks[3].error.type,'TimeoutError');
     }else{
-      await assert.rejects(run,correctPrompt?/桌面回读已断开/:/引擎回执未绑定桌面原始用户消息/);
+      await assert.rejects(run,/桌面回读已断开/);
       assert.deepEqual(actions,['input','send']);
       const saved=JSON.parse(await readFile(path.join(job.folder,'interaction-observations.json'),'utf8'));
-      assert.deepEqual(saved.checks.map(check=>check.status),
-        correctPrompt?['passed','passed','passed','unverified']:['passed','unverified','unverified','unverified']);
-      assert.equal(saved.engineTerminal?.assistantId,correctPrompt?finalId:undefined);
+      assert.deepEqual(saved.checks.map(check=>check.status),engineChecks);
+      assert.equal(saved.engineTerminal?.assistantId,finalId);
       assert.equal(saved.preview,undefined);
     }
   });
@@ -283,10 +306,15 @@ test('team runs bind only the scoped accepted operation receipt to the persisted
   const operationId='op_'+'a'.repeat(64);
   for(const [label,receiptOverrides] of [
     ['matched receipt',{}],
+    ['late exact roles',{}],
+    ['child evidence unavailable',{}],
     ['receipt from another workspace',{workspaceId:'ws_other'}],
     ['receipt for another message',{messageID:'msg_other'}],
     ['receipt without response header',{operationId:null,operation_id_source:null}],
     ['receipt lost after dispatch',null],
+    ['socket reset after dispatch',null],
+    ['gateway response after dispatch',null],
+    ['auth rejected before dispatch',null],
   ])await t.test(label,async()=>{
     const folder=await mkdtemp(path.join(root,'case-'));
     const workspace=path.join(folder,'workspace');
@@ -296,12 +324,12 @@ test('team runs bind only the scoped accepted operation receipt to the persisted
     let savedSubmit;
     const save=async()=>{ if(row.turns[0])savedSubmit=JSON.parse(JSON.stringify(row.turns[0])); };
     const sid='ses_parent';
-    let sent,reads=0;
+    let sent,reads=0,agentReads=0,childReads=0;
     const assistant=(sessionID,parentID,agent,parts)=>({
       info:{sessionID,parentID,agent,id:'msg_answer_'+agent,role:'assistant',time:{completed:1},finish:'stop'},parts
     });
     const readEngine=async route=>{
-      if(route==='/agent')return agents;
+      if(route==='/agent')return ++agentReads===1&&label==='late exact roles'?agents.slice(0,1):agents;
       if(route==='/session/'+sid+'/message'){
         reads++;
         if(reads===1){
@@ -322,6 +350,8 @@ test('team runs bind only the scoped accepted operation receipt to the persisted
         ];
       }
       const [,member,messages]=/^\/session\/ses_([ab])(\/message)?$/.exec(route);
+      if(label==='child evidence unavailable'&&member==='a')throw Error('子会话读取失败');
+      if(label==='late exact roles'&&member==='a'&&messages&&++childReads===1)return [];
       const sessionID='ses_'+member;
       return messages ? [
         {info:{sessionID,id:'msg_child_'+member,role:'user',agent:member}},
@@ -340,21 +370,41 @@ test('team runs bind only the scoped accepted operation receipt to the persisted
       assert.equal(savedSubmit.messageID,messageID);
       assert.deepEqual(savedSubmit.submitted_part_ids,[partId]);
       sent=data;
+      if (label==='socket reset after dispatch') throw new TypeError('socket closed',{cause:{code:'ECONNRESET'}});
+      if (label==='gateway response after dispatch') throw Object.assign(Error('worker unavailable'),{httpStatus:502});
+      if (label==='auth rejected before dispatch') throw Object.assign(Error('auth rejected'),{httpStatus:403});
       if (!receiptOverrides) throw Object.assign(Error('fixture receipt timed out'),{code:'WORKSPACE_REQUEST_TIMEOUT'});
       return {status:204,workspaceId:row.workspaceId,sessionId:sid,messageID,
         operationId,operation_id_source:'response_header',...receiptOverrides};
     };
     const desktop={run:async (job,row,{exercise})=>exercise({job,row,signal,save,ws:{id:row.workspaceId},
       readEngine,engineWrite,client:{send:async()=>({result:{value:[team]}})}})};
-    await runSpecialInteraction(job,row,{config:{clientRoot:root},getDesktop:async()=>desktop,signal,save});
+    const run=()=>runSpecialInteraction(job,row,{config:{clientRoot:root},getDesktop:async()=>desktop,signal,save});
+    if (label==='auth rejected before dispatch'){
+      await assert.rejects(run(),/auth rejected/);
+      assert.equal(reads,0);
+      assert.equal(row.turns[0].desktop_submit_state,'not-submitted');
+      assert.equal(row.turns[0].submission_http_status,403);
+      return;
+    }
+    await run();
     assert.equal(reads,2);
-    assert.ok(row.special.checks.every(check=>check.status==='passed'));
-    assert.equal(row.turns[0].submission_http_status,receiptOverrides?204:undefined);
-    if (!receiptOverrides) assert.equal(row.turns[0].submission_error.code,'WORKSPACE_REQUEST_TIMEOUT');
+    assert.deepEqual(row.special.checks.map(check=>check.status),
+      label==='child evidence unavailable'?['passed','passed','unverified','passed']:Array(4).fill('passed'));
+    if(label==='late exact roles'){
+      assert.equal(agentReads,2);
+      assert.equal(childReads,2);
+    }
+    if(label==='child evidence unavailable')assert.ok(row.special.children.some(item=>item.member==='b'&&item.passed));
+    const validReceipt=['matched receipt','late exact roles','child evidence unavailable','receipt without response header'].includes(label);
+    assert.equal(row.turns[0].submission_http_status,validReceipt?204:undefined);
+    assert.equal(row.turns[0].submission_receipt_mismatch,label.startsWith('receipt from')||label.startsWith('receipt for')?true:undefined);
+    if (label==='receipt lost after dispatch') assert.equal(row.turns[0].submission_error.code,'WORKSPACE_REQUEST_TIMEOUT');
+    if (!receiptOverrides) assert.ok(row.turns[0].submission_error.message);
     assert.ok(Number.isFinite(row.turns[0].engine_user_message_verified_at));
     assert.ok(Number.isFinite(row.turns[0].engine_terminal_verified_at));
     assert.equal(row.turns[0].desktop_submit_state,'settled');
-    if(label==='matched receipt'){
+    if(validReceipt&&label!=='receipt without response header'){
       assert.equal(row.turns[0].operationId,operationId);
       assert.equal(row.turns[0].operation_id_source,'response_header');
       assert.equal(row.special.submission.engineMessageObserved,true);

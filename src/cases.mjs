@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { copyFile, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { sha256File } from './hash.mjs';
 import { hasSpecialDriver } from './special-cases.mjs';
 import { recoveryCases, recoveryCaseIds } from './recovery-catalog.mjs';
@@ -13,6 +15,7 @@ const scenarios = {
 };
 const conversation = new Set(['SES-01', 'SES-02', 'FIL-01', 'FIL-02', 'FIL-03', 'FIL-21', 'OPS-C09', 'OPS-C03', 'OPS-C20']);
 const fileTasks = new Set(['FIL-01', 'FIL-02', 'FIL-03', 'FIL-21']);
+const exec = promisify(execFile);
 
 // Resolve both the lexical path and any symlinks before copying a dataset input.
 async function sourceFile(root, relative, datasetRoot) {
@@ -70,26 +73,58 @@ export async function prepareCases(config, runDir) {
       input_dir:path.join(workspace,'inputs'), output_dir:path.join(workspace,'output'),
       result_path:path.join(folder,'result.json'), scenario_id:scenarios[id] ?? null,
       permission_mode:['INT-02','INT-03'].includes(id) ? 'default' : 'full',
-      timeout_s:config.caseTimeoutSeconds ?? c.benchmark?.timeout_s ?? (hasSpecialDriver(id) ? 600 : 180),
+      timeout_s:config.caseTimeoutSeconds ?? c.benchmark?.timeout_s,
       inputs:[], attachments:[], expected:c.expected ?? {}, trace:c.trace ?? {},
       catalog_sha256:catalogHash, pythonPath:pythonPath ?? null,
     };
     const internal = builtinCaseIds.has(id);
+    const workbuddy = c.source === 'workbuddy-official' && c.driver === 'workbuddy';
+    const adapter = workbuddy && path.join(root, 'workbuddy', 'adapter.py');
+    const hasAdapter = adapter && (await stat(adapter).catch(() => null))?.isFile();
     if (internal) {
       job.builtin_catalog_sha256 = builtinCatalogHash;
       job.transport = c.transport;
       if (recoveryCaseIds.includes(id)) job.recovery_catalog_sha256 = recoveryCatalogHash;
     }
-    if (!Number.isSafeInteger(job.timeout_s) || job.timeout_s <= 0 || job.timeout_s * 1000 > 2147483647) throw new Error('题目超时配置无效 '+id);
+
     if (hasSpecialDriver(id)) {
       if (c.driver === 'scenario' && (internal || c.source === 'mobilework-v1.1')) job.special_driver = id;
       else job.blockedReason = '同名专项用例的来源或驱动与内部数据集不符。';
-    } else if (!conversation.has(id) && !scenarios[id]) job.blockedReason = '本项目尚未为此用例配置前置动作和验收驱动。';
+    } else if (workbuddy && !hasAdapter) {
+      job.blockedReason = 'WorkBuddy 需要包含原始素材与评分适配器的联合基线目录。';
+    } else if (!workbuddy && !conversation.has(id) && !scenarios[id]) job.blockedReason = '本项目尚未为此用例配置前置动作和验收驱动。';
     if (conversation.has(id) && (c.driver !== 'conversation' || c.source !== 'mobilework-v1.1')) {
       job.blockedReason = '同名用例的来源或驱动与已支持的内部对话题不符。';
     }
+    job.prompts = promptsFor(c,job);
+    // Give ordinary multi-turn dialogues a budget for each required turn.
+    const rounds = conversation.has(id) ? Math.max(1, job.prompts.length) : 1;
+    job.timeout_s ??= hasSpecialDriver(id) ? 600 : 180 * rounds;
+    if (!Number.isSafeInteger(job.timeout_s) || job.timeout_s <= 0 || job.timeout_s * 1000 > 2147483647) throw new Error('题目超时配置无效 '+id);
+    if (conversation.has(id) && !job.prompts.some(p=>typeof p==='string' && p.trim())) job.blockedReason = '对话用例缺少题面。';
     await mkdir(path.dirname(folder), {recursive:true});
     await mkdir(folder); // Existing run folders must never be overwritten.
+    if (hasAdapter) {
+      try {
+        job.workbuddy_adapter = await sourceFile(root, 'workbuddy/adapter.py', root);
+        const {stdout}=await exec(pythonPath ?? (process.platform==='win32'?'python':'python3'),[
+          '-I','-X','utf8',job.workbuddy_adapter,'stage','--case-id',id,'--workspace',workspace,
+        ],{timeout:90_000,windowsHide:true,maxBuffer:1024*1024});
+        const fixture=JSON.parse(stdout);
+        if (path.resolve(fixture.workspace??'')!==workspace || !Array.isArray(fixture.prompts)
+            || fixture.prompts.length!==1 || typeof fixture.prompts[0]!=='string' || !fixture.prompts[0].trim()
+            || !/^[a-f0-9]{64}$/.test(fixture.workspace_sha256??'')) {
+          throw new Error('适配器返回了无效的工作区、题面或素材指纹');
+        }
+        job.prompts=fixture.prompts;
+        job.workbuddy_fixture=fixture;
+        // Candidate files stay in the original task layout, official grading scans that layout.
+        job.input_dir=workspace;
+        job.output_dir=path.join(folder,'desktop-observed');
+      } catch(error) {
+        job.blockedReason='WorkBuddy 素材准备失败：'+String(error.message).split(/\r?\n/)[0];
+      }
+    }
     for (const dir of [job.input_dir,job.output_dir,job.peerWorkspace].filter(Boolean)) await mkdir(dir,{recursive:true});
     const assetRoot = root && path.resolve(root,c.asset_root ?? 'mobilework/');
     const inputNames = new Set();
@@ -118,8 +153,6 @@ export async function prepareCases(config, runDir) {
       await copyFile(origin,job.reference_path);
       job.reference_sha256 = await sha256File(job.reference_path);
     }
-    job.prompts = promptsFor(c,job);
-    if (conversation.has(id) && !job.prompts.some(p=>typeof p==='string' && p.trim())) job.blockedReason = '对话用例缺少题面。';
     await writeFile(path.join(folder,'case.json'),JSON.stringify(c,null,2)+'\n');
     await writeFile(path.join(folder,'job.json'),JSON.stringify(job,null,2)+'\n');
     jobs.push(job);

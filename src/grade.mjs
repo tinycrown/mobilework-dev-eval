@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { sha256File } from './hash.mjs';
-import { findAcceptedPromptRequest, findPromptReceipt, findRoundReceipts, submissionReceiptLabel, validOperationId } from './submission-receipt.mjs';
+import { findAcceptedPromptRequest, findPromptReceipt, findRoundReceipts, submissionReceiptLabel } from './submission-receipt.mjs';
 
 const exec = promisify(execFile);
 const officeAudit = fileURLToPath(new URL('./office_audit.py',import.meta.url));
@@ -42,11 +42,15 @@ function checkApproval(job, row, turn) {
     return checks;
   }
   const r = a.http_reply;
+  const replyBound = a.ui_request_id == null || r.workspaceId == null || !Number.isFinite(r.started_at) ||
+    !Number.isFinite(a.clicked_at) ? null : a.ui_request_id === a.request_id && r.workspaceId === row.workspaceId &&
+      r.started_at >= a.clicked_at && r.path === '/workspace/'+encodeURIComponent(row.workspaceId)+
+        '/mobilecoder/permission/'+encodeURIComponent(a.request_id)+'/reply';
   const joined = (a.final_reads ?? []).find(x => x.callID === a.read.callID && x.messageID === a.read.messageID);
   return [
     check('父轮和子会话属于本题',a.parent_message_id === turn.messageID && a.parent_session_id === turn.sessionId && Boolean(a.task_call_id)),
-    check('按钮决策与同一审批 HTTP 回执一致',a.label === (allow?'允许一次':'拒绝') && r.permission_reply === (allow?'once':'reject') &&
-      r.method === 'POST' && r.path?.endsWith('/permission/'+a.request_id+'/reply') && r.http_status >= 200 && r.http_status < 300),
+    check('按钮决策与同一审批 HTTP 回执一致',replyBound == null ? null : replyBound && a.label === (allow?'允许一次':'拒绝') &&
+      r.permission_reply === (allow?'once':'reject') && r.method === 'POST' && r.http_status >= 200 && r.http_status < 300),
     check('子工具读取终态',!joined ? null : allow ? joined.status === 'completed' && joined.contains_code === true :
       joined.status === 'error' && Boolean(joined.error) && a.final_reads.every(x => x.status !== 'completed' && !x.contains_code)),
     check('父轮可见回复与读取决策一致',turn.visible_text != null ? turn.visible_text.includes('PERM-7653') === allow : null)
@@ -56,12 +60,16 @@ function checkSwitch(row,turn) {
   const w = row.scenario_evidence?.workspace;
   if (!w?.peer_view || w.switches?.length !== 2 || !w.background_assistant_id) return [check('工作区往返和后台完成回执',null)];
   const [b,a]=w.switches;
+  const routed=w.workspace_a !== w.workspace_b && w.sessionId === turn.sessionId && w.parent_message_id === turn.messageID &&
+    w.peer_view.matches && w.peer_view.original_visible === false && b.target_id === w.workspace_b && a.target_id === w.workspace_a;
+  const bList=Array.isArray(b.listed_session_ids) ? !b.listed_session_ids.includes(turn.sessionId) : null;
+  const aList=Array.isArray(a.listed_session_ids) ? a.listed_session_ids.includes(turn.sessionId) : null;
+  const isolation=!routed || bList===false || aList===false ? false : bList===true && aList===true ? true : null;
   return [
     check('任务在 B 驻留期间后台完成',w.accepted_at <= b.entered_at && b.entered_at <= w.background_completed_at && w.background_completed_at <= a.entered_at),
-    check('B 未展示 A，A 返回正确轮次',w.workspace_a !== w.workspace_b && w.sessionId === turn.sessionId && w.parent_message_id === turn.messageID &&
-      w.peer_view.matches && w.peer_view.original_visible === false && b.target_id === w.workspace_b && a.target_id === w.workspace_a &&
-      Array.isArray(b.listed_session_ids) && !b.listed_session_ids.includes(turn.sessionId) && a.listed_session_ids?.includes(turn.sessionId)),
-    check('后台与返回时助手回复一致',turn.assistant_message_id === w.background_assistant_id && w.background_text?.includes('RUN-A-294') && turn.visible_text?.includes('RUN-A-294'))
+    check('B 未展示 A，A 返回正确轮次',isolation,isolation===null?'有工作区列表未读回':undefined),
+    check('后台与返回时助手回复一致',turn.visible_text == null ? null :
+      turn.assistant_message_id === w.background_assistant_id && w.background_text?.includes('RUN-A-294') && turn.visible_text.includes('RUN-A-294'))
   ];
 }
 function readInput(tool) {
@@ -115,20 +123,20 @@ function checkFiles(job,row,turn,{engine=false}={}) {
   const checks=engine ? [] : [check('同一草稿的三个附件',
     Array.isArray(draft) ? isDeepStrictEqual(draft.map(filename).sort(),[...names].sort()) : null)];
   const text = (engine ? turn.text : turn.visible_text) ?? '';
-  const values=[/MW-TEST-021/,/(?<![\d.])100(?:\.0+)?(?![\d.])/,/黎明/];
   const oracle=job.expected.oracle;
   const literal=value=>typeof value==='string' && value.length ?
     new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')) : null;
-  const engineValues=engine ? {
-    'work-order.txt':literal(oracle?.order),
+  const defaults={'work-order.txt':/MW-TEST-021/,'orders.csv':/(?<![\d.])100(?:\.0+)?(?![\d.])/,'delivery.docx':/黎明/};
+  const patterns={
+    'work-order.txt':literal(oracle?.order) ?? (engine ? null : defaults['work-order.txt']),
     'orders.csv':Number.isSafeInteger(oracle?.total) ?
-      new RegExp('(?<![\\d.])'+oracle.total+'(?:\\.0+)?(?![\\d.])') : null,
-    'delivery.docx':literal(oracle?.owner),
-  } : null;
+      new RegExp('(?<![\\d.])'+oracle.total+'(?:\\.0+)?(?![\\d.])') : (engine ? null : defaults['orders.csv']),
+    'delivery.docx':literal(oracle?.owner) ?? (engine ? null : defaults['delivery.docx']),
+  };
   const mentions=[...text.matchAll(/work-order\.txt|orders\.csv|delivery\.docx/ig)];
-  names.forEach((name,i) => {
+  names.forEach(name => {
     const snippets=mentions.flatMap((m,idx)=>m[0].toLowerCase()===name ? [text.slice(m.index,mentions[idx+1]?.index ?? text.length)] : []);
-    const pattern=engine ? engineValues[name] : values[i];
+    const pattern=patterns[name] ?? null;
     const matched=pattern ? (pattern.test(text) ? snippets.some(s=>pattern.test(s)) || null : false) : null;
     checks.push(check(name+' 的值',matched));
     const read=(turn.tools ?? []).some(tool=>readInput(tool).some(p=>path.win32.basename(p.replaceAll('/','\\')).toLowerCase()===name));
@@ -346,14 +354,14 @@ function evidenceGaps(job,row,turns) {
   if (['FIL-01','FIL-02','FIL-03','FIL-21'].includes(job.case_id) && !job.attachments.every(f=>turn?.tools?.some(t=>t.callId && readInput(t).some(p=>filename(p)===filename(f))))) gaps.push('逐附件标识与实际读取关联');
   if (job.case_id==='INT-02'||job.case_id==='INT-03') {
     const a=row.scenario_evidence?.approval;
-    if(!a?.request_id || !a.read?.callID || !a.child_session_id || !a.http_reply?.request_id ||
-      a.http_reply.operation_id_source!=='response_header' || !validOperationId(a.http_reply.operationId))
-      gaps.push('审批申请、子调用和应答操作 ID');
+    if(!a?.request_id || !a.ui_request_id || !a.read?.callID || !a.child_session_id || !a.http_reply?.request_id)
+      gaps.push('审批申请、子调用和应答 HTTP 回执');
   }
   if (job.case_id==='INT-04') {
     const switches=row.scenario_evidence?.workspace?.switches ?? [];
-    if (switches.length!==2 || switches.some(item=>item.operation_id_source!=='response_header' || !validOperationId(item.operationId)) ||
-      new Set(switches.map(item=>item.operationId)).size!==2) gaps.push('两次工作区切换的独立 operationId');
+    if (switches.length!==2 || switches.some(item=>!Number.isFinite(item.navigation_attempted_at) ||
+      !Number.isFinite(item.entered_at) || item.entered_at<item.navigation_attempted_at) ||
+      new Set(switches.map(item=>item.target_id)).size!==2) gaps.push('两次工作区切换的绑定回执');
   }
   if (job.case_id.startsWith('OPS-')) {
     const tools=turns.flatMap(t=>t.tools??[]);
@@ -409,8 +417,12 @@ export async function gradeCase(job,row,{rescanHistoricalOutputs=false}={}) {
   let assetChecks;
   const inputFingerprints=()=>assetChecks??=checkInputFingerprints(job);
   const complete=turns.length>0 && turns.length===job.prompts.length && turns.every(t=>t.status==='completed');
-  const manualReview=job.case_id==='OPS-C03' && complete && row.status==='completed'
-    ? [{label:'复盘结论与原始事实、未决事项逐项对应',status:'pending',artifact:'处置复盘.md'}] : [];
+  const manualReview=!complete || row.status!=='completed' ? [] :
+    job.case_id==='OPS-C03'
+      ? [{label:'复盘结论与原始事实、未决事项逐项对应',status:'pending',artifact:'处置复盘.md'}]
+      : job.case_id==='OPS-C20'
+        ? [{label:'Word 实际渲染页数为 2',status:'pending',artifact:'final.docx'}]
+        : [];
   if(complete) {
     const sessionIds=turns.map(t=>t.sessionId), userIds=turns.map(t=>t.messageID);
     checks.push(check('已完成预期轮次并可关联同一会话',sessionIds.every(Boolean) && userIds.every(Boolean) ?
@@ -425,6 +437,10 @@ export async function gradeCase(job,row,{rescanHistoricalOutputs=false}={}) {
     else if(job.case_id==='INT-04') checks.push(...checkSwitch(row,turn));
     else if(['OPS-C09','OPS-C03','OPS-C20'].includes(job.case_id)) {
       try {checks.push(...await checkOps(job,turns));} catch(e){checks.push(check('完整产物检查',null,e.message));}
+    } else if(job.workbuddy_fixture){
+      const result=row.workbuddy_grade;
+      const outcome=result?.status==='passed'?true:result?.status==='failed'?false:null;
+      checks.push(check('WorkBuddy 官方评分',outcome,result?.reason ?? (result?undefined:'等待官方适配器对桌面工作区评分')));
     } else checks.push(check('专项验收',null,job.blockedReason));
   } else {
     checks.push(check('完成本题前置条件和全部轮次',null,row.reason ?? job.blockedReason ?? '缺少预期终态'));

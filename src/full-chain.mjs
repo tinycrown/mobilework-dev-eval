@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { fileDeliveryLabels, runRecoveryFileDesktop } from './recovery-file-desktop.mjs';
 import { errorDetail, saveJson } from './storage.mjs';
+import { resolveBun } from './runtime-tools.mjs';
 import { findAcceptedPromptRequest, findPromptReceipt, findRoundReceipts, submissionReceiptLabel } from './submission-receipt.mjs';
 
 const exec = promisify(execFile);
@@ -142,7 +143,13 @@ export async function updateDesktopEvidenceChecks(job,row) {
   const report=JSON.parse(await readFile(filename,'utf8'));
   if (report.runId!==job.run_id || report.workspaceId!==row.workspaceId) return;
   const result=projectDesktopChecks({row,milestones:report.milestones,engineReceipt:await recoverEngineReceipt(job,row)});
-  await saveJson(filename,{...report,...result});
+  const recovered = row.flow_recovery;
+  const lateFinalReply = recovered?.status === 'completed'
+    ? (report.lateFinalReply ?? {
+      turnIndex: recovered.turnIndex, confirmedAt: recovered.confirmed_at, previousFirstUnmet: report.firstUnmet,
+    })
+    : report.lateFinalReply;
+  await saveJson(filename,{...report,...result,...(lateFinalReply ? {lateFinalReply} : {})});
   row.special.checks=result.checks;
 }
 
@@ -179,11 +186,31 @@ async function runDesktop(job, row, context) {
   }
 }
 
+export function assertLoopbackFlow(report) {
+  if (report.infrastructure || report.flowStatus === 'blocked') {
+    throw blocked(report.infrastructure || report.error || '回环工作区服务未能就绪');
+  }
+  if (!Number.isFinite(report.finishedAt)) throw blocked('回环进程未确认正常收尾');
+
+  const turns = Array.isArray(report.turns) ? report.turns : [];
+  const complete = hasId(report.workspaceId) && hasId(report.sessionId) && turns.length === 2 &&
+    turns.every((turn, index) => turn?.index === index + 1 && turn.sessionId === report.sessionId &&
+      hasId(turn.messageID) && hasId(turn.assistant_message_id) && turn.promptAccepted === true &&
+      turn.status === 'completed' && Number.isFinite(turn.submitted_at) &&
+      Number.isFinite(turn.ended_at) && turn.ended_at >= turn.submitted_at) &&
+    new Set(turns.map(turn => turn.messageID)).size === 2 &&
+    new Set(turns.map(turn => turn.assistant_message_id)).size === 2 &&
+    turns[1].submitted_at >= turns[0].ended_at;
+  if (complete && (report.flowStatus == null || report.flowStatus === 'completed')) return;
+  const error = Error(report.error || '回环未取得同一会话首轮和续问的两个独立终态');
+  if (report.flowStatus === 'timeout') error.name = 'TimeoutError';
+  throw error;
+}
+
 async function runLoopback(job, row, { config, signal, save }) {
   const scope = '隔离工作区服务、真实 Coder/SDK、本地 HTTP/SSE 确定性模型、显式 question 答复及实际文件字节。';
   const name = 'full-chain-loopback.json';
-  const executable = config.bunPath ?? path.join(config.clientRoot, 'apps/desktop/resources/sidecars',
-    process.platform === 'win32' ? 'bun.exe' : 'bun');
+  const executable = resolveBun(config);
   const childFile = fileURLToPath(new URL('./full-chain-loopback.mjs', import.meta.url));
   row.special = { scope, checks: [], artifacts: [], missing: [] };
   let childFailure;
@@ -203,9 +230,9 @@ async function runLoopback(job, row, { config, signal, save }) {
     row.special.artifacts.push(name);
     row.special.checks = loopbackChainLabels.map(label => report.checks.find(item => item.label === label) ?? check(label, 'unverified'));
     row.workspaceId = report.workspaceId;
-    row.turns = report.turns;
-    if (report.infrastructure) throw blocked(report.infrastructure);
-    if (!Number.isFinite(report.finishedAt) || (childFailure && row.special.checks.every(item => item.status === 'passed'))) {
+    row.turns = Array.isArray(report.turns) ? report.turns : [];
+    assertLoopbackFlow(report);
+    if (childFailure && (childFailure.code !== 1 || row.special.checks.every(item => item.status === 'passed'))) {
       row.special.missing.push('回环进程未确认正常收尾');
       throw blocked('回环进程未确认正常收尾');
     }

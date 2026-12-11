@@ -5,9 +5,10 @@ import { createServer } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { saveJson } from './storage.mjs';
+import { cleanText, saveJson } from './storage.mjs';
 import { verifyAutoCompaction, fixtureStream } from './special-compaction-threshold.mjs';
 import { resolveModelProxy } from './special-model.mjs';
+import { resolveBun } from './runtime-tools.mjs';
 
 const self=fileURLToPath(import.meta.url);
 const sha=value=>createHash('sha256').update(value).digest('hex');
@@ -76,6 +77,8 @@ function turnEvidence(session, reply) {
     text:parts.filter(p=>p.type==='text'&&!p.ignored).map(p=>p.text).join('\n')};
 }
 
+const timeout = (message,code) => Object.assign(Error(message),{name:'TimeoutError',code});
+
 async function compact(context, item) {
   const {api,model,state,check,save,job}=context;
   const q=item.quality_checkpoint;
@@ -107,10 +110,10 @@ async function compact(context, item) {
     summary=messages.find(m=>m.info.summary && m.info.parentID===control?.info.id && m.info.time?.completed);
     if(!summary)await sleep(400,undefined,{signal:context.signal});
   }while(!summary&&Date.now()<end);
-  check('真实引擎生成压缩控制消息及同会话摘要子消息',!!control && !!summary);
-  if(!summary)return;
+  if(!summary)throw timeout('未在时限内取得同一会话的压缩摘要，续接轮未提交','MEMORY_SUMMARY_TIMEOUT');
   state.controlId=control.info.id;state.compactionPartId=control.parts.find(p=>p.type==='compaction').id;
   state.summary=turnEvidence(target.id,summary).text;state.summaryMessageId=summary.info.id;
+  check('真实引擎生成压缩控制消息及同会话摘要子消息',true);
   state.phase='continuation';await save();state.after=await context.ask(target.id,q.query);
   state.afterScore=scoreLedger(state.after.text,q.expected);
   check('续接回答与原任务关联，实际模型请求使用了本次摘要',state.after.sessionId===state.sessionId &&
@@ -185,26 +188,31 @@ async function memory(context,item) {
 }
 
 export async function runSpecialMemory(job,row,{config,signal,save,product}) {
-  const item=await load(path.join(job.folder,'case.json')), isLedger=job.case_id==='MOD-07';
+  const isLedger=job.case_id==='MOD-07';
   const scope=isLedger?'指定 checkout 的隔离引擎、真实桌面模型代理；手动触发压缩，同历史分支作前测':'指定 checkout 的记忆整理与发信组件、隔离账号存储、独立引擎及真实桌面模型代理（组件集成）';
-  const detail='special-memory-evidence.json',state={phase:'setup',qualityProbe:isLedger,requests:[],checks:[],scope};
-  row.special={scope,checks:state.checks,artifacts:[detail],missing:[]};
+  const detail='special-memory-evidence.json',state={phase:'setup',flowStatus:'running',qualityProbe:isLedger,requests:[],checks:[],scope};
+  row.special={scope,checks:state.checks,artifacts:[detail],missing:[],outsideScope:[]};
   let writes=Promise.resolve();
   const snapshot=()=>{const record=structuredClone(state);writes=writes.then(()=>saveJson(path.join(job.folder,detail),record));return writes;};
   const persist=async()=>{await snapshot();await save();};
   const check=(label,ok,detail)=>state.checks.push({label,status:ok?'passed':'failed',...(detail?{detail}:{})});
   if(isLedger)state.method='真实小窗口引擎+本地低/高 usage 检查自动触发；独立会话显式触发用于14字段真实模型质量对照';
-  const engine=await moduleAt(config.clientRoot,'evals/unified/engine-connection.mjs');
-  const bun=config.bunPath??path.join(config.clientRoot,'apps/desktop/resources/sidecars',process.platform==='win32'?'bun.exe':'bun');
-  let observer,connection;
+  const bun=resolveBun(config);
+  let engine,observer,connection;
   try {
+    signal.throwIfAborted();
+    const item=await load(path.join(job.folder,'case.json'));
+    engine=await moduleAt(config.clientRoot,'evals/unified/engine-connection.mjs');
     const proxy=await resolveModelProxy(config,signal,product);
     state.modelKind='live-desktop-proxy';state.model={provider:proxy.providerID,id:proxy.modelID};
     await persist();observer=await modelObserver(proxy,state,signal,snapshot);
     const model={providerID:proxy.providerID,modelID:proxy.modelID};
     const engineConfig=path.join(job.folder,'isolated-engine-config.json');
+    // 个人记忆由客户端负责、项目记忆归引擎；客户端个人记忆与压缩专项统一关闭引擎侧 memory，避免 MEMORY.md 交叉干扰。
     await writeFile(engineConfig,JSON.stringify({model:model.providerID+'/'+model.modelID,small_model:model.providerID+'/'+model.modelID,
-      snapshot:false,enabled_providers:[model.providerID],agent:{title:{disable:true},summary:{disable:true}},...(isLedger?{memory:{auto_extract:false,auto_recall:false,session_memory:false,session_memory_compact:false}}:{}),compaction:{auto:false,prune:false,...(isLedger?{keep_tail:false}:{})},
+      snapshot:false,enabled_providers:[model.providerID],agent:{title:{disable:true},summary:{disable:true}},
+      memory:{auto_extract:false,auto_recall:false,session_memory:false,session_memory_compact:false},
+      compaction:{auto:false,prune:false,...(isLedger?{keep_tail:false}:{})},
       provider:{[model.providerID]:{npm:'@ai-sdk/openai-compatible',options:{baseURL:observer.url,apiKey:'proxy'},models:{[model.modelID]:{name:model.modelID,limit:{context:65000,output:8192}},'qa-history':{name:'qa-history',limit:{context:65000,output:2048}}}}}}));
     const profile=await engine.engineProfile({MW_EVAL_BUN:bun,MW_EVAL_ENGINE_CONFIG:engineConfig});
     connection=await engine.connect(profile,job,job.folder);
@@ -225,36 +233,52 @@ export async function runSpecialMemory(job,row,{config,signal,save,product}) {
       let messages,root,reply;
       do {
         messages=await api(route);
-        root=messages.find(m=>!prior.has(m.info.id)&&m.info.role==='user'&&m.parts.some(p=>p.type==='text'&&p.text===text));
-        reply=root&&messages.findLast(m=>m.info.role==='assistant'&&m.info.parentID===root.info.id&&m.info.time?.completed&&
-          !['tool-calls','unknown'].includes(m.info.finish)&&!m.info.summary);
+        root=messages.find(m=>!prior.has(m.info.id)&&m.info.role==='user'&&m.info.sessionID===id&&
+          m.parts.some(p=>p.type==='text'&&p.text===text));
+        reply=root&&messages.findLast(m=>m.info.role==='assistant'&&m.info.sessionID===id&&m.info.parentID===root.info.id&&
+          m.info.time?.completed&&!m.info.summary&&(m.info.error||(m.info.finish&&!['tool-calls','unknown'].includes(m.info.finish))));
         if(reply)break;
         await sleep(350,undefined,{signal});
       }while(Date.now()<deadline);
-      if(!reply)throw Error('未取得与本题确切用户文本、父消息和会话 ID 同时匹配的终态回复');
+      if(!reply)throw timeout('未取得与本题确切用户文本、父消息和会话 ID 同时匹配的终态回复','MEMORY_TURN_TIMEOUT');
       const turn=turnEvidence(id,reply);
       turn.promptSha256=sha(text);turn.parentTextSha256=sha(root.parts.find(p=>p.type==='text'&&p.text===text).text);
       const tools=messages.filter(m=>m.info.role==='assistant'&&m.info.parentID===turn.messageID)
-        .flatMap(m=>(m.parts??[]).filter(p=>p.type==='tool').map(p=>({name:p.tool,callID:p.callID,status:p.state?.status,owner_messageID:turn.messageID})));
+        .flatMap(m=>(m.parts??[]).filter(p=>p.type==='tool').map(p=>({name:p.tool,callId:p.callID,status:p.state?.status,owner_sessionId:id,owner_messageID:turn.messageID})));
       turn.tools=tools;
       row.turns.push({index:row.turns.length+1,phase:state.phase,prompt:text,status:'completed',
-        sessionId:turn.sessionId,messageID:turn.messageID,assistantId:turn.assistantId,model:turn.model,provider:turn.provider,
+        sessionId:turn.sessionId,messageID:turn.messageID,assistantId:turn.assistantId,assistant_message_id:turn.assistantId,model:turn.model,provider:turn.provider,
         started_at:turn.startedAt,ended_at:turn.endedAt,elapsed_ms:turn.endedAt-turn.startedAt,reply:turn.text,
         tokens:turn.tokens,source:'isolated-engine',tools});
       await persist();return turn;
     };
     const context={api,wire,ask,check,state,config,job,connection,model,signal,bun,privateHome,save:persist};
     await (isLedger?compact:memory)(context,item);
-    if(state.requests.some(r=>!r.modelCallId||!r.traceparent))row.special.missing.push('部分真实上游请求未提供 modelCallId 或 traceparent');
+    state.flowStatus='completed';
+    if(state.requests.some(r=>!r.modelCallId||!r.traceparent))row.special.outsideScope.push('隔离引擎直连模型观察器，入站请求不含桌面 OTEL modelCallId/traceparent 头');
 
-    if(!isLedger)row.special.missing.push('真实源轮结果驱动调度器状态输入；未挂载完整 React 自动整理订阅，未验证桌面生产账号 UI 发信及产品原生 memoryRevision');
+    if(!isLedger)row.special.outsideScope.push('真实源轮结果驱动调度器状态输入；未挂载完整 React 自动整理订阅，未验证桌面生产账号 UI 发信及产品原生 memoryRevision');
   }catch(e){
-    state.error=engine.redact(e.message).slice(0,900);
+    state.error=cleanText(engine?.redact?.(String(e?.message??e))??e?.message??e).slice(0,900);
+    const setupFailed=['setup','setup-memory'].includes(state.phase);
+    state.flowStatus=signal.aborted ? (signal.reason?.name==='TimeoutError'?'timeout':'cancelled') :
+      setupFailed||e.blocked?'blocked':e.name==='TimeoutError'?'timeout':'failed';
     state.checks.push({label:'取得完整专项终态',status:'unverified',detail:state.error});
-    if(!state.identity)row.special.missing.push('隔离引擎或本机模型代理未就绪');
-    if(signal.aborted)throw e;
+    if(!connection)row.special.missing.push('隔离引擎或本机模型代理未就绪');
+    signal.throwIfAborted();
+    throw Object.assign(Error(state.error,{cause:e}),{name:e.name,code:e.code??(setupFailed?'MEMORY_SETUP_FAILED':undefined),
+      blocked:state.flowStatus==='blocked'});
   }finally{
-    await connection?.close();await observer?.close();await persist();
+    const cleanup=await Promise.allSettled([
+      Promise.resolve().then(()=>connection?.close()),
+      Promise.resolve().then(()=>observer?.close()),
+    ]);
+    const cleanupErrors=cleanup.filter(result=>result.status==='rejected').map(result=>cleanText(result.reason?.message??result.reason));
+    if(cleanupErrors.length){
+      state.cleanupErrors=cleanupErrors;
+      row.special.missing.push('隔离引擎或模型观察服务未确认清理完成');
+    }
+    await persist();
   }
 }
 

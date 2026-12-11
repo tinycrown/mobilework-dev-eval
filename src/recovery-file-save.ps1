@@ -62,7 +62,13 @@ public static class MobileWorkEvalWindows {
             if (parentProcess != process || ClassOf(owner) != "Chrome_WidgetWin_1" || ClassOf(window) != "#32770") return true;
             var title = new StringBuilder(256);
             GetWindowText(window, title, title.Capacity);
-            if (Array.IndexOf(titles, title.ToString()) >= 0) dialogs.Add(window);
+            var actualTitle = title.ToString();
+            foreach (var expectedTitle in titles) {
+                if (string.Equals(actualTitle, expectedTitle, StringComparison.OrdinalIgnoreCase)) {
+                    dialogs.Add(window);
+                    break;
+                }
+            }
             return true;
         }, IntPtr.Zero);
         return dialogs.ToArray();
@@ -101,7 +107,7 @@ public static class MobileWorkEvalWindows {
 }
 "@
 
-$titles = @('另存为', 'Save as')
+$titles = @('另存为', 'Save As')
 function Find-SaveDialogs {
     [MobileWorkEvalWindows]::FindOwnedDialogs($owner, $titles)
 }

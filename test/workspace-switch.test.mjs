@@ -23,7 +23,7 @@ async function workspaceGrade(fixture){
 
 function workspaceFixture({peerTimeouts=0,leaveOnTimeout=false,backgroundError,readyTimeouts=0,
   cancelOnPeer,cancelOnCleanupRead=false,cancelBeforeReturn=false,returnActionTimeout=false,
-  browserReceipts=true,brokenLists=false,staleBinding=false,misplacedSession=false}={}) {
+  browserReceipts=true,brokenLists=false,staleBinding=false,misplacedSession=false,holdRestoreList}={}) {
   const network=[],routes=[],listReads=[],cleanupCalls=[];
   const campaign = new AbortController(), task = new AbortController();
   const signal = AbortSignal.any([campaign.signal,task.signal]);
@@ -90,6 +90,7 @@ function workspaceFixture({peerTimeouts=0,leaveOnTimeout=false,backgroundError,r
       scope.throwIfAborted();
       listReads.push(id);
       if(brokenLists && id==='b')throw Error('B list unavailable');
+      if(id==='a' && holdRestoreList)await holdRestoreList;
       return {items:id==='a'?[{id:'ses_target'}]:[]};
     },
     async readEngine(path){
@@ -133,8 +134,9 @@ function workspaceFixture({peerTimeouts=0,leaveOnTimeout=false,backgroundError,r
     return {result:{value}};
   }
   const t=turn();
+  const switchRoute=()=>switchWhileRunning(context,t,'#/workspace/a/session');
   return {context,t,routes,listReads,cleanupCalls,deadlineError,cancelled,
-    run:()=>switchWhileRunning(context,t,'#/workspace/a/session'),
+    switchRoute,run:async()=>{const {listEvidence}=await switchRoute();await listEvidence;},
     get route(){return route;},get peerProbes(){return peerProbes;},get returnWrites(){return returnWrites;} };
 }
 
@@ -249,7 +251,9 @@ test('INT-04 preserves valid A/B evidence even when browser requests lack author
   assert.deepEqual(evidence.switches.map(action=>action.listed_session_ids),[[],['ses_target']]);
   assert.equal(evidence.peer_view.matches,true);
   assert.equal(evidence.peer_view.original_visible,false);
-  assert.equal((await workspaceGrade(fixture)).checks.find(x=>x.label==='后台与返回时助手回复一致').status,'passed');
+  const grade=await workspaceGrade(fixture);
+  assert.equal(grade.checks.find(x=>x.label==='后台与返回时助手回复一致').status,'passed');
+  assert.ok(!grade.missing.some(label=>label.includes('工作区切换')));
 });
 
 test('INT-04 preserves independent evidence when a workspace list is unavailable', async () => {
@@ -261,6 +265,21 @@ test('INT-04 preserves independent evidence when a workspace list is unavailable
   assert.deepEqual(evidence.switches[1].listed_session_ids,['ses_target']);
   assert.equal(evidence.peer_view.matches,true);
   assert.equal(evidence.background_assistant_id,'assistant_target');
+  const grade=await workspaceGrade(fixture);
+  assert.equal(grade.checks.find(x=>x.label==='B 未展示 A，A 返回正确轮次').status,'unverified');
+});
+
+test('INT-04 returns to the original session before the sidebar list read completes', async () => {
+  const list=Promise.withResolvers();
+  const fixture=workspaceFixture({holdRestoreList:list.promise});
+  const {listEvidence}=await fixture.switchRoute();
+  try {
+    assert.equal(fixture.route,routeA);
+    assert.deepEqual(fixture.listReads,['b','a']);
+    assert.equal(fixture.context.row.scenario_evidence.workspace.switches[1].listed_session_ids,undefined);
+  } finally { list.resolve(); }
+  await listEvidence;
+  assert.deepEqual(fixture.context.row.scenario_evidence.workspace.switches[1].listed_session_ids,['ses_target']);
 });
 
 test('INT-04 does not accept a stale workspace binding even if the route shows B', async () => {

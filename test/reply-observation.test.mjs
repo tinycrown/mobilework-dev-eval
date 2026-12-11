@@ -25,16 +25,18 @@ test('renderer readiness confirms the bound local directory and service without 
   assert.equal(probe().bound,false);
 });
 
-async function desktopFixture(t,{posts=[],stopBeforeUser=false,engineTimeouts=0,userVisible,rejectFollowup=false,
+async function desktopFixture(t,{posts=[],followupPosts=posts,stopBeforeUser=false,engineTimeouts=0,userVisible,rejectFollowup=false,
   terminalOnFirstRead=false,jobTimeoutSec=3,visualReply,engineReply,readinessTimeout=false,submitError,caseSignal,
-  prompt="请回复收到\n并保留编号。",insertedText=text=>text}={}){
+  prompt="请回复收到\n并保留编号。",followupPrompt,insertedText=text=>text,sidebarRowAfter=1,preparationAlerts,resendFollowup}={}){
   const folder=await mkdtemp(path.join(tmpdir(),"mw-reply-observation-"));
   t.after(()=>rm(folder,{recursive:true,force:true}));
   const row={turns:[]}, ws={id:"ws_qa"}, sid="ses_qa";
-  const prompts=rejectFollowup ? [prompt,"只回编号。"] : [prompt];
+  const prompts=followupPrompt ? [prompt,followupPrompt] : rejectFollowup ? [prompt,"只回编号。"] : [prompt];
   const network=[],checkpoints=[],inputCommands=[];
+  const messageIdForTurn=index=>index===1?"msg_qa":index===3?"msg_followup_resend":"msg_followup";
   let reconcileSubmission;
-  let draft="", submits=0, userReads=0, visualReads=0, engineReads=0, readinessReads=0;
+  let draft="", submits=0, userReads=0, visualReads=0, engineReads=0, readinessReads=0, sidebarReads=0;
+  let disconnected=false;
   const readRecoveries=[];
   const editor={
     get innerText(){return draft;},
@@ -45,8 +47,8 @@ async function desktopFixture(t,{posts=[],stopBeforeUser=false,engineTimeouts=0,
   };
   function recordPost(request){
     const startedAt=Date.now();
-    const entry={method:"POST",workspaceId:ws.id,sessionId:sid,messageID:"msg_qa",
-      path:"/workspace/ws_qa/mobilecoder/session/ses_qa/prompt_async",request_id:"request",http_status:204,
+    const entry={method:"POST",workspaceId:ws.id,sessionId:sid,messageID:messageIdForTurn(submits),
+      path:"/workspace/ws_qa/mobilecoder/session/ses_qa/prompt_async",request_id:submits===1?"request":"request-"+submits,http_status:204,
       started_at:startedAt,response_at:startedAt+50,...request};
     network.push(entry);
     return entry;
@@ -61,16 +63,42 @@ async function desktopFixture(t,{posts=[],stopBeforeUser=false,engineTimeouts=0,
     assert.equal(draft,prompts[submits].replace(/\r\n/g,"\n"));
     submits++;
     draft="";
-    if(submits===2 && rejectFollowup)return;
-    for(const request of posts)recordPost(request);
+    if(submits===2 && (rejectFollowup || (resendFollowup && resendFollowup!=="http-in-flight")))return;
+    for(const request of submits===1 ? posts : followupPosts)recordPost(request);
   }};
   const document={activeElement:null,querySelector(selector){
     if(selector==='[contenteditable="true"][data-lexical-editor="true"]')return editor;
     if(selector==='button[aria-label="运行任务"]:not(:disabled)')return sendButton;
     throw Error("Unexpected fixture selector: "+selector);
+  },querySelectorAll(selector){
+    assert.equal(selector,'[data-mw-unsubmitted-prompt]');
+    if(!resendFollowup || submits!==2)return [];
+    const button={getClientRects:()=>[{}],closest:()=>null,click(){
+      submits++;
+      recordPost({operationId:"op_"+"e".repeat(64),operation_id_source:"response_header"});
+    }};
+    return [{getClientRects:()=>[{}],closest:()=>null,getAttribute:()=>"msg_followup",
+      querySelectorAll:()=>[button]}];
   }};
   const dom={document,location:{hash:"#/workspace/ws_qa/session"}};
-  const client={async recoverReadOnly(error){readRecoveries.push(error);return false;},async send(method,params){
+  function readPreparationDom(expression,phase){
+    const config=preparationAlerts(phase);
+    const alerts=(config.titles??[]).map(title=>({
+      getClientRects:()=>config.hidden?[]:[{}],
+      closest:()=>null,
+      getAttribute:name=>config.attributes?.[name]??null,
+      querySelector:selector=>selector==="h1"?{innerText:title}:selector==="p"?{innerText:config.message??""}:null,
+    }));
+    return runInNewContext(expression,{
+      location:{hash:config.route??dom.location.hash},
+      localStorage:{getItem:()=>config.workspace??ws.id},
+      document:{querySelectorAll:selector=>selector.includes('[role="progressbar"]')&&!config.running?alerts:[]},
+    });
+  }
+  const client={async recoverReadOnly(error,_signal,scope){
+    readRecoveries.push(error);
+    return resendFollowup==="disconnect" && error.code==='CDP_CONNECTION_LOST' && scope?.afterSubmit===true;
+  },async send(method,params){
     if(method==="Input.insertText"){
       inputCommands.push(params.text);
       draft+=insertedText(params.text);
@@ -79,6 +107,7 @@ async function desktopFixture(t,{posts=[],stopBeforeUser=false,engineTimeouts=0,
     assert.equal(method,"Runtime.evaluate");
     const {expression}=params;
     let value=true;
+    if(expression.includes('id=>!!document.getElementById(id)'))value=++sidebarReads>=sidebarRowAfter;
     if(expression.includes('getAttribute("aria-readonly")!=="true"') && ++readinessReads===1 && readinessTimeout)
       throw cdpTimeout();
     const previousSubmits=submits;
@@ -86,17 +115,25 @@ async function desktopFixture(t,{posts=[],stopBeforeUser=false,engineTimeouts=0,
         expression.includes("s=>document.activeElement===document.querySelector(s)"))
       value=runInNewContext(expression,dom);
     if(submitError && submits>previousSubmits)throw submitError;
-    if(expression.includes("modelRejected:"))value={users:submits?["msg_qa"]:[],modelRejected:false};
+    if(expression.includes("modelRejected:"))value=preparationAlerts ? readPreparationDom(expression,0)
+      : {users:submits?["msg_qa"]:[],modelRejected:false};
+    if(expression.includes("function unsubmittedResendButton(") && !expression.includes("modelRejected:")){
+      value=runInNewContext(expression,dom);
+    }
     if(expression.includes("!prior.includes")){
       if(++userReads===1)throw cdpTimeout();
+      if(resendFollowup==="disconnect" && submits===2 && !disconnected){
+        disconnected=true;
+        throw Object.assign(Error("续问时 CDP 连接中断"),{code:"CDP_CONNECTION_LOST"});
+      }
       if(stopBeforeUser)throw Object.assign(Error("renderer disconnected before desktop user confirmation"),
         {code:"CDP_CONNECTION_LOST",method:"Runtime.evaluate"});
       const visible=userVisible?.(userReads,recordPost,recordCreation)??true;
       dom.location.hash="#/workspace/ws_qa/session/"+sid;
-      value=submits===2 && rejectFollowup
+      value=preparationAlerts ? readPreparationDom(expression,userReads) : submits===2 && rejectFollowup
         ? {route:dom.location.hash,rejected:true,state:"user-not-visible"}
         : typeof visible==="object" ? visible :
-          {id:visible?"msg_qa":undefined,route:dom.location.hash,state:visible?"matched":"user-not-visible"};
+          {id:visible?messageIdForTurn(submits):undefined,route:dom.location.hash,state:visible?"matched":"user-not-visible"};
     }
     if(expression.includes(".markdown-content.prose")){
       visualReads++;
@@ -126,19 +163,67 @@ async function desktopFixture(t,{posts=[],stopBeforeUser=false,engineTimeouts=0,
         assert(signal && !signal.aborted);
         assert(!checkpoints.includes("user-message-observed"));
       }
-      const assistant={info:{role:"assistant",sessionID:sid,parentID:"msg_qa",id:"msg_answer",time:{completed:complete?42:null},
-        finish:complete?"stop":null},parts:complete?[{type:"text",text:"收到"}]:[]};
-      const data=[{info:{role:"user",sessionID:sid,id:"msg_qa"},parts:[]},
-        engineReply?.(engineReads,assistant)??assistant];
-      await observeEngine(data,row.turns[0],save,folder);
+      const current=row.turns.at(-1);
+      const messageId=messageIdForTurn(submits);
+      const assistant={info:{role:"assistant",sessionID:sid,parentID:messageId,id:current.index===1?"msg_answer":"msg_answer_followup",
+        time:{completed:complete?42:null},finish:complete?"stop":null},parts:complete?[{type:"text",text:"收到"}]:[]};
+      const data=submits===2 && resendFollowup && !["persisted","http-in-flight"].includes(resendFollowup)
+        ? [{info:{role:"user",sessionID:sid,id:"msg_qa"},parts:[]}]
+        : [{info:{role:"user",sessionID:sid,id:messageId},parts:resendFollowup
+          ? [{type:"text",text:submits===3 && resendFollowup==="wrong-text"?prompt:prompts[current.index-1]}] : []},
+          engineReply?.(engineReads,assistant)??assistant];
+      await observeEngine(data,current,save,folder);
       return data;
     },
   });
   return {row,folder,run,checkpoints,inputCommands,recordPost,recordCreation,reconcileSubmission:()=>reconcileSubmission?.(),
     readRecoveries,get submits(){return submits;},get engineReads(){return engineReads;},
     get readinessReads(){return readinessReads;},
+    get sidebarReads(){return sidebarReads;},
     get visualReads(){return visualReads;}};
 }
+
+test("续问断连恢复后，点击派发前失败的原题重发一次并核对新的请求和正文",async t=>{
+  const fixture=await desktopFixture(t,{followupPrompt:"只回编号。",resendFollowup:"disconnect",
+    posts:[{operationId:"op_"+"d".repeat(64),operation_id_source:"response_header"}]});
+  await fixture.run();
+  assert.equal(fixture.submits,3);
+  assert.ok(fixture.readRecoveries.some(error=>error.code==="CDP_CONNECTION_LOST"));
+  assert.equal(fixture.row.turns.length,2);
+  const [first,retried]=fixture.row.turns;
+  assert.equal(first.messageID,"msg_qa");
+  assert.equal(retried.messageID,"msg_followup_resend");
+  assert.equal(retried.desktop_resend.original_message_id,"msg_followup");
+  assert.equal(retried.operationId,"op_"+"e".repeat(64));
+  assert.equal(retried.desktop_submit_state,"settled");
+  assert.ok(retried.desktop_resend.prompt_verified_at);
+  assert.deepEqual(fixture.inputCommands,["请回复收到\n并保留编号。","只回编号。"]);
+});
+
+test("引擎已有原续问或看到原提交时，重发卡片不触发第二次发送",async t=>{
+  for(const reason of ["persisted","http-in-flight"]){
+    const fixture=await desktopFixture(t,{followupPrompt:"只回编号。",resendFollowup:reason,
+      posts:[{operationId:"op_"+"d".repeat(64),operation_id_source:"response_header"}]});
+    await fixture.run();
+    assert.equal(fixture.submits,2);
+    assert.equal(fixture.row.turns[1].desktop_resend,undefined);
+  }
+});
+
+test("重发回执对应上一轮的题面时，判定重发失败",async t=>{
+  const fixture=await desktopFixture(t,{followupPrompt:"只回编号。",resendFollowup:"wrong-text",
+    posts:[{operationId:"op_"+"d".repeat(64),operation_id_source:"response_header"}]});
+  await assert.rejects(fixture.run(),{code:"DESKTOP_RESEND_PROMPT_MISMATCH"});
+  assert.equal(fixture.submits,3);
+  assert.equal(fixture.row.turns[1].desktop_resend.prompt_verified_at,undefined);
+});
+
+test("opening a draft waits for the registered workspace row before refreshing the page",async t=>{
+  const fixture=await desktopFixture(t,{sidebarRowAfter:2});
+  await fixture.run();
+  assert.equal(fixture.sidebarReads,2);
+  assert.equal(fixture.submits,1);
+});
 
 test("inputs a long multiline prompt with its original blank lines, whitespace and final newline", async t => {
   const lines=["题目："+ "正文".repeat(600),"","  保留缩进","方案 A","方案 B",""];
@@ -212,8 +297,8 @@ test("the accepted request anchors an engine receipt before unavailable desktop 
 test("matching desktop confirmation preserves the earlier HTTP correlation", async t => {
   const operationId="op_"+"a".repeat(64);
   const fixture=await desktopFixture(t,{posts:[
-    {operationId:"legacy",operation_id_source:"request_header"},
     {request_id:"server-receipt",operationId,operation_id_source:"response_header"},
+    {request_id:"server-retry",operationId,operation_id_source:"response_header"},
   ]});
   await fixture.run();
   const [turn]=fixture.row.turns;
@@ -357,7 +442,7 @@ test("owned creation waits through the checkpoint only while the parent case is 
 test("cleanup reconciles a captured 204 after the original submit transport error", async t => {
   const startedAt=Date.now();
   t.mock.timers.enable({apis:["Date"],now:startedAt});
-  const submitError=cdpTimeout();
+  const submitError=Object.assign(Error('提交后连接已断开'),{code:'CDP_CONNECTION_LOST',method:'Runtime.evaluate'});
   const fixture=await desktopFixture(t,{submitError});
   await assert.rejects(fixture.run(),error=>error===submitError);
   t.mock.timers.setTime(startedAt+75000);
@@ -385,9 +470,55 @@ test("conflicting accepted message IDs do not start provisional engine observati
   assert.deepEqual(fixture.row.desktop_stages.at(-2),{name:"http-acceptance",status:"unverified",elapsed_ms:null});
 });
 
+test("conflicting authoritative operations for one message keep the send ambiguous", async t => {
+  const fixture=await desktopFixture(t,{stopBeforeUser:true,posts:[
+    {request_id:"one",operationId:"op_"+"a".repeat(64),operation_id_source:"response_header"},
+    {request_id:"two",operationId:"op_"+"b".repeat(64),operation_id_source:"response_header"},
+  ]});
+  await assert.rejects(fixture.run(),/renderer disconnected before desktop user confirmation/);
+  assert.equal(fixture.submits,1);
+  assert.equal(fixture.engineReads,0);
+  assert.equal(fixture.row.turns[0].submission_correlation,"ambiguous-http");
+});
+
+test("two accepted HTTP requests cannot be merged without proving the same operation", async t => {
+  const fixture=await desktopFixture(t,{stopBeforeUser:true,posts:[
+    {request_id:"legacy",operationId:"legacy-id",operation_id_source:"request_header"},
+    {request_id:"confirmed",operationId:"op_"+"a".repeat(64),operation_id_source:"response_header"},
+  ]});
+  await assert.rejects(fixture.run(),/renderer disconnected before desktop user confirmation/);
+  assert.equal(fixture.submits,1);
+  assert.equal(fixture.engineReads,0);
+  assert.equal(fixture.row.turns[0].submission_correlation,"ambiguous-http");
+});
+
+test("a running replacement and compaction summaries cannot retain a previous terminal proof", async t => {
+  const folder=await mkdtemp(path.join(tmpdir(),"mw-reply-replacement-"));
+  t.after(()=>rm(folder,{recursive:true,force:true}));
+  const sessionId="ses_qa",messageID="msg_qa",now=Date.now();
+  t.mock.timers.enable({apis:["Date"],now});
+  const turn={index:1,sessionId,messageID,submitted_at:now-100,desktop_user_message_observed_at:now-50,
+    desktop_submit_state:"attempted",submission_http_status:204,status:"running"};
+  const user={info:{role:"user",sessionID:sessionId,id:messageID},parts:[]};
+  const assistant=(id,finish,summary=false)=>({info:{id,role:"assistant",sessionID:sessionId,parentID:messageID,finish,summary,
+    time:finish?{completed:Date.now()-1}:{}},parts:[]});
+  const save=async()=>{};
+  await observeEngine([user,assistant("msg_prior","stop")],turn,save,folder);
+  assert.equal(turn.engine_terminal_observed_at,now);
+  t.mock.timers.setTime(now+100);
+  await observeEngine([user,assistant("msg_current",null),assistant("msg_summary","stop",true)],turn,save,folder);
+  assert.equal(turn.assistant_message_id,"msg_current");
+  assert.equal(turn.engine_terminal_observed_at,undefined);
+  assert.equal(desktopTransitionGuard([turn]).reason,"ENGINE_TERMINAL_UNCONFIRMED");
+  t.mock.timers.setTime(now+200);
+  await observeEngine([user,assistant("msg_current","stop"),assistant("msg_summary","stop",true)],turn,save,folder);
+  assert.equal(turn.engine_terminal_observed_at,now+200);
+  assert.equal(desktopTransitionGuard([turn]),null);
+});
+
 test("a new first-send workspace preparation error ends the attempt before session creation", async t => {
   const fixture=await desktopFixture(t,{userVisible:()=>({
-    route:"#/workspace/ws_qa/session",preparationFailed:true,state:"user-not-visible",
+    route:"#/workspace/ws_qa/session",preparationFailure:"workspace-preparation-failed",state:"user-not-visible",
   })});
   await assert.rejects(fixture.run(),{code:"DESKTOP_WORKSPACE_PREPARATION_FAILED",blocked:true});
   const [turn]=fixture.row.turns;
@@ -395,6 +526,72 @@ test("a new first-send workspace preparation error ends the attempt before sessi
   assert.equal(turn.desktop_rejection.stage,"before-session-create");
   assert.equal(fixture.submits,1);
   assert.equal(fixture.engineReads,0);
+  assert.equal(desktopTransitionGuard(fixture.row.turns),null);
+});
+
+test("a new terminal runtime-model preparation alert settles the original unsent click",async t=>{
+  const original="#/workspace/ws_qa/session";
+  for(const [name,alert] of [
+    ["structured",{attributes:{"data-mw-first-send-terminal":"before-create","data-mw-first-send-reason":"model-runtime-stalled"},titles:["Localized"]}],
+    ["legacy zh",{titles:["仍在准备工作区"],message:"模型仍在准备中，请稍后重试"}],
+    ["legacy en",{titles:["Still preparing the workspace"],message:"The models are still preparing. Please try again in a moment."}],
+  ])await t.test(name,async t=>{
+    const fixture=await desktopFixture(t,{preparationAlerts:phase=>phase?{...alert,route:original}:{}});
+    await assert.rejects(fixture.run(),{code:"DESKTOP_WORKSPACE_MODEL_RUNTIME_STALLED",blocked:true});
+    const [turn]=fixture.row.turns;
+    assert.equal(turn.desktop_submit_state,"not-submitted");
+    assert.equal(turn.desktop_rejection.reason,"model-runtime-stalled");
+    assert.equal(desktopTransitionGuard(fixture.row.turns),null);
+    assert.equal(fixture.submits,1);
+    assert.equal(fixture.engineReads,0);
+  });
+});
+
+test("a stale, live, foreign, ambiguous or contradicted preparation alert cannot release the desktop",async t=>{
+  const original="#/workspace/ws_qa/session";
+  const alert={route:original,titles:["仍在准备工作区"],message:"模型仍在准备中，请稍后重试"};
+  for(const [name,variant] of [
+    ["stale",{stale:true}],
+    ["progress still running",{running:true}],
+    ["different workspace",{workspace:"ws_other"}],
+    ["multiple overlays",{titles:[alert.titles[0],alert.titles[0]]}],
+    ["a write already observed",{write:true}],
+    ["send click reply lost",{submitError:cdpTimeout()}],
+  ])await t.test(name,async t=>{
+    const abort=new AbortController();
+    const cancelled=Error("finish fixture before its case deadline");
+    const fixture=await desktopFixture(t,{
+      caseSignal:abort.signal,submitError:variant.submitError,
+      preparationAlerts:phase=>{
+        if(phase>=3)abort.abort(cancelled);
+        return phase||variant.stale ? {...alert,...variant}:{};
+      },
+      userVisible:(reads,recordPost,recordCreation)=>{
+        if(variant.write && reads===2)recordCreation({http_status:null});
+        return false;
+      },
+    });
+    await assert.rejects(fixture.run(),error=>error===cancelled || error?.cause===cancelled);
+    const [turn]=fixture.row.turns;
+    assert.equal(turn.desktop_submit_state,"attempted");
+    assert.equal(turn.desktop_rejection,undefined);
+    assert.equal(desktopTransitionGuard(fixture.row.turns).reason,"SUBMISSION_RECEIPT_UNCONFIRMED");
+    assert.equal(fixture.submits,1);
+  });
+});
+
+test("a late create request invalidates the unsent classification before switching desktop cases",async t=>{
+  const fixture=await desktopFixture(t,{userVisible:()=>({
+    route:"#/workspace/ws_qa/session",preparationFailure:"model-runtime-stalled",state:"user-not-visible",
+  })});
+  await assert.rejects(fixture.run(),{code:"DESKTOP_WORKSPACE_MODEL_RUNTIME_STALLED"});
+  const [turn]=fixture.row.turns;
+  assert.equal(desktopTransitionGuard(fixture.row.turns),null);
+  fixture.recordCreation({http_status:200});
+  fixture.reconcileSubmission();
+  assert.equal(turn.desktop_submit_state,"attempted");
+  assert.ok(Number.isFinite(turn.desktop_rejection.contradictory_http_observed_at));
+  assert.equal(desktopTransitionGuard(fixture.row.turns).reason,"SUBMISSION_RECEIPT_UNCONFIRMED");
 });
 
 test("a new composer model rejection ends the follow-up before an HTTP submission", async t => {
@@ -437,6 +634,46 @@ test("an exact completed engine turn can wait for the desktop even without an op
   assert.equal(turn.operationId,null);
 });
 
+test("a 204 stays on its original first turn while engine and desktop confirmation are delayed", async t => {
+  const startedAt=Date.now(),operationId="op_"+"e".repeat(64),nextOperationId="op_"+"f".repeat(64);
+  t.mock.timers.enable({apis:["Date"],now:startedAt});
+  const fixture=await desktopFixture(t,{
+    posts:[{operationId,operation_id_source:"response_header",started_at:startedAt+33104,
+      response_at:startedAt+52395,error:"net::ERR_ABORTED"}],
+    followupPosts:[{operationId:nextOperationId,operation_id_source:"response_header"}],
+    followupPrompt:"现在只回编号。", jobTimeoutSec:360,
+    engineReply(_read,reply){
+      const turn=fixture.row.turns.at(-1);
+      if(turn.index===1 && !turn.desktop_user_message_observed_at)
+        return {...reply,info:{...reply.info,time:{},finish:null},parts:[]};
+      return reply;
+    },
+    userVisible(read){
+      if(fixture.submits===2)assert.equal(fixture.row.turns[0].status,"completed");
+      if(read===2){
+        t.mock.timers.setTime(startedAt+115662);
+        return false;
+      }
+      if(read===3){
+        assert.equal(fixture.submits,1);
+        assert.equal(fixture.row.turns[0].engine_terminal_observed_at,undefined);
+        assert.equal(fixture.row.turns[0].desktop_confirmation_deferred_at,startedAt+115662);
+        t.mock.timers.setTime(startedAt+244501);
+      }
+      return true;
+    },
+  });
+  await fixture.run();
+  assert.equal(fixture.submits,2);
+  const [first,second]=fixture.row.turns;
+  assert.equal(first.desktop_user_message_observed_at,startedAt+244501);
+  assert.equal(first.operationId,operationId);
+  assert.equal(second.operationId,nextOperationId);
+  assert.deepEqual(fixture.row.turns.map(turn=>[turn.sessionId,turn.messageID,turn.status]),[
+    ["ses_qa","msg_qa","completed"], ["ses_qa","msg_followup","completed"],
+  ]);
+});
+
 test("an accepted terminal turn does not extend desktop probing on a different workspace", async t => {
   const startedAt=Date.now();
   t.mock.timers.enable({apis:["Date"],now:startedAt});
@@ -474,6 +711,49 @@ test("keeps the exact engine terminal while polling the desktop and revalidates 
   assert.equal(turn.desktop_reply_readback.status,"confirmed");
 });
 
+test("a scoped terminal with an authoritative 204 waits for delayed final prose without a repeat submit", async t => {
+  const startedAt=Date.now();
+  t.mock.timers.enable({apis:["Date"],now:startedAt});
+  const fixture=await desktopFixture(t,{terminalOnFirstRead:true,
+    posts:[{operationId:"op_"+"d".repeat(64),operation_id_source:"response_header"}],jobTimeoutSec:180,
+    visualReply({attempt}){
+      if(attempt===1){
+        t.mock.timers.setTime(startedAt+61000);
+        return {text:"",stopped:true};
+      }
+      t.mock.timers.setTime(startedAt+64000);
+      return {text:"收到",stopped:true};
+    },
+  });
+  await fixture.run();
+  assert.equal(fixture.submits,1);
+  const reply=fixture.row.turns[0].desktop_reply_readback;
+  assert.equal(reply.status,"confirmed");
+  assert.equal(reply.uses_case_deadline,true);
+  assert.equal(reply.deferred_at,startedAt+61000);
+  assert.equal(reply.ended_at,startedAt+64000);
+});
+
+test("a disconnected post-submit DOM read is retried only on a verified replacement connection", async()=>{
+  const signal=new AbortController().signal;
+  const lost=Object.assign(Error("disconnected"),{code:"CDP_CONNECTION_LOST"});
+  let calls=0,recoveries=0;
+  const client={async send(method){
+    assert.equal(method,"Runtime.evaluate");
+    if(++calls===1)throw lost;
+    return {result:{value:"original reply"}};
+  },async recoverReadOnly(error,scope,options){
+    assert.equal(error,lost);
+    assert.equal(scope,signal);
+    assert.deepEqual(options,{afterSubmit:true});
+    recoveries++;
+    return true;
+  }};
+  assert.equal(await readSubmittedTurnDom(client,signal,{},()=>"reply"),"original reply");
+  assert.equal(calls,2);
+  assert.equal(recoveries,1);
+});
+
 test("settled engine evidence survives an independently timed-out desktop reply", async t => {
   const startedAt=Date.now();
   t.mock.timers.enable({apis:["Date"],now:startedAt});
@@ -504,7 +784,7 @@ test("settled engine evidence survives an independently timed-out desktop reply"
   assert.equal(turn.desktop_reply_readback.reason,"readback-budget");
   assert.equal(turn.desktop_reply_readback.budget_ms,60000);
   assert.equal(turn.desktop_reply_readback.ended_at,startedAt+61000);
-  assert.equal(desktopTransitionGuard(fixture.row.turns,fixture.row),null);
+  assert.equal(desktopTransitionGuard(fixture.row.turns,fixture.row).reason,"DESKTOP_REPLY_READBACK_UNCONFIRMED");
 });
 
 test("the enclosing case deadline takes precedence over the terminal readback deadline", async t => {
@@ -527,7 +807,7 @@ test("the enclosing case deadline takes precedence over the terminal readback de
   assert.equal(turn.desktop_reply_readback.status,"timeout");
   assert.equal(turn.desktop_reply_readback.reason,"case-deadline");
   assert.equal(turn.engine_receipt,"turns/01-engine.json");
-  assert.equal(desktopTransitionGuard(fixture.row.turns,fixture.row),null);
+  assert.equal(desktopTransitionGuard(fixture.row.turns,fixture.row).reason,"DESKTOP_REPLY_READBACK_UNCONFIRMED");
 });
 
 test("visible partial output does not trigger repeated desktop reads while the same assistant is still running", async t => {
@@ -570,19 +850,42 @@ test("a changed terminal assistant needs another exact desktop observation", asy
   assert.equal(turn.visible_text,"更正");
 });
 
-test("a read-only draft check can recover while a timed-out submit action never clicks again", async t => {
+test("a timed-out submit action observes its accepted click without clicking again", async t => {
   const submitError=cdpTimeout();
   const fixture=await desktopFixture(t,{readinessTimeout:true,submitError,posts:[{operationId:"op_"+"c".repeat(64),
     operation_id_source:"response_header"}]});
-  await assert.rejects(fixture.run(),error=>error===submitError);
+  await fixture.run();
   assert.equal(fixture.readinessReads,2);
-  assert.equal(fixture.readRecoveries.length,1);
-  assert.notEqual(fixture.readRecoveries[0],submitError);
+  assert.ok(fixture.readRecoveries.length>0);
+  assert.ok(fixture.readRecoveries.every(error=>error!==submitError));
   assert.equal(fixture.submits,1);
-  assert.deepEqual(fixture.checkpoints,["workspace-ready"]);
-  assert.equal(fixture.row.turns[0].desktop_submit_action_returned_at,undefined);
-  assert.deepEqual(fixture.row.desktop_stages.at(-1)?.name,"submit-action");
-  assert.equal(fixture.row.desktop_stages.at(-1)?.status,"timeout");
+  assert.ok(fixture.checkpoints.includes("send-clicked"));
+  const [turn]=fixture.row.turns;
+  assert.equal(turn.desktop_submit_action_returned_at,undefined);
+  assert.equal(turn.desktop_submit_action_error.code,"CDP_TIMEOUT");
+  assert.equal(turn.submission_correlation,"http+dom");
+  assert.equal(turn.status,"completed");
+  assert.equal(fixture.row.desktop_stages.find(stage=>stage.name==="submit-action")?.status,"timeout");
+});
+
+test("a timed-out click cannot claim a user bubble without receipt and observes a delayed 204 read-only",async t=>{
+  for(const delayed of [false,true])await t.test(delayed?'late same-round receipt':'unconfirmed click',async t=>{
+    const startedAt=Date.now();
+    t.mock.timers.enable({apis:['Date'],now:startedAt});
+    const fixture=await desktopFixture(t,{submitError:cdpTimeout(),userVisible(read,recordPost){
+      if(read===2 && delayed)recordPost({operationId:'op_'+'f'.repeat(64),operation_id_source:'response_header'});
+      if(read===2 && !delayed)t.mock.timers.setTime(startedAt+61000);
+      return true;
+    }});
+    if(delayed){
+      await fixture.run();
+      assert.equal(fixture.row.turns[0].submission_correlation,'http+dom');
+    }else{
+      await assert.rejects(fixture.run(),{code:'DESKTOP_USER_MESSAGE_TIMEOUT'});
+      assert.equal(fixture.row.turns[0].desktop_user_message_observed_at,undefined);
+    }
+    assert.equal(fixture.submits,1);
+  });
 });
 
 test("fatal connection errors and cancellation still end post-submit observation", async () => {

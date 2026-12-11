@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { cleanText, saveJson } from './storage.mjs';
+import { resolveBun } from './runtime-tools.mjs';
 
 const execute = promisify(execFile);
 const fixtures = fileURLToPath(new URL('recovery-local-fixtures/', import.meta.url));
@@ -145,10 +146,6 @@ async function readReceipt(file) {
   } catch {
     throw blocked('本地驱动未生成有效收据 ' + path.basename(file));
   }
-}
-
-function resolveBun(config) {
-  return config.bunPath ?? path.join(config.clientRoot, 'apps/desktop/resources/sidecars', process.platform === 'win32' ? 'bun.exe' : 'bun');
 }
 
 async function runFixture({ filename, args, receipt, job, config, signal, special, out }) {

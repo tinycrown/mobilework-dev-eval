@@ -8,7 +8,8 @@
   },
   "scripts": {
     "start": "node src/main.mjs",
-    "test": "node --test",
+    "test": "node --test test/*.test.mjs",
+    "test:python": "python test/office-audit-label.test.py",
     "plan": "node src/main.mjs --plan",
     "probe": "node src/main.mjs --probe"
   }

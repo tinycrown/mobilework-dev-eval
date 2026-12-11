@@ -7,6 +7,27 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const exec = promisify(execFile);
+const desktopListenAddresses=['127.0.0.1','[::1]','0.0.0.0','[::]'];
+
+export function parseWindowsTcpListenerPids(netstat,port,addresses=desktopListenAddresses) {
+  const local=new Set(addresses.map(address=>address+':'+port));
+  const owners=new Set();
+  for (const line of netstat.split(/\r?\n/)) {
+    const row=/^\s*TCP\s+(\S+)\s+(?:0\.0\.0\.0:0|\[::\]:0)\s+\S(?:.*\S)?\s+(\d+)\s*$/i.exec(line);
+    if (!row || !local.has(row[1])) continue;
+    // With -a (without -q), the wildcard peer with port zero identifies a listener.
+    // The state column can be localized, so only its position is used here.
+    const pid=Number(row[2]);
+    if (pid>0 && pid<=0xffffffff) owners.add(pid);
+  }
+  return [...owners];
+}
+
+export async function windowsTcpListenerPids(port,signal,addresses) {
+  const binary=path.join(process.env.SystemRoot || 'C:\\Windows','System32','netstat.exe');
+  const {stdout}=await exec(binary,['-ano'],{windowsHide:true,timeout:2500,maxBuffer:2*1024*1024,signal});
+  return parseWindowsTcpListenerPids(stdout,port,addresses);
+}
 
 async function lookupWindowsDesktop(cdpUrl,signal) {
   if (process.platform!=='win32' || !cdpUrl) return null;
@@ -15,27 +36,24 @@ async function lookupWindowsDesktop(cdpUrl,signal) {
   const script=String.raw`
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+function Get-ListenerPids([int]$p) {
+  @(Get-NetTCPConnection -State Listen -LocalPort $p -ErrorAction SilentlyContinue |
+    Where-Object { $_.LocalAddress -in '127.0.0.1','::1','0.0.0.0','::' } |
+    Select-Object -ExpandProperty OwningProcess -Unique | Where-Object { $_ -gt 0 })
+}
 function Read-Switch([string]$line,[string]$name) {
   $key=[regex]::Escape('--'+$name)
   $match=[regex]::Match($line,'(?:^|\s)(?:"'+$key+'=(?<value>[^"]+)"|'+$key+'(?:=|\s+)(?:"(?<value>[^"]+)"|(?<value>[^\s"]+)))(?=\s|$)')
   if($match.Success){$match.Groups['value'].Value}
 }
-function Get-Owners {
-  Get-NetTCPConnection -State Listen -LocalPort ${port} -ErrorAction SilentlyContinue |
-    Where-Object {$_.LocalAddress -in '127.0.0.1','::1','0.0.0.0','::'} |
-    Select-Object -ExpandProperty OwningProcess -Unique
-}
-function Write-BindingError([string]$message) {
-  [pscustomobject]@{error=$message} | ConvertTo-Json -Compress
-}
-$owners=@(Get-Owners)
-if($owners.Count -eq 0){return}
-if($owners.Count -ne 1){Write-BindingError '调试端口对应多个监听进程'; return}
-$owner=$owners[0]
+$owners=Get-ListenerPids ${port}
+if($owners.Count -eq 0){ 'null'; return }
+if($owners.Count -ne 1){ [pscustomobject]@{error='调试端口对应多个监听进程'} | ConvertTo-Json -Compress; return }
+$owner=[int]$owners[0]
 $processes=@(Get-CimInstance Win32_Process -Filter "ProcessId = $owner OR ParentProcessId = $owner")
 $main=$processes | Where-Object ProcessId -eq $owner | Select-Object -First 1
-if($main.Name -ne 'electron.exe' -or !$main.ExecutablePath){
-  Write-BindingError '调试端口未由可确认的 Electron 进程监听'; return
+if(!$main -or $main.Name -ne 'electron.exe' -or !$main.ExecutablePath -or !$main.CreationDate){
+  [pscustomobject]@{error='调试端口未由可确认的 Electron 进程监听'} | ConvertTo-Json -Compress; return
 }
 $renderers=@($processes | Where-Object {
   $_.ParentProcessId -eq $owner -and $_.ExecutablePath -ieq $main.ExecutablePath -and
@@ -44,23 +62,27 @@ $renderers=@($processes | Where-Object {
 })
 $profiles=@(Read-Switch $main.CommandLine 'user-data-dir'; foreach($child in $renderers){Read-Switch $child.CommandLine 'user-data-dir'})
 $appPaths=@(foreach($child in $renderers){Read-Switch $child.CommandLine 'app-path'})
-$current=@(Get-Owners)
-$again=Get-CimInstance Win32_Process -Filter "ProcessId = $owner"
-if($current.Count -ne 1 -or $current[0] -ne $owner -or $again.CreationDate -ne $main.CreationDate){
-  Write-BindingError '读取运行目录期间调试进程已更换'; return
+$ticks=$main.CreationDate.ToUniversalTime().Ticks.ToString()
+$current=Get-ListenerPids ${port}
+$recheck=Get-CimInstance Win32_Process -Filter "ProcessId = $owner"
+if($current.Count -ne 1 -or [int]$current[0] -ne $owner -or !$recheck -or !$recheck.CreationDate -or $recheck.CreationDate.ToUniversalTime().Ticks.ToString() -ne $ticks){
+  [pscustomobject]@{error='读取运行目录期间调试进程已更换'} | ConvertTo-Json -Compress; return
 }
-[pscustomobject]@{pid=$owner; exe=$main.ExecutablePath; profiles=$profiles; appPaths=$appPaths} | ConvertTo-Json -Compress
+[pscustomobject]@{pid=$owner; exe=$main.ExecutablePath; profiles=$profiles; appPaths=$appPaths; creationTicks=$ticks} | ConvertTo-Json -Compress
 `;
-  let stdout;
+  const limit=AbortSignal.timeout(15000);
+  const bounded=signal?AbortSignal.any([signal,limit]):limit;
+  let instance;
   try {
-    ({stdout}=await exec('powershell.exe',['-NoProfile','-NonInteractive','-Command',script],
-      {windowsHide:true,timeout:8000,signal}));
+    const {stdout}=await exec('powershell.exe',['-NoProfile','-NonInteractive','-Command',script],
+      {windowsHide:true,timeout:15000,signal:bounded});
+    instance=JSON.parse(stdout);
   } catch (error) {
     signal?.throwIfAborted();
-    throw Error(error.killed?'读取 Windows 调试进程信息超时':'无法读取 Windows 调试进程信息',{cause:error});
+    throw Object.assign(Error(limit.aborted || error.killed?'读取 Windows 调试进程信息超时':'无法读取 Windows 调试进程信息',{cause:error}),{transient:true});
   }
-  const instance=stdout.trim()?JSON.parse(stdout):null;
-  if (instance?.error) throw Error(instance.error);
+  if (!instance) return null;
+  if (instance.error) throw Error(instance.error);
   return instance;
 }
 
@@ -132,6 +154,7 @@ export async function inspectProduct(config,{live=true,signal,lookupDesktop=look
   } catch (error) {
     signal?.throwIfAborted();
     meta.runtimeBindingError=error.message;
+    if (error.transient) meta.runtimeBindingTransient=true;
     meta.warnings.push('未能确认产品运行目录：'+error.message);
   }
   return meta;

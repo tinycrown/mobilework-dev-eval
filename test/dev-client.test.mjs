@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {runCampaign} from '../src/campaign.mjs';
 import {createNetworkObserver,desktopTransitionGuard,observeEngine,reconcileCapturedPromptReceipts} from '../src/dev-observation.mjs';
-import {canAttachDesktop,serverApi} from '../src/dev-client.mjs';
+import {canAttachDesktop,followupReadRecoveryRoute,serverApi} from '../src/dev-client.mjs';
 
 const binary=process.env.MOBILEWORK_EVAL_TEST_ELECTRON;
 test('the editor alone cannot qualify a desktop still connecting to the workspace service', () => {
@@ -19,6 +19,16 @@ test('the editor alone cannot qualify a desktop still connecting to the workspac
   assert.equal(canAttachDesktop({...status,workspaceService:'ready'}),true);
   assert.equal(canAttachDesktop({...status,workspaceService:'unobserved'}),true);
   assert.equal(canAttachDesktop({...status,login:true,workspaceService:'ready'}),false);
+});
+
+test('续问缺少受理回执时，只允许重新读取上一已结算轮的会话',()=>{
+  const previous={index:1,sessionId:'ses_qa',desktop_submit_state:'settled'};
+  const followup={index:2,submitted_at:42,desktop_submit_state:'attempted'};
+  const row={workspaceId:'ws_qa',turns:[previous,followup]};
+  assert.equal(followupReadRecoveryRoute(row),'#/workspace/ws_qa/session/ses_qa');
+  assert.equal(followupReadRecoveryRoute({...row,turns:[followup]}),null);
+  assert.equal(followupReadRecoveryRoute({...row,turns:[previous,{...followup,sessionId:'ses_other'}]}),null);
+  assert.equal(followupReadRecoveryRoute({...row,turns:[{...previous,desktop_submit_state:'attempted'},followup]}),null);
 });
 
 test('a cold runtime can publish its lease after the editor loads', async t => {
@@ -267,8 +277,10 @@ document.querySelector('[aria-label=运行任务]').onclick=async()=>{
  const root='#/workspace/ws_test/session';
  if(!location.hash.startsWith(root)||localStorage.getItem('openwork.react.newTaskDraftWorkspace')!=='ws_test')throw Error('Wrong draft target');
  const msg=document.createElement('div');msg.dataset.messageRole='user';msg.dataset.messageId='msg_'+n;
- msg.innerText=prompt;messages.appendChild(msg);editor.innerText='';
+ msg.innerText=prompt;
  const wrong=msg.cloneNode(true);wrong.dataset.messageId='msg_unrelated_'+n;messages.appendChild(wrong);
+ // Keep a same-text distractor without making it the active user turn.
+ messages.appendChild(msg);editor.innerText='';
  document.querySelector('#hidden-messages').appendChild(msg.cloneNode(true));
  location.hash=root+'/'+sid;
  const session='/workspace/ws_test/mobilecoder/session/'+sid;
@@ -344,6 +356,7 @@ test('existing hidden Electron target: register a test workspace, send two UI tu
   assert.equal(row.renderer_workspace.ready,true);
   assert.equal(result.state.target.build.version,'fixture');
   assert.equal(calls.length,2);
+  assert.deepEqual(row.turns.map(turn=>turn.messageID),['msg_1','msg_2']);
   assert.equal(row.turns[1].draft_check.observed_line_breaks,5);
   assert.equal(row.turns[1].draft_check.matches,true);
   assert.equal(calls[1].prompt,c.input.prompt);

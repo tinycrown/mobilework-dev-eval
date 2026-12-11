@@ -296,67 +296,81 @@ test('a reused desktop refreshes matching credentials and rejects changed or inc
 });
 
 test('late CDP 204 survives case failure and exact readback releases the desktop',async t=>{
-  const root=await mkdtemp(path.join(os.tmpdir(),'mobilework-cdp-settlement-'));
-  t.after(()=>rm(root,{recursive:true,force:true}));
-  const workspace=path.join(root,'workspace');
-  await mkdir(workspace);
-  const origin='http://127.0.0.1:39427';
-  const sessionId='ses_fixture',messageID='msg_original',operationId='op_'+'e'.repeat(64);
-  const base='/workspace/ws_fixture/mobilecoder/session/'+sessionId;
-  let terminal=false,rendererBound=false,socket;
-  const routes=[];
-  t.mock.method(globalThis,'fetch',async(url,options)=>{
-    const route=new URL(url).pathname;
-    if(route==='/json/list')return Response.json([target(origin,'healthy')]);
-    routes.push(route);
-    assert.equal(options.method,'GET');
-    if(route==='/workspaces')return Response.json({items:[{id:'ws_fixture',path:workspace,workspaceType:'local'}]});
-    assert.equal(route,base+'/message');
-    return Response.json([{info:{id:messageID,role:'user',sessionID:sessionId}},
-      {info:{id:'msg_reply',role:'assistant',parentID:messageID,sessionID:sessionId,
-        ...(terminal?{finish:'stop',time:{completed:Date.now()}}:{finish:'tool-calls'})}}]);
-  });
-  useFixtureSocket(t,(method,params,client)=>{
-    socket=client;
-    if(method==='Runtime.evaluate'){
-      const {expression}=params;
-      if(expression.includes('editor?.innerText.trim()'))return {result:{value:false}};
-      if(expression.includes('info?.lease?.workspaces'))return {result:{value:true}};
-      if(expression.includes('dedicatedWorkspace:own'))return {result:{value:null}};
-      if(expression.includes('users.at(-1)?.dataset.messageId!==id'))return {result:{value:false}};
-      if(expression.includes('users.at(-1)?.dataset.messageId===userId'))return {result:{value:rendererBound}};
-    }
-    return fixtureProbe(origin,method,params);
-  });
-  const event=(method,params)=>socket.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({method,params})}));
-  const desktop=await connectDev({cdpUrl:origin,connectTimeoutMs:1000,loginTimeoutMs:1000,runDir:root});
-  t.after(()=>desktop.close());
-  const job={case_id:'FIXTURE',run_id:'fixture-run',workspace,result_path:path.join(root,'result.json')};
-  const row={turns:[]},signal=new AbortController().signal,save=async()=>{};
-  await assert.rejects(desktop.run(job,row,{signal,save,async exercise({network,registerSubmissionObserver}){
-    const turn={index:1,status:'running',sessionId,messageID,started_at:Date.now(),submitted_at:Date.now(),
-      desktop_submit_state:'attempted'};
-    row.turns.push(turn);
-    event('Network.requestWillBeSent',{requestId:'original',wallTime:Date.now()/1000,timestamp:100,
-      request:{method:'POST',url:origin+base+'/prompt_async',postData:JSON.stringify({messageID})}});
-    registerSubmissionObserver(()=>{
-      const request=network.find(item=>item.request_id==='original'&&item.messageID===messageID);
-      turn.submission_http_status=request?.http_status;
-      turn.operationId=request?.operationId;
+  for(const pendingProse of [false,true])await t.test(pendingProse?'final reply has no DOM prose':'original submit was unsettled',async t=>{
+    const root=await mkdtemp(path.join(os.tmpdir(),'mobilework-cdp-settlement-'));
+    t.after(()=>rm(root,{recursive:true,force:true}));
+    const workspace=path.join(root,'workspace');
+    await mkdir(workspace);
+    const origin='http://127.0.0.1:39427';
+    const sessionId='ses_fixture',messageID='msg_original',operationId='op_'+'e'.repeat(64);
+    const base='/workspace/ws_fixture/mobilecoder/session/'+sessionId;
+    let terminalAt,rendererBound=false,socket;
+    const routes=[];
+    t.mock.method(globalThis,'fetch',async(url,options)=>{
+      const route=new URL(url).pathname;
+      if(route==='/json/list')return Response.json([target(origin,'healthy')]);
+      routes.push(route);
+      assert.equal(options.method,'GET');
+      if(route==='/workspaces')return Response.json({items:[{id:'ws_fixture',path:workspace,workspaceType:'local'}]});
+      assert.equal(route,base+'/message');
+      return Response.json([{info:{id:messageID,role:'user',sessionID:sessionId}},
+        {info:{id:'msg_reply',role:'assistant',parentID:messageID,sessionID:sessionId,
+          ...(terminalAt?{finish:'stop',time:{completed:terminalAt}}:{finish:'tool-calls'})},
+          parts:terminalAt?[{type:'text',text:'engine reply'}]:[]}]);
     });
-    throw new DOMException('case expired','TimeoutError');
-  }}),{name:'TimeoutError'});
-  event('Network.responseReceived',{requestId:'original',timestamp:150,response:{url:origin+base+'/prompt_async',
-    status:204,headers:{'X-MW-Operation-Id':operationId}}});
-  assert.equal(await desktop.reconcileTransition(job,row,{signal,save}),false);
-  assert.equal(row.turns[0].operationId,operationId);
-  terminal=true;
-  assert.equal(await desktop.reconcileTransition(job,row,{signal,save}),false);
-  rendererBound=true;
-  assert.equal(await desktop.reconcileTransition(job,row,{signal,save}),true);
-  assert.equal(row.turns[0].status,'timeout');
-  assert.equal(row.turns[0].desktop_settlement_readback.assistant_id,'msg_reply');
-  assert.equal(routes.filter(route=>route===base+'/message').length,3);
+    useFixtureSocket(t,(method,params,client)=>{
+      socket=client;
+      if(method==='Runtime.evaluate'){
+        const {expression}=params;
+        if(expression.includes('editor?.innerText.trim()'))return {result:{value:false}};
+        if(expression.includes('info?.lease?.workspaces'))return {result:{value:true}};
+        if(expression.includes('dedicatedWorkspace:own'))return {result:{value:null}};
+        if(expression.includes('users.at(-1)?.dataset.messageId!==id'))return {result:{value:false}};
+        if(expression.includes('function readLateDesktopReply'))return {result:{value:null}};
+        if(expression.includes('users.at(-1)?.dataset.messageId===userId'))return {result:{value:rendererBound}};
+      }
+      return fixtureProbe(origin,method,params);
+    });
+    const event=(method,params)=>socket.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({method,params})}));
+    const desktop=await connectDev({cdpUrl:origin,connectTimeoutMs:1000,loginTimeoutMs:1000,runDir:root});
+    t.after(()=>desktop.close());
+    const job={case_id:'FIXTURE',run_id:'fixture-run',workspace,result_path:path.join(root,'result.json'),
+      ...(pendingProse && {prompts:['fixture']})};
+    const row={turns:[]},signal=new AbortController().signal,save=async()=>{};
+    await assert.rejects(desktop.run(job,row,{signal,save,async exercise({network,registerSubmissionObserver}){
+      const turn={index:1,status:'running',sessionId,messageID,started_at:Date.now(),submitted_at:Date.now(),
+        desktop_submit_state:'attempted',...(pendingProse && {engine_terminal_observed_at:Date.now(),
+          desktop_user_message_observed_at:Date.now(),visible_text:'partial renderer text',desktop_reply_readback:{status:'timeout'}})};
+      row.turns.push(turn);
+      event('Network.requestWillBeSent',{requestId:'original',wallTime:Date.now()/1000,timestamp:100,
+        request:{method:'POST',url:origin+base+'/prompt_async',postData:JSON.stringify({messageID})}});
+      registerSubmissionObserver(()=>{
+        const request=network.find(item=>item.request_id==='original'&&item.messageID===messageID);
+        turn.submission_http_status=request?.http_status;
+        turn.operationId=request?.operationId;
+      });
+      throw new DOMException('case expired','TimeoutError');
+    }}),{name:'TimeoutError'});
+    if(pendingProse)row.status='timeout';
+    event('Network.responseReceived',{requestId:'original',timestamp:150,response:{url:origin+base+'/prompt_async',
+      status:204,headers:{'X-MW-Operation-Id':operationId}}});
+    assert.equal(await desktop.reconcileTransition(job,row,{signal,save}),false);
+    assert.equal(row.turns[0].operationId,operationId);
+    terminalAt=Date.now();
+    assert.equal(await desktop.reconcileTransition(job,row,{signal,save}),false);
+    rendererBound=true;
+    assert.equal(await desktop.reconcileTransition(job,row,{signal,save}),true);
+    assert.equal(row.turns[0].status,pendingProse?'completed':'timeout');
+    assert.equal(row.turns[0].desktop_settlement_readback.assistant_id,'msg_reply');
+    assert.equal(routes.filter(route=>route===base+'/message').length,pendingProse?4:3);
+    if(pendingProse){
+      assert.equal(row.turns[0].text,'engine reply');
+      assert.equal(row.turns[0].visible_text,undefined);
+      assert.equal(row.turns[0].desktop_reply_readback.status,'timeout');
+      assert.equal(row.flow_recovery.evidence.renderer_reply_confirmed,false);
+      assert.equal(row.flow_recovery.original_turn.visible_text,'partial renderer text');
+    }
+  });
 });
 
 test('a lost pre-submit socket recovers only the same window during draft and lease reads',async t=>{

@@ -3,8 +3,24 @@ import {mkdtemp,mkdir,realpath,rm,writeFile} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import {inspectProduct} from '../src/product.mjs';
+import {inspectProduct,parseWindowsTcpListenerPids} from '../src/product.mjs';
 import {resolveModelProxy} from '../src/special-model.mjs';
+
+test('Windows listener scan retains distinct loopback and wildcard owners with localized states',()=>{
+  const netstat=[
+    '  TCP    127.0.0.1:9241      0.0.0.0:0           LISTENING         12544',
+    '  TCP    [::1]:9241           [::]:0                  侦听              12544',
+    '  TCP    [::]:9241            [::]:0                  EN ECOUTE        19200',
+    '  TCP    0.0.0.0:9241          0.0.0.0:0           LISTENING         25000',
+    '  TCP    127.0.0.1:9241      127.0.0.1:48790     ESTABLISHED      26000',
+    '  TCP    127.0.0.1:19241     0.0.0.0:0           LISTENING         27000',
+    '  TCP    192.168.0.1:9241    0.0.0.0:0           LISTENING         28000',
+    '  UDP    127.0.0.1:9241      *:*                                      29000',
+  ].join('\r\n');
+  assert.deepEqual(parseWindowsTcpListenerPids(netstat,9241),[12544,19200,25000]);
+  assert.deepEqual(parseWindowsTcpListenerPids(netstat,9241,['127.0.0.1']),[12544]);
+  assert.deepEqual(parseWindowsTcpListenerPids(netstat,9242),[]);
+});
 
 async function fixture(t) {
   const temp=await mkdtemp(path.join(os.tmpdir(),'mw-eval-runtime-profile-'));
@@ -60,4 +76,15 @@ test('runtime mismatches cannot lend another profile to strict tracing or model 
       blocked:true,code:'MODEL_PROXY_RUNTIME_UNBOUND',
     });
   }
+});
+
+test('an unpublished model proxy waits within startup and preserves caller cancellation',async t=>{
+  const {config,active}=await fixture(t);
+  const controller=new AbortController();
+  const cancelled=Error('case cancelled');
+  const timer=setTimeout(()=>controller.abort(cancelled),75);
+  try {
+    await assert.rejects(resolveModelProxy(config,controller.signal,{modelProxyPortFile:path.join(active,'pending-port')}),
+      error=>error===cancelled);
+  } finally { clearTimeout(timer); }
 });

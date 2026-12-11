@@ -1,11 +1,34 @@
 import { strict as assert } from 'node:assert';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
-import { desktopChainLabels as labels, fullChainCases, projectDesktopChecks } from '../src/full-chain.mjs';
+import { assertLoopbackFlow, desktopChainLabels as labels, fullChainCases, projectDesktopChecks, updateDesktopEvidenceChecks } from '../src/full-chain.mjs';
 import { fileDeliveryLabels } from '../src/recovery-file-desktop.mjs';
 import { submissionReceiptLabel } from '../src/submission-receipt.mjs';
 
 const firstOperationId = 'op_' + '1'.repeat(64);
 const nextOperationId = 'op_' + '2'.repeat(64);
+
+test('loopback completion follows both same-session terminal turns, independently of verification', () => {
+  const sessionId = 'ses_fixture';
+  const first = { index: 1, sessionId, messageID: 'msg_user', assistant_message_id: 'msg_result',
+    promptAccepted: true, status: 'completed', submitted_at: 10, ended_at: 20 };
+  const next = { ...first, index: 2, messageID: 'msg_followup', assistant_message_id: 'msg_answer',
+    submitted_at: 22, ended_at: 30 };
+  const report = { workspaceId: 'ws_fixture', sessionId, flowStatus: 'completed', finishedAt: 32, turns: [first, next],
+    checks: [{ status: 'failed' }, { status: 'unverified' }] };
+  assert.doesNotThrow(() => assertLoopbackFlow(report));
+  assert.doesNotThrow(() => assertLoopbackFlow({ ...report, flowStatus: undefined }));
+  for (const turns of [[], [first], [first, { ...next, status: 'running' }],
+    [first, { ...next, sessionId: 'ses_other' }], [first, { ...next, messageID: first.messageID }]]) {
+    assert.throws(() => assertLoopbackFlow({ ...report, turns }), /两个独立终态/);
+  }
+  assert.throws(() => assertLoopbackFlow({ ...report, flowStatus: 'timeout', turns: [first], error: '续问超时' }),
+    { name: 'TimeoutError', message: '续问超时' });
+  assert.throws(() => assertLoopbackFlow({ ...report, flowStatus: 'blocked', infrastructure: '启动失败' }),
+    { blocked: true, message: '启动失败' });
+});
 
 const fixture = () => {
   const traceId = '08c66fffa96d742e40849b7577982fbd';
@@ -129,4 +152,31 @@ test('exact dual registries can prove a trace while the product operation receip
   assert.equal(result.checks.find(item=>item.label===submissionReceiptLabel).status,'unverified');
   sample.row.turns[0].trace_evidence.requestId='foreign';
   assert.equal(projectDesktopChecks(sample).checks.at(-1).status,'unverified');
+});
+
+
+test('reprojects the recovered final turn while retaining the original full-chain failure and checkpoints', async t => {
+  const folder = await mkdtemp(path.join(os.tmpdir(), 'mw-late-full-chain-'));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const { row, milestones, engineReceipt } = fixture();
+  row.status = 'completed';
+  row.turns[0].engine_receipt = 'turns/01-engine.json';
+  row.flow_recovery = { status: 'completed', turnIndex: 2, confirmed_at: 240 };
+  row.special.checks[3] = { label: fileDeliveryLabels[3], status: 'failed', detail: '保存窗口不可用' };
+  row.special.checks[4] = { label: fileDeliveryLabels[4], status: 'unverified', detail: '已观察到续问，但之前的下载尚未通过' };
+  const job = { folder, case_id: 'FLOW-SESSION-E2E', run_id: 'recovery-run' };
+  const reportPath = path.join(folder, 'full-chain.json');
+  const failure = { name: 'TimeoutError', message: '原桌面正文读回超时' };
+  await mkdir(path.join(folder, 'turns'));
+  await writeFile(path.join(folder, row.turns[0].engine_receipt), JSON.stringify(engineReceipt));
+  await writeFile(reportPath, JSON.stringify({
+    runId: job.run_id, workspaceId: row.workspaceId, milestones, failure, firstUnmet: fileDeliveryLabels[3],
+  }));
+  await updateDesktopEvidenceChecks(job, row);
+  const report = JSON.parse(await readFile(reportPath, 'utf8'));
+  assert.deepEqual(report.failure, failure);
+  assert.deepEqual(report.milestones, milestones);
+  assert.deepEqual(report.lateFinalReply, { turnIndex: 2, confirmedAt: 240, previousFirstUnmet: fileDeliveryLabels[3] });
+  assert.equal(report.checks.find(check => check.label === fileDeliveryLabels[3]).status, 'failed');
+  assert.equal(report.checks.find(check => check.label === fileDeliveryLabels[4]).status, 'unverified');
 });

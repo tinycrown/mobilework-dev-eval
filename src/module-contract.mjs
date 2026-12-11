@@ -3,6 +3,7 @@ import { mkdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { errorDetail, saveJson } from './storage.mjs';
+import { resolveBun } from './runtime-tools.mjs';
 
 const execute = promisify(execFile);
 const evidenceFolder = 'module-contract';
@@ -247,7 +248,7 @@ export async function runModuleContract(job, row, { config, signal, save }) {
   if (!spec) throw Error('未知模块契约 ' + job.case_id);
   const output = path.join(job.folder, evidenceFolder);
   const checkout = config.clientRoot;
-  const bun = config.bunPath ?? path.join(checkout, 'apps/desktop/resources/sidecars', process.platform === 'win32' ? 'bun.exe' : 'bun');
+  const bun = resolveBun(config);
   const special = row.special = {
     scope: '被测工作树实际产品回归，覆盖渲染层组件、回环 Workspace Server 或代理组件。生产网关、原生 UI 和真实任务由专项链路单独验收。',
     caseExecutionId: job.run_id, checks: [], artifacts: [], missing: [],

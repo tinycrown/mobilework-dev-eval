@@ -86,6 +86,6 @@ export async function verifyAutoCompaction({engine,bun,job,signal}) {
       data.highOk=!!(highReply&&control&&summary&&user&&answer&&data.continuation.usedSummary);
     }
   }catch(e){if(signal.aborted)throw e;data.error=String(e.message).slice(0,500);}
-  finally{await connection?.close();server.closeAllConnections();await new Promise(ok=>server.close(ok));await writeFile(file,JSON.stringify(data,null,2));}
+  finally{await Promise.allSettled([Promise.resolve().then(()=>connection?.close()),new Promise(ok=>{server.closeAllConnections();server.close(ok);})]);await writeFile(file,JSON.stringify(data,null,2));}
   return data;
 }

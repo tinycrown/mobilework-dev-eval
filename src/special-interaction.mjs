@@ -5,9 +5,9 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { evaluate, evaluateReadOnly } from './lib-cdp.mjs';
+import { evaluate, evaluateReadOnly, isCdpUnavailable } from './lib-cdp.mjs';
 import { exerciseDesktopJob } from './dev-turn.mjs';
-import { exactDesktopUser, isEngineObservationTimeout, readEngineForPoll } from './dev-observation.mjs';
+import { exactDesktopTerminal, exactDesktopUser, isEngineObservationTimeout, readEngineForPoll } from './dev-observation.mjs';
 import { cleanText, errorDetail, saveJson } from './storage.mjs';
 import { validOperationId } from './submission-receipt.mjs';
 
@@ -23,6 +23,10 @@ const exec=promisify(execFile);
 const mark=(s,i,ok,detail)=>Object.assign(s.checks[i],{status:ok?'passed':'failed',...(detail?{detail}:{})});
 const sessionId=id=>typeof id==='string'&&/^ses_[\w-]+$/.test(id);
 
+function missingCheck(s,index,message,error) {
+  Object.assign(s.checks[index],{status:'unverified',detail:message,...(error && {error:errorDetail(error)})});
+}
+
 async function poll(signal,waitMs,what,fn) {
   const end=Date.now()+waitMs;
   do {
@@ -31,7 +35,7 @@ async function poll(signal,waitMs,what,fn) {
     if(value)return value;
     await delay(600,undefined,{signal});
   }while(Date.now()<end);
-  throw Error(what+'等待超时');
+  throw Object.assign(Error(what+'等待超时'),{name:'TimeoutError'});
 }
 
 export function selectTeam(entries,agents) {
@@ -101,15 +105,20 @@ export async function directPromptRequest(clientRoot,prompt) {
 }
 
 export function recordDirectReceipt(turn,workspaceId,receipt) {
-  turn.submission_http_status=receipt?.status??null;
-  if (receipt?.status!==204) return;
+  if (receipt?.status!==204){
+    turn.submission_http_status=receipt?.status??null;
+    return;
+  }
   if (receipt.workspaceId!==workspaceId||receipt.sessionId!==turn.sessionId||receipt.messageID!==turn.messageID){
     turn.submission_receipt_mismatch=true;
     turn.submission_correlation='ambiguous-http';
     return;
   }
+  turn.submission_http_status=204;
+  if (Number.isFinite(receipt.response_at)) turn.submission_http_response_at=receipt.response_at;
   const operationId=receipt.operation_id_source==='response_header'&&validOperationId(receipt.operationId)?receipt.operationId:null;
   turn.submission_receipt={status:204,workspaceId,sessionId:turn.sessionId,messageID:turn.messageID,
+    ...(Number.isFinite(receipt.response_at)?{response_at:receipt.response_at}:{}),
     partIds:turn.submitted_part_ids,operationId,operation_id_source:operationId?'response_header':null,engineMessageObserved:false};
   turn.submission_correlation='http';
   turn.desktop_submit_state='accepted';
@@ -129,18 +138,19 @@ export function observeDirectUser(messages,turn) {
   return true;
 }
 
-async function ask(ctx,prompt,agent) {
-  const {engineWrite,readEngine,signal,job,row,save,ws,clientRoot}=ctx;
-  const session=await engineWrite('/session',{title:'QA '+job.case_id+' '+job.run_id});
-  if(!sessionId(session?.id))throw Error('创建题目会话未返回有效 ID');
-  row.special.sessionPlacement=await sessionPlacement(session,job.workspace);
-  await save();
-  if(!row.special.sessionPlacement.matched)throw Error('新会话工作目录与本题不符，未发送提示词');
-  const promptRequest=await directPromptRequest(clientRoot,prompt);
-  const sid=session.id,started=Date.now();
+const uncertainTransportCodes=new Set(['ECONNRESET','ECONNABORTED','EPIPE','ETIMEDOUT','UND_ERR_SOCKET']);
+function submissionIsUncertain(error) {
+  return isEngineObservationTimeout(error) || [500,502,503,504].includes(error?.httpStatus) ||
+    uncertainTransportCodes.has(error?.code) || uncertainTransportCodes.has(error?.cause?.code);
+}
+
+export async function submitDirectPrompt(ctx,sid,prompt,{agent,permissionMode}) {
+  const {engineWrite,signal,row,save,ws,clientRoot}=ctx;
+  const request=await directPromptRequest(clientRoot,prompt);
+  const started=Date.now();
   const turn={index:row.turns.length+1,status:'running',started_at:started,submitted_at:started,sessionId:sid,
-    messageID:promptRequest.messageID,submitted_part_ids:promptRequest.parts.map(part=>part.id),
-    prompt,tools:[],submit_channel:'desktop-loopback-engine',desktop_submit_state:'attempted'};
+    messageID:request.messageID,submitted_part_ids:request.parts.map(part=>part.id),
+    prompt,tools:[],transport:'desktop-workspace-service',submit_channel:'desktop-loopback-engine',desktop_submit_state:'attempted'};
   row.turns.push(turn);
   await save();
   if (signal.aborted){
@@ -148,55 +158,55 @@ async function ask(ctx,prompt,agent) {
     await save();
     signal.throwIfAborted();
   }
-  const args={...promptRequest,model:{providerID:'mw-auto',modelID:'auto'},...(agent?{agent}:{}),permissionMode:job.permission_mode==='full'?'yolo':'normal'};
-  let terminalSeen=false;
-  try{
-    try {
-      recordDirectReceipt(turn,ws.id,await engineWrite('/session/'+sid+'/prompt_async',args,{receipt:true}));
-    } catch (error) {
-      turn.submission_error=errorDetail(error);
-      if (signal.aborted || !isEngineObservationTimeout(error)) throw error;
-      // Only the original, already allocated message can settle a lost HTTP response.
+  try {
+    const receipt=await engineWrite('/session/'+encodeURIComponent(sid)+'/prompt_async',
+      {...request,model:{providerID:'mw-auto',modelID:'auto'},...(agent?{agent}:{}),permissionMode},{receipt:true});
+    recordDirectReceipt(turn,ws.id,receipt?{...receipt,response_at:receipt.response_at??Date.now()}:receipt);
+  } catch(error) {
+    turn.submission_error=errorDetail(error);
+    const uncertain=submissionIsUncertain(error);
+    if (!uncertain && [400,401,403,404,405,413,415,422].includes(error?.httpStatus)){
+      turn.desktop_submit_state='not-submitted';
+      turn.submission_http_status=error.httpStatus;
     }
-    if (turn.submission_receipt) row.special.submission=turn.submission_receipt;
     await save();
-    const result=await poll(signal,job.timeout_s*1000,'引擎完成本轮',async()=>{
-      const observed=await readEngineForPoll(readEngine,'/session/'+sid+'/message',signal,turn,save);
-      if(!observed)return null;
-      const {data:messages}=observed;
-      if(!Array.isArray(messages))throw Error('消息回执缺少列表');
-      const alreadyVerified=turn.engine_user_message_verified_at;
-      if(!observeDirectUser(messages,turn))return null;
-      if(!alreadyVerified)await save();
-      const replies=messages.filter(m=>m.info?.role==='assistant'&&m.info.parentID===turn.messageID&&m.info.sessionID===sid&&!m.info.summary);
-      const final=replies.at(-1);
-      if (!final?.info.id||(!terminal(final)&&!(final.info.error&&final.info.time?.completed))) return null;
-      terminalSeen=true;
-      turn.engine_terminal_verified_at=Date.now();
-      turn.engine_terminal_verified_assistant_id=final.info.id;
-      turn.assistant_message_id=final.info.id;
-      turn.desktop_submit_state='settled';
-      await save();
-      if(final.info.error)throw Error('父轮引擎返回错误 '+(final.info.error.name??'unknown'));
-      return {sid,turn,replies,tools:toolsIn(replies),final};
-    });
-    turn.status='completed';turn.ended_at=Date.now();await save();
-    return result;
-  }catch(e){
-    if(!terminalSeen&&!(ctx.campaignSignal??signal).aborted){
-      turn.abortAttemptedAt=Date.now();
-      try{
-        const response=await engineWrite('/session/'+sid+'/abort',{});
-        turn.stop_requested=response===true||response===null;
-        turn.abortReceipt={acknowledged:turn.stop_requested,at:Date.now()};
-      }catch(abortError){
-        turn.stop_requested=false;
-        turn.abortReceipt={acknowledged:false,at:Date.now(),reason:abortError.message};
-      }
-      await save();
-    }
-    throw e;
+    if (signal.aborted || !uncertain) throw error;
   }
+  await save();
+  return turn;
+}
+
+async function ask(ctx,prompt,agent) {
+  const {engineWrite,readEngine,signal,job,row,save}=ctx;
+  const session=await engineWrite('/session',{title:'QA '+job.case_id+' '+job.run_id});
+  if(!sessionId(session?.id))throw Error('创建题目会话未返回有效 ID');
+  row.special.sessionPlacement=await sessionPlacement(session,job.workspace);
+  await save();
+  if(!row.special.sessionPlacement.matched)throw Error('新会话工作目录与本题不符，未发送提示词');
+  const sid=session.id;
+  const turn=await submitDirectPrompt(ctx,sid,prompt,{agent,permissionMode:job.permission_mode==='full'?'yolo':'normal'});
+  if(turn.submission_receipt)row.special.submission=turn.submission_receipt;
+  await save();
+  return poll(signal,job.timeout_s*1000,'引擎完成本轮',async()=>{
+    const observed=await readEngineForPoll(readEngine,'/session/'+encodeURIComponent(sid)+'/message',signal,turn,save);
+    if(!observed)return null;
+    const {data:messages}=observed;
+    if(!Array.isArray(messages))throw Error('消息回执缺少列表');
+    const alreadyVerified=turn.engine_user_message_verified_at;
+    if(!observeDirectUser(messages,turn))return null;
+    if(!alreadyVerified)await save();
+    const final=exactDesktopTerminal(messages,turn);
+    if(!final)return null;
+    const at=Date.now();
+    const failed=!!final.info.error || final.info.finish==='error';
+    Object.assign(turn,{engine_terminal_verified_at:at,engine_terminal_verified_assistant_id:final.info.id,
+      assistant_message_id:final.info.id,desktop_submit_state:'settled',status:failed?'failed':'completed',ended_at:at});
+    if(failed)turn.reason='父轮引擎返回错误 '+(final.info.error?.name??'unknown');
+    await save();
+    if(failed)throw Error(turn.reason);
+    const replies=messages.filter(m=>m.info?.role==='assistant'&&m.info.parentID===turn.messageID&&m.info.sessionID===sid&&!m.info.summary);
+    return {sid,turn,replies,tools:toolsIn(replies),final};
+  });
 }
 
 export function memberResult(part,child,messages,team,parentId) {
@@ -210,19 +220,43 @@ export function memberResult(part,child,messages,team,parentId) {
 
 async function runTeam(ctx,fixture) {
   const {client,readEngine,row,job,save,signal}=ctx,s=row.special;
-  const entries=await evaluateReadOnly(client,"(async()=>{const r=await window.__MOBILEWORK__.invoke('experts:catalogList');return (r?.entries??[]).filter(e=>e.packageType==='team').map(e=>({id:e.id,name:e.name,packageType:e.packageType,primaryAgentId:e.primaryAgentId,subagentIds:e.subagentIds,packageRevision:e.packageRevision}));})()",{awaitPromise:true,signal});
-  s.catalog={installedTeams:entries.length};
+  s.catalog={installedTeams:null};
+  let entries=[];
+  try {
+    const catalogSignal=AbortSignal.any([signal,AbortSignal.timeout(8000)]);
+    entries=await evaluateReadOnly(client,"(async()=>{const r=await window.__MOBILEWORK__.invoke('experts:catalogList');return (r?.entries??[]).filter(e=>e.packageType==='team').map(e=>({id:e.id,name:e.name,packageType:e.packageType,primaryAgentId:e.primaryAgentId,subagentIds:e.subagentIds,packageRevision:e.packageRevision}));})()",{awaitPromise:true,signal:catalogSignal});
+    if(!Array.isArray(entries))throw Error('账号专家目录缺少团队列表');
+    s.catalog.installedTeams=entries.length;
+  } catch(error) {
+    signal.throwIfAborted();
+    entries=[];
+    s.catalog.error=errorDetail(error);
+  }
   await save();
   const discoverySignal=AbortSignal.any([signal,AbortSignal.timeout(60000)]);
-  const {data:agents}=await poll(discoverySignal,60000,'读取引擎专家角色',()=>
-    readEngineForPoll(readEngine,'/agent',discoverySignal,s,save));
-  const installed=selectTeam(entries,agents);
-  const localRoles=agents.filter(a=>a.options?.expert?.teamId===fixture.id&&a.options?.expert?.leadAgent===fixture.lead);
-  const local=selectTeam([{id:fixture.id,name:fixture.name,primaryAgentId:fixture.lead,subagentIds:fixture.members,packageType:'team'}],localRoles);
-  Object.assign(s.catalog,{engineAgents:agents.length,localRolesDiscovered:!!local,workspaceTeamId:fixture.id,
-    workspaceRoleIds:localRoles.map(a=>a.id??a.name),expectedWorkspaceRoleIds:[fixture.lead,...fixture.members]});
+  const localEntry={id:fixture.id,name:fixture.name,primaryAgentId:fixture.lead,subagentIds:fixture.members,packageType:'team'};
+  let installed,local,localSince;
+  try {
+    await poll(discoverySignal,60000,'确认引擎专家角色',async()=>{
+      const agents=(await readEngineForPoll(readEngine,'/agent',discoverySignal,s,save))?.data;
+      if(!agents)return null;
+      if(!Array.isArray(agents))throw Error('引擎专家角色回执缺少列表');
+      installed=selectTeam(entries,agents);
+      const localRoles=agents.filter(a=>a.options?.expert?.teamId===fixture.id&&a.options?.expert?.leadAgent===fixture.lead);
+      local=selectTeam([localEntry],localRoles);
+      Object.assign(s.catalog,{engineAgents:agents.length,localRolesDiscovered:!!local,workspaceTeamId:fixture.id,
+        workspaceRoleIds:localRoles.map(a=>a.id??a.name),expectedWorkspaceRoleIds:[fixture.lead,...fixture.members]});
+      // Prefer an installed team if it appears shortly after the fully bound local fixture.
+      localSince=local ? localSince??Date.now() : undefined;
+      return installed || (local && (!entries.length || Date.now()-localSince>=3000));
+    });
+  } catch(error) {
+    signal.throwIfAborted();
+    if(error.name!=='TimeoutError')throw error;
+    s.catalog.discoveryError=errorDetail(error);
+  }
   const team=installed??local;
-  if(!team)throw Object.assign(Error('账号已登记 '+entries.length+' 个团队，当前引擎 '+agents.length+' 个角色；未发现可用的完整团队或本题的三个项目角色'),{blocked:true});
+  if(!team)throw Object.assign(Error('未在引擎角色发现窗口确认完整的已安装专家团或本题项目角色'),{blocked:true,code:'EXPERT_ROLES_UNCONFIRMED'});
   s.team={...team,source:installed?'installed-catalog':'workspace-fixture',...(!installed?{roleSha256:fixture.hashes}:{})};
   if(installed)mark(s,0,true,team.name);
   else {
@@ -238,20 +272,33 @@ async function runTeam(ctx,fixture) {
   const valid=calls.filter(p=>sessionId(p.state.metadata?.sessionId??p.state.metadata?.sessionID));
   s.parent={sessionId:sid,messageId:turn.messageID,finalId:final.info.id,agent:final.info.agent};
   mark(s,1,final.info.agent===team.lead&&new Set(valid.map(p=>p.callID).filter(Boolean)).size>=2&&new Set(valid.map(p=>p.state.input.subagent_type)).size===2);
-  s.children=[];
-  for(const p of valid){
-    const childId=p.state.metadata.sessionId??p.state.metadata.sessionID;
-    const info=(await poll(ctx.signal,job.timeout_s*1000,'读取子会话',()=>
-      readEngineForPoll(readEngine,'/session/'+childId,ctx.signal,turn,save))).data;
-    if(info?.id!==childId||info.parentID!==sid)continue;
-    const messages=(await poll(ctx.signal,job.timeout_s*1000,'读取子会话消息',()=>
-      readEngineForPoll(readEngine,'/session/'+childId+'/message',ctx.signal,turn,save))).data;
-    s.children.push(memberResult(p,info,messages,team,sid));
-  }
-  const children=s.children.filter(child=>child.passed);
-  mark(s,2,new Set(children.map(c=>c.childSessionId)).size>=2&&new Set(children.map(c=>c.member)).size===2);
   const summary=textParts(final);
   mark(s,3,final.info.agent===team.lead&&/周三|星期三|礼拜三/.test(summary)&&/审批/.test(summary)&&/未|待|风险|尚/.test(summary));
+  s.children=await Promise.all(valid.map(async p=>{
+    const childId=p.state.metadata.sessionId??p.state.metadata.sessionID;
+    const childSignal=AbortSignal.any([signal,AbortSignal.timeout(8000)]);
+    const evidence={};
+    try {
+      const childRoute='/session/'+encodeURIComponent(childId);
+      const readChild=route=>readEngineForPoll(readEngine,route,childSignal,evidence,async()=>{});
+      const {data:info}=await poll(childSignal,8000,'读取子会话归属',()=>readChild(childRoute));
+      if(info?.id!==childId || info.parentID!==sid)return memberResult(p,info,[],team,sid);
+      return await poll(childSignal,8000,'取得原子会话终态',async()=>{
+        const observed=await readChild(childRoute+'/message');
+        if(!observed)return null;
+        const {data:messages}=observed;
+        if(!Array.isArray(messages))throw Error('子会话消息回执缺少列表');
+        if(!messages.some(message=>message.info?.sessionID===childId&&terminal(message)))return null;
+        return memberResult(p,info,messages,team,sid);
+      });
+    } catch(error) {
+      ctx.campaignSignal?.throwIfAborted();
+      return {member:p.state.input.subagent_type,childSessionId:childId,callId:p.callID,...evidence,error:errorDetail(error)};
+    }
+  }));
+  const children=s.children.filter(child=>child.passed);
+  if(s.children.some(child=>child.error))missingCheck(s,2,'部分子会话未取得可核验的原轮记录');
+  else mark(s,2,new Set(children.map(c=>c.childSessionId)).size>=2&&new Set(children.map(c=>c.member)).size===2);
   await save();
 }
 
@@ -264,7 +311,7 @@ export function registeredFile(part,filename,workspace) {
 }
 
 export function clickReceiptCard(hash,owner,userId) {
-  if(location.hash!==hash)return false;
+  if(location.hash.split('?')[0]!==hash)return false;
   const transcript=document.querySelector('[data-session-messages]');
   if(!transcript)return false;
   const visible=el=>el.getClientRects().length>0;
@@ -288,7 +335,7 @@ function pageExpression(fn,...args) {
 }
 
 export function receiptTranscriptReady(hash,userId,assistantId) {
-  if (location.hash!==hash) return false;
+  if (location.hash.split('?')[0]!==hash) return false;
   const visible=element=>Boolean(element.getClientRects().length && !element.closest('[aria-hidden="true"]'));
   return [...document.querySelectorAll('[data-session-messages="true"]:not([aria-hidden="true"])')].some(transcript=>
     [...transcript.querySelectorAll('[data-message-role="user"][data-message-id]')].some(node=>node.dataset.messageId===userId&&visible(node)) &&
@@ -302,9 +349,15 @@ export async function previewReceipt(ctx,owner,sid,userId,assistantId=owner) {
   const transcript=pageExpression(receiptTranscriptReady,route,userId,assistantId);
   await poll(signal,25000,'本题会话原始消息',()=>read(transcript));
   const click=pageExpression(clickReceiptCard,route,owner,userId);
-  await poll(signal,35000,'交付卡',()=>evaluate(client,'('+transcript+' && '+click+')',{signal}));
+  try { await poll(signal,35000,'交付卡',()=>evaluate(client,'('+transcript+' && '+click+')',{signal})); }
+  catch(error) {
+    signal.throwIfAborted();
+    // The card may already have opened. Reconcile only by observing the expected preview.
+    if(!isCdpUnavailable(error))throw error;
+    if(ctx.row?.special)ctx.row.special.previewClickError=errorDetail(error);
+  }
   const preview=pageExpression((hash,codes)=>{
-    if(location.hash!==hash)return null;
+    if(location.hash.split('?')[0]!==hash)return null;
     const tabs=[...document.querySelectorAll('button[aria-label]')].filter(b=>b.getClientRects().length&&b.getAttribute('aria-label').includes('receipt.md')&&!b.closest('[data-session-messages]'));
     for(const tab of tabs){
       let panel=tab.parentElement;
@@ -319,7 +372,7 @@ export async function previewReceipt(ctx,owner,sid,userId,assistantId=owner) {
 }
 
 async function inspectSkillEngine(ctx,fixture,filename,turn) {
-  const {readEngine,row,job,save,ws}=ctx,s=row.special;
+  const {readEngine,row,job,save,ws,signal}=ctx,s=row.special;
   const {sessionId:sid,messageID,assistant_message_id:assistantId}=turn;
   if (!sessionId(sid)) throw Error('桌面发送没有返回本题会话 ID');
   const receiptPath='turns/'+String(turn.index).padStart(2,'0')+'-engine.json';
@@ -334,12 +387,16 @@ async function inspectSkillEngine(ctx,fixture,filename,turn) {
   const replies=snapshot.messages.filter(message=>message.role==='assistant'&&message.sessionId===sid&&message.parentID===messageID);
   const final=replies.at(-1);
   if (!promptPart||final?.id!==assistantId||!terminalInfo(final)) {
+    mark(s,1,false,'引擎回执未绑定桌面原始用户消息及最终助手');
     throw Error('引擎回执未绑定桌面原始用户消息及最终助手');
   }
-  const session=await readEngine('/session/'+encodeURIComponent(sid));
+  const session=await readEngine('/session/'+encodeURIComponent(sid),signal);
   s.sessionPlacement=await sessionPlacement(session??{},job.workspace);
   await save();
-  if (session?.id!==sid||!s.sessionPlacement.matched) throw Error('桌面创建的会话目录与本题登记不符');
+  if (session?.id!==sid||!s.sessionPlacement.matched) {
+    mark(s,1,false,'桌面创建的会话目录与本题登记不符');
+    throw Error('桌面创建的会话目录与本题登记不符');
+  }
 
   s.engineTerminal={sessionId:sid,messageId:messageID,assistantId,receiptPath,observedAt:turn.engine_terminal_observed_at};
   const status=turn.submission_http_status??null;
@@ -352,11 +409,14 @@ async function inspectSkillEngine(ctx,fixture,filename,turn) {
     tool:part.name,callID:part.callId,state:part,assistantId:id,
   })));
   const skill=tools.find(p=>p.tool==='skill'&&p.state?.status==='completed'&&p.state.input?.name==='qa-receipt'&&String(p.state.output).includes(requiredText[1]));
+  const aliasedSkill=!skill && tools.find(p=>p.tool!=='skill'&&p.state?.status==='completed'&&p.state.input?.name==='qa-receipt'&&String(p.state.output).includes(requiredText[1]));
   const cwd=s.sessionPlacement.actualDirectory;
   const order=tools.find(p=>p.tool==='read'&&p.state?.status==='completed'&&typeof p.state.input?.filePath==='string'&&
     samePath(path.resolve(cwd,p.state.input.filePath),fixture.orderFile)&&String(p.state.output).includes(requiredText[0]));
-  mark(s,1,!!(skill?.callID&&order?.callID));
-  s.actions={sessionId:sid,messageId:turn.messageID,skillCallId:skill?.callID??null,readCallId:order?.callID??null};
+  const skillDetail=!skill && aliasedSkill ? '技能已加载，但工具名被记录为 '+aliasedSkill.tool+' 而非 skill' : undefined;
+  mark(s,1,!!(skill?.callID&&order?.callID),skillDetail);
+  s.actions={sessionId:sid,messageId:turn.messageID,skillCallId:skill?.callID??null,readCallId:order?.callID??null,
+    ...(aliasedSkill?{aliasedSkillTool:aliasedSkill.tool,aliasedSkillCallId:aliasedSkill.callID}:{})};
   let body=null;
   try {
     const actual=await realpath(filename),root=await realpath(job.output_dir);
@@ -375,31 +435,41 @@ async function inspectSkillEngine(ctx,fixture,filename,turn) {
 }
 
 async function inspectSkillPreview(ctx,turn) {
-  const {row,save}=ctx,s=row.special;
+  const {row}=ctx,s=row.special;
   if (s.checks[2].status!=='passed') return;
   const engine=s.engineTerminal;
   if (engine?.sessionId!==turn.sessionId||engine?.messageId!==turn.messageID||
     engine?.assistantId!==turn.assistant_message_id||!s.receipt?.assistantMessageId) {
-    throw Error('桌面显示的最终助手与已核验的产物回执不一致');
+    mark(s,3,false,'桌面显示的最终助手与已核验的产物回执不一致');
+    return;
   }
   s.preview=await previewReceipt(ctx,s.receipt.assistantMessageId,engine.sessionId,engine.messageId,engine.assistantId);
-  mark(s,3,!!s.preview);
-  await save();
+  mark(s,3,true);
 }
 
 async function runSkill(ctx,fixture) {
-  const {readEngine,readWorkspace,row,job,save,ws}=ctx,s=row.special;
+  const {readEngine,readWorkspace,row,job,save,ws,signal}=ctx,s=row.special;
   if (!samePath(ws.path,job.workspace)) throw Error('桌面注册的工作区目录与本题不符，未发送提示词');
-  const catalog=await readEngine('/skill');
-  const actual=catalog.find(e=>e.name==='qa-receipt'&&samePath(e.location,fixture.skillFile));
-  s.discovery={name:'qa-receipt',relativeFile:path.relative(job.workspace,fixture.skillFile),sha256:fixture.skillSha,found:!!actual,scope:actual?.scope};
-  try{const status=await readWorkspace('/runtime-config/skills/application');
-    s.accountPolicy={state:status.state??null,desiredRevision:status.desiredRevision??null,appliedRevision:status.appliedRevision??null};
-    if(!status.appliedRevision)s.missing.push('账号技能策略 appliedRevision');
-  }catch{s.missing.push('账号技能策略回执');}
-  mark(s,0,!!actual&&actual.scope!=='global'&&actual.scope!=='builtin'&&typeof actual.content==='string'&&actual.content.includes(requiredText[1]));
+  s.discovery={name:'qa-receipt',relativeFile:path.relative(job.workspace,fixture.skillFile),sha256:fixture.skillSha,found:false};
+  const discoverySignal=AbortSignal.any([signal,AbortSignal.timeout(60000)]);
+  try {
+    await poll(discoverySignal,60000,'确认引擎技能目录中的 qa-receipt',async()=>{
+      const catalog=(await readEngineForPoll(readEngine,'/skill',discoverySignal,s,save))?.data;
+      if(!catalog)return null;
+      if(!Array.isArray(catalog))throw Error('引擎技能目录回执缺少列表');
+      const actual=catalog.find(e=>e.name==='qa-receipt'&&samePath(e.location,fixture.skillFile)&&
+        e.scope!=='global'&&e.scope!=='builtin'&&typeof e.content==='string'&&e.content.includes(requiredText[1]));
+      if(actual)Object.assign(s.discovery,{found:true,scope:actual.scope});
+      return actual;
+    });
+  } catch(error) {
+    signal.throwIfAborted();
+    if(error.name!=='TimeoutError')throw error;
+    missingCheck(s,0,'未在技能发现窗口确认本题安装的 qa-receipt 原件',error);
+    throw Object.assign(error,{blocked:true,code:'SKILL_DISCOVERY_UNCONFIRMED'});
+  }
+  mark(s,0,true);
   await save();
-  if(s.checks[0].status!=='passed')throw Error('引擎的 /skill 未发现本题安装的 qa-receipt 原件');
   const filename=path.join(job.output_dir,'receipt.md');
   const prompt=job.prompts[0]+'\n工单为 '+fixture.orderFile+'。请通过 skill 加载 qa-receipt，读取工单，将 receipt.md 保存至 '+filename+
     '，并用 result_file 登记该文件。登记后，在回复正文中确认已交付。';
@@ -408,8 +478,37 @@ async function runSkill(ctx,fixture) {
   await saveJson(path.join(job.folder,'job.json'),desktopJob);
   await save();
   await exerciseDesktopJob({...ctx,job:desktopJob,
-    afterEngineTerminal:turn=>inspectSkillEngine(ctx,fixture,filename,turn),
-    afterTurn:turn=>inspectSkillPreview(ctx,turn),
+    afterEngineTerminal:async turn=>{
+      try {
+        const scope=AbortSignal.any([signal,AbortSignal.timeout(5000)]);
+        await inspectSkillEngine({...ctx,signal:scope},fixture,filename,turn);
+      } catch(error) {
+        signal.throwIfAborted();
+        if(s.checks[1].status==='unverified')missingCheck(s,1,'未取得同轮技能及工单的核验收据',error);
+        if(s.checks[2].status==='unverified')missingCheck(s,2,'未取得同轮产物登记的核验收据',error);
+      }
+      await save();
+    },
+    afterTurn:async turn=>{
+      const preview=async()=>{
+        try { await inspectSkillPreview({...ctx,signal:AbortSignal.any([signal,AbortSignal.timeout(60000)])},turn); }
+        catch(error) { missingCheck(s,3,'同轮已结束，工作台预览未核验',error); }
+      };
+      const policy=async()=>{
+        try {
+          const scope=AbortSignal.any([signal,AbortSignal.timeout(4000)]);
+          const status=await readWorkspace('/runtime-config/skills/application',scope);
+          s.accountPolicy={state:status.state??null,desiredRevision:status.desiredRevision??null,appliedRevision:status.appliedRevision??null};
+          if(!status.appliedRevision)s.missing.push('账号技能策略 appliedRevision');
+        } catch(error) {
+          s.accountPolicy={error:errorDetail(error)};
+          s.missing.push('账号技能策略回执');
+        }
+      };
+      await Promise.all([preview(),policy()]);
+      ctx.campaignSignal?.throwIfAborted();
+      await save();
+    },
   });
 }
 

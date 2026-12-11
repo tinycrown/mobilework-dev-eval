@@ -8,12 +8,13 @@ import { fileURLToPath } from 'node:url';
 import { exerciseDesktopJob } from './dev-turn.mjs';
 import { evaluate, evaluateReadOnly } from './lib-cdp.mjs';
 import { clickReceiptCard, registeredFile } from './special-interaction.mjs';
-import { cleanText, saveJson } from './storage.mjs';
+import { cleanText, errorDetail, saveJson } from './storage.mjs';
 
 const exec = promisify(execFile);
 const saveScript = fileURLToPath(new URL('./recovery-file-save.ps1', import.meta.url));
 const receiptName = 'desktop-file-recovery.json';
 const filename = 'receipt.md';
+const fixtureFilename = 'attachment-fixture.txt';
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 
 export const fileDeliveryLabels = [
@@ -47,7 +48,7 @@ export function readFilePreview({ client, signal }, route, marker) {
 }
 
 export function previewControl(route, name, marker, action) {
-  if (location.hash !== route) return null;
+  if (location.hash.split('?')[0] !== route) return null;
   const visible = node => node.getClientRects().length > 0;
   const closeLabels = ['关闭 '+name, 'Close '+name];
   const candidates = [...document.querySelectorAll('button[aria-label]')]
@@ -164,7 +165,7 @@ async function inspectDelivery(ctx, observed, files, turn) {
   const special = row.special;
   const { inputFile, outputFile, marker, downloadDirectory, destination } = files;
   const engineRoute = '/session/' + encodeURIComponent(turn.sessionId);
-  const [session, messages] = await Promise.all([readEngine(engineRoute), readEngine(engineRoute + '/message')]);
+  const [session, messages] = await Promise.all([readEngine(engineRoute, signal), readEngine(engineRoute + '/message', signal)]);
   const actualDirectory = await realpath(session.directory);
   const workspace = await realpath(job.workspace);
   const directoryRelative = path.relative(workspace, actualDirectory);
@@ -187,7 +188,7 @@ async function inspectDelivery(ctx, observed, files, turn) {
   const route = '#/workspace/' + encodeURIComponent(ws.id) + '/session/' + encodeURIComponent(turn.sessionId);
   const opened = await poll(signal, 18000, () => evaluateFn(ctx, clickReceiptCard, route, evidence.deliveryOwner, turn.messageID));
   observed.preview = opened ? await poll(signal, 18000, () => readFilePreview(ctx, route, marker)) : null;
-  mark(special, 2, observed.preview ? 'passed' : 'failed', observed.preview ? undefined : '未观察到匹配原助手的交付卡和工作台正文');
+  mark(special, 2, observed.preview ? 'passed' : 'unverified', observed.preview ? undefined : '未观察到匹配原助手的交付卡和工作台正文');
   if (!observed.preview) return;
   await save();
 
@@ -227,11 +228,116 @@ async function inspectDelivery(ctx, observed, files, turn) {
       observed.download.error ?? (bytes ? undefined : '保存后未观察到隔离下载文件'));
   } finally {
     if (!signal.aborted) {
-      const closed = await evaluateFn(ctx, previewControl, route, filename, marker, 'close');
-      observed.preview.closed = closed?.closed === true;
+      try {
+        const closed = await evaluateFn(ctx, previewControl, route, filename, marker, 'close');
+        observed.preview.closed = closed?.closed === true;
+      } catch (closeError) {
+        observed.preview.closeError = errorDetail(closeError);
+      }
     }
     await save();
   }
+}
+
+export async function verifyDesktopDelivery(ctx, observed, files, turn) {
+  const campaign = ctx.campaignSignal ?? ctx.signal;
+  campaign.throwIfAborted();
+  observed.first = { sessionId: turn.sessionId, userMessageId: turn.messageID };
+  const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(90000)]);
+  try {
+    await inspectDelivery({ ...ctx, signal }, observed, files, turn);
+  } catch (error) {
+    campaign.throwIfAborted();
+    observed.deliveryVerificationError = errorDetail(error);
+    ctx.row.special.missing.push('交付核验中断：' + observed.deliveryVerificationError.message);
+    await ctx.save();
+  }
+}
+
+function observeFollowUp(turn, observed, checks, marker) {
+  const followUp = {
+    sessionId: turn.sessionId, userMessageId: turn.messageID, assistantId: turn.assistant_message_id,
+    markerMatched: typeof turn.text === 'string' && turn.text.includes(marker) &&
+      typeof turn.visible_text === 'string' && turn.visible_text.includes(marker),
+    startedAfterDownload: Number.isFinite(observed.download?.finishedAt) && turn.started_at >= observed.download.finishedAt,
+  };
+  observed.followUp = followUp;
+  const download = checks.find(check => check.label === fileDeliveryLabels[3]);
+  const continuation = checks.find(check => check.label === fileDeliveryLabels[4]);
+  const sameSession = followUp.sessionId === observed.first?.sessionId &&
+    /^msg_[\w-]+$/.test(followUp.userMessageId ?? '') &&
+    followUp.userMessageId !== observed.first?.userMessageId &&
+    /^msg_[\w-]+$/.test(followUp.assistantId ?? '');
+  if (!sameSession || (typeof turn.text === 'string' && !turn.text.includes(marker)) ||
+      (typeof turn.visible_text === 'string' && !turn.visible_text.includes(marker))) {
+    Object.assign(continuation, { status: 'failed', detail: '续问的会话、消息或回复与本题首轮不符' });
+    return;
+  }
+  if (!followUp.markerMatched) {
+    Object.assign(continuation, { status: 'unverified', detail: '已确认同会话续问，尚未取得完整正文供验收' });
+    return;
+  }
+  if (download?.status !== 'passed') {
+    Object.assign(continuation, { status: 'unverified', detail: '已观察到续问，但之前的下载尚未通过' });
+    return;
+  }
+  delete continuation.detail;
+  continuation.status = followUp.startedAfterDownload ? 'passed' : 'failed';
+}
+
+export async function completeRecoveredFileDesktop(job, row) {
+  if (!['FILE-DESKTOP-E2E', 'FLOW-SESSION-E2E'].includes(job.case_id) ||
+      row.case_id !== job.case_id || row.run_id !== job.run_id || row.turns?.length !== 2) return false;
+  const [first, last] = row.turns;
+  const recovery = row.flow_recovery;
+  const evidence = recovery?.evidence;
+  if (first.status !== 'completed' || first.index !== 1 || last.status !== 'completed' || last.index !== 2 ||
+      !/^ses_[\w-]+$/.test(last.sessionId ?? '') || first.sessionId !== last.sessionId ||
+      !/^msg_[\w-]+$/.test(first.messageID ?? '') || first.messageID === last.messageID ||
+      recovery?.status !== 'completed' || recovery.turnIndex !== last.index || !Number.isFinite(recovery.confirmed_at) ||
+      evidence?.workspaceId !== row.workspaceId || evidence?.sessionId !== last.sessionId ||
+      evidence?.messageID !== last.messageID || evidence?.assistant_id !== last.assistant_message_id ||
+      evidence?.http_status !== 204 || !evidence?.request_id || evidence.request_id !== last.submit_request_id ||
+      evidence.finish !== 'stop' || last.desktop_submit_state !== 'settled' ||
+      last.desktop_reply_readback?.status !== 'confirmed' || !last.desktop_reply_readback.late_confirmed ||
+      last.desktop_reply_readback.assistant_id !== last.assistant_message_id) return false;
+
+  const currentChecks = row.special?.checks;
+  if (!Array.isArray(currentChecks) || !Array.isArray(row.special.artifacts)) return false;
+  const continuations = currentChecks.filter(check => check?.label === fileDeliveryLabels[4]);
+  const downloads = currentChecks.filter(check => check?.label === fileDeliveryLabels[3]);
+  if (continuations.length !== 1 || downloads.length !== 1 || path.relative(path.join(job.workspace, 'inputs'), job.input_dir)) return false;
+  const [continuation] = continuations;
+  const [download] = downloads;
+
+  const receiptPath = path.join(job.folder, receiptName);
+  const receipt = await readFixtureFile(receiptPath, job.folder);
+  if (!receipt) return false;
+  let observed;
+  try { observed = JSON.parse(receipt); }
+  catch { return false; }
+  if (!Array.isArray(observed?.checks) || observed.checks.length !== fileDeliveryLabels.length ||
+      !fileDeliveryLabels.every((label, i) => observed.checks[i]?.label === label)) return false;
+  const originalContinuation = observed.checks[4];
+  if (observed.caseId !== job.case_id || observed.runId !== job.run_id ||
+      observed.first?.sessionId !== first.sessionId || observed.first?.userMessageId !== first.messageID ||
+      observed.input?.filename !== fixtureFilename || observed.checks[3].status !== download.status) return false;
+
+  const input = await readFixtureFile(path.join(job.input_dir, fixtureFilename), job.input_dir);
+  if (!input || sha256(input) !== observed.input.sha256) return false;
+  const contents = input.toString('utf8');
+  const marker = contents.slice(0, -1);
+  if (!contents.endsWith('\n') || marker.length !== 16 || !/^FILE-QA-[0-9A-F]{8}$/.test(marker)) return false;
+
+  observeFollowUp(last, observed, observed.checks, marker);
+  observed.followUp.lateConfirmedAt = recovery.confirmed_at;
+  await saveJson(receiptPath, observed);
+  delete continuation.detail;
+  Object.assign(continuation, originalContinuation);
+  if (/^turns\/[0-9]+-engine\.json$/.test(last.engine_receipt ?? '') && !row.special.artifacts.includes(last.engine_receipt)) {
+    row.special.artifacts.push(last.engine_receipt);
+  }
+  return true;
 }
 
 export async function runRecoveryFileDesktop(job, row, { config, signal, save, getDesktop, onCheckpoint }) {
@@ -241,7 +347,7 @@ export async function runRecoveryFileDesktop(job, row, { config, signal, save, g
   };
   const observed = { caseId: job.case_id, runId: job.run_id };
   const marker = 'FILE-QA-' + randomUUID().slice(0, 8).toUpperCase();
-  const inputFile = path.join(job.input_dir, 'attachment-fixture.txt');
+  const inputFile = path.join(job.input_dir, fixtureFilename);
   const outputFile = path.join(job.output_dir, filename);
   const downloadDirectory = path.join(job.folder, 'downloads');
   const destination = path.join(downloadDirectory, 'downloaded-receipt.md');
@@ -265,17 +371,9 @@ export async function runRecoveryFileDesktop(job, row, { config, signal, save, g
       ...ctx,
       onCheckpoint,
       afterTurn: async (turn, index) => {
-        if (index === 0) await inspectDelivery({ ...ctx, config }, observed, files, turn);
+        if (index === 0) await verifyDesktopDelivery({ ...ctx, config }, observed, files, turn);
         else {
-          observed.followUp = { sessionId: turn.sessionId, userMessageId: turn.messageID,
-            assistantId: turn.assistant_message_id, markerMatched: turn.text.includes(marker) && turn.visible_text.includes(marker),
-            startedAfterDownload: Boolean(observed.download?.finishedAt && turn.started_at >= observed.download.finishedAt) };
-          const matches = turn.sessionId === observed.first?.sessionId && observed.followUp.markerMatched;
-          if (special.checks[3].status !== 'passed') {
-            mark(special, 4, 'unverified', '已观察到续问，但之前的下载尚未通过');
-          } else {
-            mark(special, 4, matches && observed.followUp.startedAfterDownload ? 'passed' : 'failed');
-          }
+          observeFollowUp(turn, observed, special.checks, marker);
           await save();
         }
       },

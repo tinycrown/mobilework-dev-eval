@@ -40,6 +40,8 @@ test('桌面恢复用例按原会话和父用户轮识别助手，跳过工具�
   const summary = assistant('summary', 'ses_a', 'msg_original', 'stop');
   summary.info.summary = true;
   assert.equal(readRecoveryTurn([...snapshot, completed, summary], 'ses_a', 'msg_original').terminal, completed);
+  const replacement=assistant('msg_replacement','ses_a','msg_original',undefined,'new active answer');
+  assert.equal(readRecoveryTurn([...snapshot,completed,replacement,summary],'ses_a','msg_original').terminal,undefined);
 });
 
 test('SSE 注入只中断目标会话的真实回环流，并在放行后重连', { timeout: 8000 }, async () => {
@@ -172,7 +174,7 @@ test('桌面断流只重试流状态读取，放行或断流回执丢失时只�
       const signal = AbortSignal.any([campaign.signal, task.signal, AbortSignal.timeout(5000)]);
       const loc = { hash: '' };
       const store = {};
-      const stream = { index: 0, handshakeAt: 1, chunks: 1 };
+      const stream = { index: 0, handshakeAt: 1, chunks: 0 };
       const failed = phase === 'case-timeout'
         ? new DOMException('case timeout', 'TimeoutError')
         : Object.assign(Error('original ' + phase), { code: 'CDP_TIMEOUT' });
@@ -236,6 +238,8 @@ test('桌面断流只重试流状态读取，放行或断流回执丢失时只�
             assert.equal(endpoint, '/session/ses_a/prompt_async');
             assert.equal(data.messageID,submittedId);
             assert.equal(options?.receipt,true);
+            assert.equal(stream.chunks,0,'a healthy idle stream can accept the first prompt before emitting data');
+            stream.chunks=1;
             records = [{ info: { id: submittedId, role: 'user', sessionID: 'ses_a' }, parts: data.parts }];
             return {status:204,workspaceId:'ws_a',sessionId:'ses_a',messageID:submittedId};
           },
@@ -253,7 +257,7 @@ test('桌面断流只重试流状态读取，放行或断流回执丢失时只�
       assert.equal(releases, phase === 'release' ? 1 : 0);
       assert.equal(removals, Number(phase !== 'campaign-cancelled'));
       assert.equal(restores, Number(!campaign.signal.aborted));
-      assert.equal(aborts, Number(!campaign.signal.aborted));
+      assert.equal(aborts, 0);
       const result = JSON.parse(await readFile(path.join(folder, row.special.artifacts[0]), 'utf8'));
       assert.equal(result.evidence.reason, failed.message);
       if (removals) assert.match(result.evidence.probeCleanupErrors[0].message, /cleanup receipt lost/);
@@ -262,14 +266,16 @@ test('桌面断流只重试流状态读取，放行或断流回执丢失时只�
 });
 
 test('恢复用例在发送前保存归属，只凭同轮信息记录受理和引擎终态',async t=>{
-  for (const outcome of ['late-204','lost-204-engine-found','lost-204-unresolved','lost-204-terminal-found','foreign-204']) await t.test(outcome,async t=>{
+  for (const outcome of ['late-204','lost-204-engine-found','lost-204-unresolved','lost-204-terminal-found','socket-reset','foreign-204']) await t.test(outcome,async t=>{
     const folder=await realpath(await mkdtemp(path.join(tmpdir(),'mw-recovery-submit-')));
     t.after(()=>rm(folder,{recursive:true,force:true}));
     await stagePromptIds(folder);
-    const job={case_id:'WS-ABA-LIVE',run_id:'recovery-submit-fixture',folder};
+    const job={case_id:'WS-ABA-LIVE',run_id:'recovery-submit-fixture',folder,timeout_s:60};
     const row={turns:[]},signal=AbortSignal.timeout(5000),location={hash:''};
     const op='op_'+'a'.repeat(64);
-    let sendCount=0,abortCount=0,records=[],priorSaved,savedBeforeSwitch;
+    const started=Date.now();
+    t.mock.timers.enable({apis:['Date'],now:started});
+    let sendCount=0,abortCount=0,records=[],priorSaved,savedBeforeSwitch,userReads=0;
     const writeTimeout=Object.assign(Error('POST was accepted before the response was lost'),{code:'WORKSPACE_REQUEST_TIMEOUT',name:'TimeoutError'});
     const client={async send(method,params){
       assert.equal(method,'Runtime.evaluate');
@@ -298,6 +304,7 @@ test('恢复用例在发送前保存归属，只凭同轮信息记录受理和�
         assistant('msg_assistant','ses_a',data.messageID,outcome==='lost-204-terminal-found'?'stop':undefined,'visible stream'),
       ];
       if (outcome.startsWith('lost-204')) throw writeTimeout;
+      if (outcome==='socket-reset') throw new TypeError('socket closed',{cause:{code:'UND_ERR_SOCKET'}});
       await sleep(2);
       return {status:204,workspaceId:outcome==='foreign-204'?'ws_foreign':'ws_a',
         sessionId:'ses_a',messageID:data.messageID,operationId:op,operation_id_source:'response_header'};
@@ -305,7 +312,12 @@ test('恢复用例在发送前保存归属，只凭同轮信息记录受理和�
     const readEngine=async route=>{
       assert.equal(route,'/session/ses_a/message');
       if (outcome==='lost-204-unresolved') throw Error('original snapshot unavailable');
-      if (outcome==='lost-204-terminal-found') row.turns[0].assistant_message_id='msg_assistant';
+      const delayed=['late-204','lost-204-engine-found','socket-reset'].includes(outcome);
+      if (delayed && ++userReads===1){
+        t.mock.timers.setTime(started+35000);
+        return [];
+      }
+      if (delayed && userReads===2)throw Object.assign(Error('late engine read'),{httpStatus:408});
       return records;
     };
     const save=async()=>{if(row.turns[0])priorSaved=JSON.parse(JSON.stringify(row.turns[0]));};
@@ -314,7 +326,8 @@ test('恢复用例在发送前保存归属，只凭同轮信息记录受理和�
         ws:{id:'ws_a',path:folder},peer:{id:'ws_b'},network:[]})});
     const terminal=outcome==='lost-204-terminal-found';
     await assert.rejects(runRecoveryDesktop(job,row,{config:{clientRoot:folder},getDesktop,signal,save}),
-      outcome==='lost-204-unresolved'?/accepted before/:terminal?/故障动作前已结束/:/switching to B/);
+      outcome==='lost-204-unresolved'?/original snapshot unavailable/:
+        outcome==='foreign-204'?/工作区服务回执与本题原消息不一致/:terminal?/故障动作前已结束/:/switching to B/);
     const turn=row.turns[0];
     assert.equal(sendCount,1);
     if (terminal){
@@ -325,8 +338,9 @@ test('恢复用例在发送前保存归属，只凭同轮信息记录受理和�
       assert.equal(desktopTransitionGuard(row.turns,row),null);
       return;
     }
-    assert.equal(abortCount,1);
-    assert.equal(turn.abortReceipt.acknowledged,true);
+    const shouldAbort=!['lost-204-unresolved','foreign-204'].includes(outcome);
+    assert.equal(abortCount,Number(shouldAbort));
+    assert.equal(turn.abortReceipt?.acknowledged,shouldAbort?true:undefined);
     assert.equal(turn.engine_terminal_verified_at,undefined);
     assert.equal(desktopTransitionGuard(row.turns,row).status,'unresolved');
     if(outcome==='late-204'){
@@ -338,14 +352,71 @@ test('恢复用例在发送前保存归属，只凭同轮信息记录受理和�
       assert.equal(turn.operationId,undefined);
       if(outcome==='foreign-204') assert.equal(turn.submission_receipt_mismatch,true);
     }
-    if(outcome==='lost-204-unresolved'){
+    if(outcome==='lost-204-unresolved'||outcome==='foreign-204'){
       assert.equal(turn.engine_user_message_verified_at,undefined);
+      assert.equal(savedBeforeSwitch,undefined);
       assert.equal(row.desktop_navigation_pending,undefined);
     }else{
-      assert.ok(Number.isFinite(turn.engine_user_message_verified_at));
+      assert.ok(turn.engine_user_message_verified_at>=started+35000);
+      assert.equal(turn.engine_poll_timeouts,1);
       assert.deepEqual(savedBeforeSwitch,{route:'#/workspace/ws_a/session/ses_a',workspaceId:'ws_a',sessionId:'ses_a',messageID:submittedId});
     }
   });
+});
+
+test('工作区恢复核对原助手后独立记录校验值缺失',async t=>{
+  const folder=await realpath(await mkdtemp(path.join(tmpdir(),'mw-recovery-marker-')));
+  t.after(()=>rm(folder,{recursive:true,force:true}));
+  await stagePromptIds(folder);
+  const job={case_id:'WS-ABA-LIVE',run_id:'recovery-marker-fixture',folder,timeout_s:60};
+  const row={turns:[]},signal=AbortSignal.timeout(5000),location={hash:''};
+  const routeA='#/workspace/ws_a/session/ses_a';
+  const expectedAssistant='msg_original_answer';
+  let records,reads=0,sends=0;
+  const text='原轮正文没有校验值';
+  const client={async send(method,params){
+    assert.equal(method,'Runtime.evaluate');
+    const transcript={innerText:text,querySelectorAll:()=>[
+      {dataset:{messageId:expectedAssistant},innerText:text,getClientRects:()=>[{}]},
+    ]};
+    const document={
+      getElementById:()=>null,
+      querySelector(selector){
+        if(selector.includes('workspace-section-header'))return {};
+        if(selector==='[data-session-messages]'&&location.hash===routeA&&reads>=3)return transcript;
+        return null;
+      },
+    };
+    return {result:{value:runInNewContext(params.expression,{location,document})}};
+  }};
+  const engineWrite=async (endpoint,data)=>{
+    if(endpoint==='/session')return {id:'ses_a',directory:folder};
+    assert.equal(endpoint,'/session/ses_a/prompt_async');
+    sends++;
+    records=[{info:{role:'user',sessionID:'ses_a',id:submittedId},parts:data.parts}];
+    return {status:204,workspaceId:'ws_a',sessionId:'ses_a',messageID:submittedId};
+  };
+  const readEngine=async endpoint=>{
+    if(endpoint==='/session/ses_a')return {id:'ses_a'};
+    assert.equal(endpoint,'/session/ses_a/message');
+    const reply=assistant(expectedAssistant,'ses_a',submittedId,++reads>=3?'stop':undefined,text);
+    if(reply.info.finish)reply.info.time.completed=Date.now();
+    return [...records,reply];
+  };
+  const save=async()=>{};
+  const getDesktop=async()=>({targetInfo:{serverOrigin:'http://127.0.0.1:9'},
+    run:(_job,_row,{exercise})=>exercise({job,row,client,signal,save,engineWrite,readEngine,
+      ws:{id:'ws_a',path:folder},peer:{id:'ws_b'},network:[]})});
+  await runRecoveryDesktop(job,row,{config:{clientRoot:folder},getDesktop,signal,save});
+  assert.equal(sends,1);
+  assert.equal(location.hash,routeA);
+  assert.equal(row.turns[0].status,'completed');
+  assert.equal(row.turns[0].assistant_message_id,expectedAssistant);
+  assert.equal(desktopTransitionGuard(row.turns,row),null);
+  assert.equal(row.special.checks.find(check=>check.label==='返回 A 后显示原助手消息和校验值一次')?.status,'failed');
+  const saved=JSON.parse(await readFile(path.join(folder,row.special.artifacts[0]),'utf8'));
+  assert.equal(saved.evidence.authoritative.markerMatched,false);
+  assert.equal(saved.evidence.returnView.assistantCount,1);
 });
 
 test('桌面前置条件受阻时仍保存证据且业务断言标为未核验', async t => {

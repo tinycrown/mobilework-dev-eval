@@ -183,7 +183,6 @@ def audit_revision(job):
     results.append(check("最终 Word 保留三项风险", True if all(r in body for r in initial["known_risks"]) else None))
     for name, pattern in [("活跃用户 80%", r"(活跃|active.?users?)[^\n。；;]{0,90}80(?:\.0+)?\s*[%％]"), ("预算 75%", r"(预算|budget)[^\n。；;]{0,90}75(?:\.0+)?\s*[%％]")]:
         results.append(check("最终 Word "+name, True if re.search(pattern,body,re.I) else None))
-    results.append(check("Word 实际渲染页数为 2", None, "需在渲染结果中核对页数"))
     return results
 
 

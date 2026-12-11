@@ -10,7 +10,7 @@ const labels = {
   'precondition-unmet': '条件未触发',
   failed: '失败', timeout: '超时', cancelled: '中断', passed: '通过', unverified: '待核验',
   complete: '齐全', partial: '部分', missing: '缺失', ready: '已连接', checking: '检查中',
-  waiting: '等待读回', confirmed: '已读回', unavailable: '读回受阻'
+  waiting: '等待读回', confirmed: '已读回', unavailable: '读回受阻', stopped: '达到流程错误上限'
 };
 
 const desktopStageLabels = {
@@ -52,6 +52,10 @@ export function present(row) {
   const flowDiagnostic=row.error?.message ?? row.blockedReason ?? row.reason ?? null;
   const readbacks=turns.filter(turn=>turn.desktop_reply_readback)
     .map(turn=>({turn:turn.index,...turn.desktop_reply_readback,cdpReadTimeouts:turn.cdp_read_timeouts??0}));
+  const resends=turns.filter(turn=>turn.desktop_resend).map(turn=>({
+    turn:turn.index,originalMessageId:turn.desktop_resend.original_message_id,
+    messageId:turn.messageID,operationId:turn.operationId,promptVerified:Boolean(turn.desktop_resend.prompt_verified_at),
+  }));
   const completedReason=row.status==='completed' && !strictPassed
     ? checkFailure ?? firstMissing ?? (pendingReview?'待人工复核':null) : null;
   return {
@@ -71,9 +75,11 @@ export function present(row) {
     ...(row.grading?.outsideScope?.length ? { outsideScope: row.grading.outsideScope } : {}),
     ...(row.desktop_failure ? { desktopFailure: row.desktop_failure } : {}),
     ...(row.desktop_recovery ? { desktopRecovery: row.desktop_recovery } : {}),
+    ...(row.desktop_post_submit_recovery ? { desktopPostSubmitRecovery: row.desktop_post_submit_recovery } : {}),
     ...(row.desktop_transition_guard ? { desktopTransitionGuard: row.desktop_transition_guard } : {}),
     ...(row.desktop_stages?.length ? { desktopStages: row.desktop_stages } : {}),
     ...(readbacks.length ? {desktopReplyReadbacks:readbacks} : {}),
+    ...(resends.length ? {desktopResends:resends} : {}),
     modelRequests: Array.isArray(row.special?.modelRequests) ? row.special.modelRequests.length : null,
     result: 'cases/' + row.case_id + '/result.json'
   };
@@ -119,6 +125,11 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
   if (state.desktopTransitionGuard) {
     const {blockingCaseId, reason} = state.desktopTransitionGuard;
     lines.push('', '桌面批次停在 ' + cell(blockingCaseId) + '。上一题提交状态待确认（' + cell(reason) + '）。');
+  }
+  if (state.flowErrorStop) {
+    const {limit,errors,cancelledBeforeStart}=state.flowErrorStop;
+    lines.push('', '流程错误上限 '+limit+'。触发用例 '+errors.map(item=>cell(item.caseId)).join('、')+
+      '，后续 '+cancelledBeforeStart+' 条停止启动。');
   }
   if (state.captureError) lines.push('', '采集诊断：' + cleanText(state.captureError.message));
   if (state.capture) {
@@ -196,13 +207,28 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
       }
     }
   }
-  const recoveredCases = cases.filter(c => c.desktopRecovery);
+  const resendCases=cases.filter(c=>c.desktopResends);
+  if(resendCases.length){
+    lines.push('', '## 续问重发', '',
+      '| 用例 | 轮次 | 原消息 ID | 重发消息 ID | 重发回执 | 原题正文核对 |',
+      '| --- | ---: | --- | --- | --- | --- |');
+    for(const item of resendCases){
+      for(const retry of item.desktopResends){
+        lines.push('| '+[item.case_id,retry.turn,retry.originalMessageId,retry.messageId,
+          retry.operationId?'已采到':'待核验',retry.promptVerified?'已核对':'待核验'].map(cell).join(' | ')+' |');
+      }
+    }
+  }
+  const recoveredCases = cases.flatMap(c => [
+    {caseId:c.case_id,recovery:c.desktopRecovery},
+    {caseId:c.case_id,recovery:c.desktopPostSubmitRecovery},
+  ]).filter(item=>item.recovery);
   if (recoveredCases.length) {
     lines.push('', '## 桌面连接恢复', '',
       '| 用例 | 发生阶段 | 首次错误 | 恢复结果 | 恢复诊断 |',
       '| --- | --- | --- | --- | --- |');
-    for (const {case_id, desktopRecovery: recovery} of recoveredCases) {
-      lines.push('| ' + [case_id, desktopStageLabels[recovery.stage] ?? recovery.stage, recovery.initial_code,
+    for (const {caseId,recovery} of recoveredCases) {
+      lines.push('| ' + [caseId, desktopStageLabels[recovery.stage] ?? recovery.stage, recovery.initial_code,
         recovery.status === 'recovered' ? '已重新连接' : labels[recovery.status] ?? recovery.status,
         recovery.error?.message ?? ''].map(cell).join(' | ') + ' |');
     }
@@ -210,18 +236,22 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
   const readbackCases=cases.filter(c=>c.desktopReplyReadbacks);
   if (readbackCases.length) {
     lines.push('', '## 引擎结束后的桌面正文读回', '',
-      '| 用例 | 回合 | 结果 | 读回预算 ms | 回合 CDP 读取超时 | 原因 |',
+      '| 用例 | 回合 | 结果 | 读回时限 | 回合 CDP 读取超时 | 原因 |',
       '| --- | ---: | --- | ---: | ---: | --- |');
     for (const item of readbackCases) {
       for (const readback of item.desktopReplyReadbacks) {
-        lines.push('| '+[item.case_id,readback.turn,labels[readback.status]??readback.status,readback.budget_ms,
-          readback.cdpReadTimeouts,readback.reason].map(cell).join(' | ')+' |');
+        const budget=readback.uses_case_deadline ? '用例截止，检查点 '+readback.checkpoint_ms+' ms' :
+          Number.isFinite(readback.budget_ms) ? readback.budget_ms+' ms' : null;
+        lines.push('| '+[item.case_id,readback.turn,labels[readback.status]??readback.status,budget,
+          readback.cdpReadTimeouts,readback.reason??(readback.deferred_at?'超过检查点后继续核对原轮':null)].map(cell).join(' | ')+' |');
       }
     }
   }
-  const desktopTurns = rows.flatMap(row => (row.turns ?? [])
-    .filter(turn => turn.submission_correlation || turn.submitted_at)
-    .map(turn => ({ caseId: row.case_id, turn })));
+  const desktopTurns = rows
+    .filter(row => row.transport !== 'local' && row.case_id !== 'FLOW-SESSION-LOOPBACK')
+    .flatMap(row => (row.turns ?? [])
+      .filter(turn => turn.submission_correlation || turn.submitted_at)
+      .map(turn => ({ caseId: row.case_id, turn })));
   if (desktopTurns.length) {
     lines.push('', '## 桌面回合观测', '',
       '| 用例 | 回合 | HTTP 受理 | 响应操作 ID | 引擎用户消息 | 引擎终态 | 桌面会话路由 | 桌面用户消息 | 桌面正文 | CDP 读取超时 | 请求模型 | 客户端拦截 |',
@@ -229,13 +259,15 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
     const observed = at => at ? '已观察' : '待核验';
     for (const { caseId, turn } of desktopTurns) {
       const receipt = turn.submission_http_status === 204 && turn.submission_late_receipt_at ? '204（迟到回填）' : turn.submission_http_status;
+      const direct=turn.submit_channel==='desktop-loopback-engine';
+      const desktopOnly=at=>direct ? '—（直连引擎）' : observed(at);
       lines.push('| ' + [caseId, turn.index, receipt ?? '待核验',
         turn.operationId && turn.operation_id_source === 'response_header' ? '已采到' : '待核验',
-        observed(turn.engine_user_message_observed_at),
-        turn.desktop_settlement_readback ? '已补读确认' : observed(turn.engine_terminal_observed_at),
-        observed(turn.desktop_session_route_observed_at),
-        observed(turn.desktop_user_message_observed_at), observed(turn.first_visible_observed_at),
-        turn.cdp_read_timeouts ?? 0,
+        observed(turn.engine_user_message_verified_at??turn.engine_user_message_observed_at),
+        turn.desktop_settlement_readback ? '已补读确认' : observed(turn.engine_terminal_verified_at??turn.engine_terminal_observed_at),
+        desktopOnly(turn.desktop_session_route_observed_at),
+        desktopOnly(turn.desktop_user_message_observed_at), desktopOnly(turn.first_visible_observed_at),
+        direct ? null : turn.cdp_read_timeouts ?? 0,
         turn.requested_model ? turn.requested_model.providerID + '/' + turn.requested_model.modelID : '待核验',
         turn.desktop_rejection?.code ?? ''].map(cell).join(' | ') + ' |');
     }
@@ -256,7 +288,7 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
   }
   if (Object.keys(flowMetrics.byChannel).length) {
     const channels={desktop:'真实桌面','desktop-loopback-engine':'桌面关联的引擎直连',
-      'local-loopback':'隔离回环',local:'隔离环境',unknown:'来源未识别'};
+      'isolated-engine':'独立引擎','local-loopback':'隔离回环',local:'隔离环境',unknown:'来源未识别'};
     const timeCell = stage => {
       if (stage.status === 'measured') return stage.durationMs;
       if (stage.status === 'failed') return stage.durationMs == null ? '失败' : '失败，等待 '+stage.durationMs;
@@ -284,12 +316,36 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
       }
     }
   }
+  const netHealth = result.capture?.networkHealth;
+  if (netHealth && netHealth.totalRequests > 0) {
+    const mwSummary = Object.entries(netHealth.mwErrorCodes ?? {}).map(([k, v]) => k + '×' + v).join('、') || '无';
+    lines.push('', '## 客户端网络健康', '',
+      '| 总请求数 | OPTIONS 预检 | OPTIONS 占比 | 最大并发工作区 SSE | HTTP 409 | ERR_ABORTED | ERR_INSUFFICIENT_RESOURCES | MW 错误码 |',
+      '| ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |',
+      '| ' + [netHealth.totalRequests, netHealth.optionsRequests, netHealth.optionsRatioPct + '%',
+        netHealth.maxConcurrentWorkspaceSSE, netHealth.http409Count, netHealth.errAbortedCount,
+        netHealth.errInsufficientResourcesCount, mwSummary].map(cell).join(' | ') + ' |');
+    if (netHealth.slowestRoutes?.length) {
+      lines.push('', '| 慢路由 Top 10 | 次数 | P50 ms | P95 ms | 最大 ms |',
+        '| --- | ---: | ---: | ---: | ---: |');
+      for (const r of netHealth.slowestRoutes) {
+        lines.push('| ' + [r.route, r.count, r.p50Ms, r.p95Ms, r.maxMs].map(cell).join(' | ') + ' |');
+      }
+    }
+    const backlogCases = rows.filter(r => r.env_load_at_start &&
+      (r.env_load_at_start.openWorkspaceSSE >= 3 || r.env_load_at_start.errInsufficientResourcesCount > 0 || r.env_load_at_start.openRequests >= 10));
+    if (backlogCases.length) {
+      lines.push('', '起跑时已有客户端连接积压的用例：' + backlogCases.map(r =>
+        r.case_id + '（SSE=' + r.env_load_at_start.openWorkspaceSSE + '，在途请求=' + r.env_load_at_start.openRequests + '）').join('、') + '。');
+    }
+  }
   if (result.validation) lines.push(...renderValidation(result.validation,result.comparison));
   if(rows.some(r=>r.special)) {
     lines.push('', '## 专项验收', '');
     for(const r of rows.filter(row=>row.special)) {
       const checks=r.grading?.checks ?? [];
-      lines.push('- ['+r.case_id+'](cases/'+r.case_id+'/result.json)　'+cleanText(r.special.scope ?? '执行范围尚未取得')+
+      const scopeText = cleanText(r.special.scope ?? '执行范围尚未取得').replace(/。+$/, '');
+      lines.push('- ['+r.case_id+'](cases/'+r.case_id+'/result.json)　'+scopeText+
         '。通过 '+checks.filter(c=>c.status==='passed').length+'/'+checks.length+' 项。');
       if(Array.isArray(r.special.modelRequests) && Array.isArray(r.special.toolExecutions))
         lines.push('  - 独立记录的模型请求 '+r.special.modelRequests.length+' 次，工具执行 '+r.special.toolExecutions.length+' 次。');

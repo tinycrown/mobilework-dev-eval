@@ -18,12 +18,15 @@ test('real pinned selection stages the original 15 without exposing the approval
   assert.equal(jobs.filter(j=>j.special_driver).length,7);
   const byId=new Map(jobs.map(j=>[j.case_id,j]));
   const ses=byId.get('SES-02');assert.equal(ses.prompts.length,2);assert.match(ses.prompts[0],/BOX-281/);
+  assert.equal(ses.timeout_s,360);
   assert.equal(byId.get('FIL-21').attachments.length,3);
+  assert.equal(byId.get('FIL-21').timeout_s,180);
   const permission=byId.get('INT-03');assert.equal(permission.permission_mode,'default');
   assert.ok(path.relative(permission.workspace,permission.approval_file).startsWith('..'));
   const c09=byId.get('OPS-C09');assert.ok(c09.prompts[0].includes(c09.input_dir));assert.ok(c09.inputs[0].path.includes('扩展素材'));
   assert.equal((await readFile(c09.reference_path,'utf8')).includes('294840.24'),true);
   assert.equal(byId.get('OPS-C20').prompts.length,3);
+  assert.equal(byId.get('OPS-C20').timeout_s,900);
   const mod=byId.get('MOD-07');assert.equal(mod.special_driver,'MOD-07');
   assert.equal(Object.keys(JSON.parse(await readFile(path.join(mod.folder,'case.json'),'utf8')).quality_checkpoint.expected).length,14);
 });

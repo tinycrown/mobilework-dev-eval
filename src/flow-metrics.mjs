@@ -23,10 +23,14 @@ function interval(start, end, source, outcome = {}) {
 
 function channelFor(row, turn) {
   if (turn.submit_channel === 'desktop-loopback-engine') return 'desktop-loopback-engine';
+  if (turn.source === 'isolated-engine') return 'isolated-engine';
   if (row.case_id === 'FLOW-SESSION-LOOPBACK') return 'local-loopback';
   if (row.transport === 'local') return 'local';
   if (row.transport === 'desktop' || turn.desktop_submit_state || turn.desktop_reply_readback ||
-      timestamp(turn.desktop_user_message_observed_at) || timestamp(turn.first_visible_observed_at)) return 'desktop';
+      timestamp(turn.desktop_user_message_observed_at) || timestamp(turn.first_visible_observed_at) ||
+      (Array.isArray(row.desktop_stages) && row.desktop_stages.length > 0) ||
+      (Array.isArray(row.turns) && row.turns.some(item => item.desktop_submit_state || item.desktop_reply_readback ||
+        timestamp(item.desktop_user_message_observed_at) || timestamp(item.first_visible_observed_at)))) return 'desktop';
   return 'unknown';
 }
 
@@ -36,7 +40,16 @@ function originalRequest(row, turn) {
   return request && (!hasId(turn.submit_request_id) || turn.submit_request_id === request.request_id) ? request : null;
 }
 
-function acceptance(row, turn, channel, request, missing) {
+function directAcceptedReceipt(row, turn) {
+  if (turn.submission_correlation === 'ambiguous-http' || turn.submission_receipt_mismatch ||
+      turn.desktop_submit_state === 'not-submitted' || !hasId(row.workspaceId) ||
+      !hasId(turn.sessionId) || !hasId(turn.messageID)) return null;
+  const receipt = turn.submission_receipt;
+  return receipt?.status === 204 && receipt.workspaceId === row.workspaceId &&
+    receipt.sessionId === turn.sessionId && receipt.messageID === turn.messageID ? receipt : null;
+}
+
+function acceptance(turn, channel, request, directReceipt, missing) {
   if (channel === 'desktop') {
     const source = 'cdp-prompt-http-204';
     if (request) {
@@ -53,16 +66,24 @@ function acceptance(row, turn, channel, request, missing) {
   }
   if (channel === 'local-loopback' || channel === 'desktop-loopback-engine') {
     const source = channel === 'local-loopback' ? 'local-sdk-http-204' : 'loopback-engine-http-204';
-    const receipt = turn.submission_receipt;
-    const accepted = channel === 'local-loopback' ? turn.promptAccepted === true : receipt?.status === 204 &&
-      receipt.workspaceId === row.workspaceId && receipt.sessionId === turn.sessionId && receipt.messageID === turn.messageID;
+    const accepted = channel === 'local-loopback' ? turn.promptAccepted === true : Boolean(directReceipt);
+    const responseAt = channel === 'local-loopback'
+      ? turn.submission_http_response_at
+      : (directReceipt?.response_at ?? turn.submission_http_response_at);
+    if (accepted && timestamp(responseAt)) return interval(turn.submitted_at, responseAt, source);
     return absent(accepted ? 'missing' : missing,
       accepted ? 'response-timestamp-unavailable' : 'unique-prompt-204-unavailable', source);
+  }
+  if (channel === 'isolated-engine') {
+    return absent('not-applicable', 'no-http-acceptance');
   }
   return absent(missing, 'submission-source-unavailable');
 }
 
 function terminalObservation(turn, channel, lateReadback) {
+  if (channel === 'isolated-engine' && turn.status === 'completed') {
+    return {at:turn.ended_at, source:'isolated-engine-terminal'};
+  }
   if (channel === 'local-loopback' && turn.status === 'completed' && turn.promptAccepted === true) {
     // The loopback driver assigns ended_at only after a matching terminal assistant in this turn's history.
     return {at:turn.ended_at, source:'local-sdk-terminal-poll'};
@@ -123,31 +144,44 @@ function modelUsageMetrics(turn) {
 
 function turnMetrics(row, turn, index) {
   const channel = channelFor(row, turn);
-  const request = originalRequest(row, turn);
-  const operationId = request?.operation_id_source==='response_header' && validOperationId(request.operationId) ? request.operationId : null;
+  const request = channel === 'desktop' ? originalRequest(row, turn) : null;
+  const directReceipt = channel === 'desktop-loopback-engine' ? directAcceptedReceipt(row, turn) : null;
+  const persistedDirectReceipt = directReceipt?.engineMessageObserved === true && timestamp(turn.submitted_at) &&
+    timestamp(turn.engine_user_message_verified_at) && turn.engine_user_message_verified_at >= turn.submitted_at;
+  const operationReceipt = request ?? (persistedDirectReceipt ? directReceipt : null);
+  const operationId = operationReceipt?.operation_id_source === 'response_header' && validOperationId(operationReceipt.operationId)
+    ? operationReceipt.operationId : null;
   const ids = {sessionId:turn.sessionId ?? null, messageId:turn.messageID ?? null,
-    assistantId:turn.assistant_message_id ?? null, requestId:request?.request_id ?? null, operationId};
+    assistantId:turn.assistant_message_id ?? turn.assistantId ?? null, requestId:request?.request_id ?? null, operationId};
   const bound = hasId(ids.sessionId) && hasId(ids.messageId) && hasId(ids.assistantId);
   const missing = turn.status === 'running' ? 'pending' : 'missing';
   const terminal = terminalObservation(turn, channel, turn.desktop_reply_readback?.late_confirmed === true);
   const desktopUnavailable = channel === 'unknown' ? absent(missing,'submission-source-unavailable') :
     absent('not-applicable','no-desktop-submission');
   const timeouts = count(turn.cdp_read_timeouts);
+  const userConfirmationDeferredAfterMs = channel === 'desktop'
+    ? interval(turn.submitted_at,turn.desktop_confirmation_deferred_at,'desktop-user-confirmation').durationMs : null;
+  const turnStart = timestamp(turn.submitted_at) ? turn.submitted_at : (channel === 'isolated-engine' ? turn.started_at : null);
+  const timeoutAborted = turn.status === 'timeout' &&
+    (Boolean(turn.stop_requested) || turn.desktop_settlement_readback?.engine_error === true || /MessageAbortedError/i.test(turn.reason ?? ''));
   return {
     index:turn.index ?? index+1, status:turn.status, channel, ids,
     stages:{
-      submitToAccepted:acceptance(row,turn,channel,request,missing),
+      submitToAccepted:acceptance(turn,channel,request,directReceipt,missing),
       submitToFirstVisible:channel !== 'desktop' ? desktopUnavailable : bound && timestamp(turn.first_visible_observed_at)
         ? interval(turn.submitted_at,turn.first_visible_observed_at,'desktop-dom-first-visible')
         : absent(missing,'bound-visible-reply-unavailable','desktop-dom-first-visible'),
-      submitToEngineTerminal:bound && timestamp(terminal.at)
-        ? interval(turn.submitted_at,terminal.at,terminal.source,turn.engine_error ? {status:'failed',reason:'engine-terminal-error'} : {})
-        : absent(missing,'bound-engine-terminal-unavailable',terminal.source),
+      submitToEngineTerminal:timeoutAborted
+        ? interval(turnStart,turn.ended_at,'turn-timeout-abort',{status:'failed',reason:'turn-timeout-aborted'})
+        : bound && timestamp(terminal.at)
+          ? interval(turnStart,terminal.at,terminal.source,turn.engine_error ? {status:'failed',reason:'engine-terminal-error'} : {})
+          : absent(missing,'bound-engine-terminal-unavailable',terminal.source),
       engineTerminalToDesktopReadback:channel !== 'desktop' ? desktopUnavailable : bound
         ? desktopReadback(turn,terminal,missing) : absent(missing,'bound-assistant-unavailable','engine-poll-and-desktop-dom'),
     },
     cdp:{observedReadTimeouts:timeouts ?? (channel==='desktop' && turn.desktop_reply_readback ? 0 : null),
-      readbackStatus:turn.desktop_reply_readback?.status ?? null},
+      readbackStatus:turn.desktop_reply_readback?.status ?? null,
+      ...(userConfirmationDeferredAfterMs !== null ? {userConfirmationDeferredAfterMs} : {})},
     toolCalls:toolCallMetrics(turn), modelUsage:modelUsageMetrics(turn),
   };
 }

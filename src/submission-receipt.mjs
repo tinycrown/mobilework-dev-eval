@@ -1,5 +1,12 @@
 export const submissionReceiptLabel = '各轮 HTTP 受理回执的操作 ID 与原用户消息对应';
 export const validOperationId = value => typeof value === 'string' && /^op_[0-9a-f]{64}$/.test(value);
+const responseOperationId = request => request.operation_id_source === 'response_header' && validOperationId(request.operationId)
+  ? request.operationId : null;
+
+export function samePromptOperation(first, second) {
+  const id = responseOperationId(first);
+  return id !== null && id === responseOperationId(second);
+}
 
 function acceptedPromptRequests(requests, workspaceId, turn) {
   if (!workspaceId || !turn?.sessionId || !turn.messageID || !Number.isFinite(turn.submitted_at)) return [];
@@ -13,13 +20,14 @@ function acceptedPromptRequests(requests, workspaceId, turn) {
 
 export function findAcceptedPromptRequest(requests, workspaceId, turn) {
   const accepted=acceptedPromptRequests(requests,workspaceId,turn);
-  return accepted.length===1 ? accepted[0] : null;
+  const [first, ...retries]=accepted;
+  if (!first || !retries.every(request=>samePromptOperation(first,request))) return null;
+  return accepted.find(request=>request.request_id===turn.submit_request_id) ?? first;
 }
 
 export function findPromptReceipt(requests, workspaceId, turn) {
-  const accepted=acceptedPromptRequests(requests,workspaceId,turn).filter(request =>
-    request.operation_id_source === 'response_header' && validOperationId(request.operationId));
-  return new Set(accepted.map(request => request.operationId)).size === 1 ? accepted[0] : null;
+  const accepted=findAcceptedPromptRequest(requests,workspaceId,turn);
+  return accepted && responseOperationId(accepted) ? accepted : null;
 }
 
 export function findRoundReceipts(row, expectedRounds) {

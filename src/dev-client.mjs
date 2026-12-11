@@ -3,8 +3,9 @@ import {realpath,writeFile} from 'node:fs/promises';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {connectSocket,evaluate,evaluateReadOnly,isCdpUnavailable,loopbackUrl} from './lib-cdp.mjs';
 import {clearFailedDraft,exerciseDesktopJob,inventory} from './dev-turn.mjs';
-import {createNetworkObserver,desktopTransitionGuard,exactDesktopTerminal,measureDesktopStage,observeEngine,operationIdHeader,pendingDesktopNavigation,pendingDesktopReplyRecovery,readLateDesktopReply,readSubmissionOperationId,reconcileDesktopReply,recordResultVerification} from './dev-observation.mjs';
+import {createNetworkObserver,desktopTransitionGuard,exactDesktopTerminal,measureDesktopStage,observeEngine,operationIdHeader,pendingDesktopNavigation,pendingDesktopReplyRecovery,readLateDesktopReply,readSubmissionOperationId,reconcileDesktopReply,recordDesktopPromptRequest,recordResultVerification} from './dev-observation.mjs';
 import {cleanText,errorDetail} from './storage.mjs';
+import {findPromptReceipt} from './submission-receipt.mjs';
 
 const shellProbe = `({bridge:typeof window.__MOBILEWORK_ELECTRON__?.invokeDesktop==="function",
   vite:!!document.querySelector('script[src*="/@vite/client"]'),
@@ -20,6 +21,15 @@ const healthProbe = `(()=>{
 
 export function canAttachDesktop(status) {
   return Boolean(status && !status.login && (status.workspace || status.editor) && status.workspaceService !== 'waiting');
+}
+
+export function followupReadRecoveryRoute(row) {
+  const [previous, current]=row.turns.slice(-2);
+  if(!/^[\w-]+$/.test(row.workspaceId??'') ||
+    previous?.desktop_submit_state!=='settled' || !/^ses_[\w-]+$/.test(previous.sessionId??'') ||
+    current?.index!==previous.index+1 || current.desktop_submit_state!=='attempted' ||
+    !Number.isFinite(current.submitted_at) || (current.sessionId && current.sessionId!==previous.sessionId))return null;
+  return '#/workspace/'+encodeURIComponent(row.workspaceId)+'/session/'+encodeURIComponent(previous.sessionId);
 }
 const bridge = (name, fields) => '(async()=>{const b=await window.__MOBILEWORK_ELECTRON__.invokeDesktop('+JSON.stringify(name)+');if(!b)return null;return '+fields+'})()';
 const buildProbe = bridge('appBuildInfo','({version:b.version,productVersion:b.productVersion,gitSha:b.gitSha,devMode:b.openworkDevMode})');
@@ -233,8 +243,11 @@ async function captureFailure(client, job, row) {
   const data=await evaluate(client,'('+function(allowed){
     const match=/^#\/workspace\/([^/]+)\/session(?:\/([^/?#]+))?/.exec(location.hash);
     const own=!!match && allowed.includes(decodeURIComponent(match[1]));
+    const dialog=document.querySelector('[role=dialog]');
+    const dialogTitle=dialog?.querySelector('h1, h2')?.innerText?.trim()?.slice(0,120) || null;
     const out={dedicatedWorkspace:own,login:location.hash.startsWith('#/login'),readyState:document.readyState,
-      editor:!!document.querySelector('[contenteditable=true][data-lexical-editor=true]')};
+      editor:!!document.querySelector('[contenteditable=true][data-lexical-editor=true]'),
+      route:location.hash.split('?')[0].slice(0,160),...(dialogTitle?{dialogTitle}:{})};
     if(!own)return out;
     const panel=document.querySelector('[data-session-messages]');
     const rect=panel?.getBoundingClientRect();
@@ -257,7 +270,7 @@ async function stopOwnTurn(client,row,turn) {
   if(!turn?.sessionId||!turn.messageID)return false;
   return evaluate(client,'('+function(route,id){
     const users=[...document.querySelectorAll('[data-session-messages] [data-message-role=user][data-message-id]')].filter(el=>el.getClientRects().length);
-    if(location.hash!==route || users.at(-1)?.dataset.messageId!==id)return false;
+    if(location.hash.split('?')[0]!==route || users.at(-1)?.dataset.messageId!==id)return false;
     const button=[...document.querySelectorAll('button[aria-label=停止]')].find(el=>el.getClientRects().length);
     if(!button)return false;button.click();return true;
   }.toString()+')('+JSON.stringify('#/workspace/'+encodeURIComponent(row.workspaceId)+'/session/'+encodeURIComponent(turn.sessionId))+','+JSON.stringify(turn.messageID)+')');
@@ -297,7 +310,7 @@ export async function connectDev(config,{signal=new AbortController().signal,att
     const createdWorkspaces=new Set();
     targetInfo.serverOrigin=api.origin;
 
-    async function reconnectPreflight(local) {
+    async function reconnectPreflight(local,expectedRoute) {
       const recoverySignal=deadline(Math.min(config.connectTimeoutMs,15000),local);
       client.close();
       let active=false;
@@ -315,6 +328,9 @@ export async function connectDev(config,{signal=new AbortController().signal,att
         const replacement=await serverApi(candidate,signal,config.connectTimeoutMs,recoverySignal);
         if(!sameServerBinding(api,replacement)){
           throw blocked('原测试窗口的登录身份或工作区服务已变化','DESKTOP_TARGET_CHANGED');
+        }
+        if(expectedRoute && await evaluate(candidate,'location.hash.split("?")[0]',{signal:recoverySignal})!==expectedRoute){
+          throw blocked('续问恢复时已离开原测试会话','DESKTOP_TARGET_CHANGED');
         }
         await enableCapture(candidate,recoverySignal);
         recoverySignal.throwIfAborted();
@@ -353,11 +369,11 @@ export async function connectDev(config,{signal=new AbortController().signal,att
           if (job.special_driver) route.searchParams.set('directory',folder);
           return currentApi.request('GET',route.pathname+route.search,undefined,local);
         };
-        const messages=turn && await readMessages(turn);
-        const terminal=turn && exactDesktopTerminal(messages,turn);
+        let messages=turn && await readMessages(turn);
+        let terminal=turn && exactDesktopTerminal(messages,turn);
         if (turn && !terminal) return false;
         if (recovery && recovery.turn === turn && !terminal.info.error) {
-          return await reconcileDesktopReply(job,row,{
+          const recovered=await reconcileDesktopReply(job,row,{
             firstMessages:messages, readMessages, readOutputs:inventory, save, caseDir:path.dirname(job.result_path), signal:local,
             readReply:async (bound,assistantId)=>{
               const route='#/workspace/'+encodeURIComponent(row.workspaceId)+'/session/'+encodeURIComponent(bound.sessionId);
@@ -367,32 +383,70 @@ export async function connectDev(config,{signal=new AbortController().signal,att
               return result;
             },
           });
+          if (recovered) return true;
         }
         const verifyRoute=navigation ?? (turn?.submit_channel==='desktop-loopback-engine' ? null : turn);
         if (verifyRoute) {
           if ((verifyRoute.workspaceId && verifyRoute.workspaceId!==row.workspaceId) ||
               !verifyRoute.sessionId || !verifyRoute.messageID) return false;
           const route='#/workspace/'+encodeURIComponent(row.workspaceId)+'/session/'+encodeURIComponent(verifyRoute.sessionId);
-          const verified=await evaluateReadOnly(client,'('+function(expected,workspaceId,userId) {
+          const verified=await evaluateReadOnly(client,'('+function(expected,workspaceId,userId,checkApproval) {
             if(location.hash.split('?')[0]!==expected || localStorage.getItem('openwork.react.activeWorkspace')!==workspaceId)
               return false;
             const visible=el=>el.getClientRects().length && !el.closest('[aria-hidden="true"]');
             if([...document.querySelectorAll('button[aria-label="停止"]')].some(visible)) return false;
-            const users=[...document.querySelectorAll('[data-session-messages] [data-message-role="user"][data-message-id]')].filter(visible);
+            if(checkApproval && [...document.querySelectorAll('[data-permission-request-id], [data-testid="sandbox-approval-panel"]')]
+              .some(el=>visible(el) && !el.closest('[data-session-messages]'))) return false;
+            const users=[...document.querySelectorAll('[data-session-messages="true"]:not([aria-hidden="true"]) [data-message-role="user"][data-message-id]')].filter(visible);
             return users.at(-1)?.dataset.messageId===userId;
-          }.toString()+')('+[route,row.workspaceId,verifyRoute.messageID].map(value=>JSON.stringify(value)).join(',')+')',{signal:local});
+          }.toString()+')('+[route,row.workspaceId,verifyRoute.messageID,Boolean(job.scenario_id)].map(value=>JSON.stringify(value)).join(',')+')',{signal:local});
           if (!verified) return false;
+        }
+        if (turn && recovery?.turn===turn) {
+          // A newer assistant may have replaced the terminal while CDP checked the idle transcript.
+          messages=await readMessages(turn);
+          const confirmed=exactDesktopTerminal(messages,turn);
+          if (!confirmed || confirmed.info.id!==terminal.info.id || confirmed.info.time.completed!==terminal.info.time.completed ||
+            confirmed.info.finish!==terminal.info.finish || Boolean(confirmed.info.error)!==Boolean(terminal.info.error)) return false;
+          terminal=confirmed;
         }
         pendingSubmission?.sample?.();
         if (row.turns.some(item=>item.submission_correlation==='ambiguous-http')) return false;
         if (turn) {
-          if (recovery?.turn===turn) {
-            await recordResultVerification(row,'迟到对账的引擎错误回执',
-              ()=>observeEngine(messages,turn,save,path.dirname(job.result_path)),local);
+          await recordResultVerification(row,'迟到对账的原轮引擎回执',
+            ()=>observeEngine(messages,turn,save,path.dirname(job.result_path)),local);
+          if (turn.submit_channel==='desktop-loopback-engine') {
+            const { observeDirectUser } = await import('./special-interaction.mjs');
+            observeDirectUser(messages,turn);
+            turn.engine_terminal_verified_at??=Date.now();
+            turn.engine_terminal_verified_assistant_id=terminal.info.id;
+            turn.assistant_message_id=terminal.info.id;
           }
           turn.desktop_submit_state='settled';
           turn.desktop_settlement_readback={at:Date.now(),assistant_id:terminal.info.id,finish:terminal.info.finish??null,
             engine_error:!!terminal.info.error,renderer_confirmed:!!verifyRoute};
+          if (recovery?.turn===turn && verifyRoute && terminal.info.finish==='stop' && !terminal.info.error &&
+            !job.special_driver && !job.scenario_id) {
+            const at=Date.now();
+            const original_turn={status:turn.status,ended_at:turn.ended_at,reason:turn.reason,
+              visible_text:turn.visible_text,desktop_reply_readback:turn.desktop_reply_readback};
+            recordDesktopPromptRequest(turn,recovery.receipt);
+            turn.text=(terminal.parts??[]).filter(part=>part.type==='text' && !part.synthetic && !part.ignored)
+              .map(part=>part.text).join('');
+            delete turn.visible_text;
+            delete turn.reason;
+            turn.assistant_message_id=terminal.info.id;
+            turn.desktop_session_route_observed_at??=at;
+            turn.desktop_user_message_observed_at??=at;
+            turn.submission_correlation='http+dom';
+            turn.status='completed';
+            turn.ended_at=at;
+            row.flow_recovery={status:'completed',turnIndex:turn.index,confirmed_at:at,
+              elapsed_ms:Math.max(0,at-original_turn.ended_at),original_turn,evidence:{workspaceId:row.workspaceId,
+                sessionId:turn.sessionId,messageID:turn.messageID,assistant_id:terminal.info.id,finish:terminal.info.finish,
+                engine_completed_at:terminal.info.time.completed,request_id:recovery.receipt.request_id,
+                http_status:204,operationId:recovery.receipt.operationId??null,renderer_reply_confirmed:false}};
+          }
         }
         if (navigation) {
           row.desktop_navigation_reconciliation={status:'confirmed',at:Date.now(),sessionId:navigation.sessionId};
@@ -419,13 +473,29 @@ export async function connectDev(config,{signal=new AbortController().signal,att
       async run(job,row,{signal:caseSignal,save,exercise=exerciseDesktopJob}){
         if(job.blockedReason)throw blocked(job.blockedReason);
         const local=AbortSignal.any([signal,caseSignal]);
-        const boundedClient=scopedClient(()=>client,local,async(error,readSignal)=>{
+        const rows=[];
+        let reconcileDesktopSubmission;
+        const boundedClient=scopedClient(()=>client,local,async(error,readSignal,{afterSubmit=false}={})=>{
           local.throwIfAborted();
-          if(closed || row.desktop_recovery || row.turns.some(turn=>turn.submitted_at!=null || turn.messageID || turn.sessionId))return false;
-          const recovery=row.desktop_recovery={stage:row.desktop_stages?.at(-1)?.name,initial_code:error.code,status:'running'};
+          if(closed)return false;
+          let expectedRoute;
+          if(afterSubmit){
+            reconcileDesktopSubmission?.();
+            const turn=row.turns.at(-1);
+            if(row.desktop_post_submit_recovery || turn?.submission_correlation==='ambiguous-http')return false;
+            if(!findPromptReceipt(rows,row.workspaceId,turn)){
+              // 仅恢复读取。重发还需客户端的派发前失败确认及引擎对账。
+              expectedRoute=followupReadRecoveryRoute(row);
+              if(!expectedRoute)return false;
+            }
+          } else if(row.desktop_recovery || row.turns.some(turn=>turn.submitted_at!=null || turn.messageID || turn.sessionId)) {
+            return false;
+          }
+          const key=afterSubmit?'desktop_post_submit_recovery':'desktop_recovery';
+          const recovery=row[key]={stage:row.desktop_stages?.at(-1)?.name,initial_code:error.code,status:'running'};
           const scope=readSignal?AbortSignal.any([readSignal,local]):local;
           try{
-            await reconnectPreflight(scope);
+            await reconnectPreflight(scope,expectedRoute);
             recovery.status='recovered';
             return true;
           }catch(recoveryError){
@@ -444,11 +514,9 @@ export async function connectDev(config,{signal=new AbortController().signal,att
           const scope=requestSignal?AbortSignal.any([signal,requestSignal]):signal;
           return client.send(method,params,{signal:deadline(budget,scope),timeoutMs:budget});
         }};
-        const rows=[];
-        let reconcileDesktopSubmission;
         try{
           await measureDesktopStage(row,'personal-draft-check',async()=>{
-            const expression="(ids=>{const id=/^#\\/workspace\\/([^/]+)/.exec(location.hash)?.[1];if(ids.includes(id))return false;const editor=document.querySelector('[contenteditable=true][data-lexical-editor=true]');return !!editor?.innerText.trim()||!!document.querySelector('button[aria-label=停止]');})("+JSON.stringify([...createdWorkspaces])+")";
+            const expression="(ids=>{const m=/^#\\/workspace\\/([^/]+)/.exec(location.hash);const id=m&&decodeURIComponent(m[1]);if(ids.includes(id))return false;const editor=document.querySelector('[contenteditable=true][data-lexical-editor=true]');return !!editor?.innerText.trim()||!!document.querySelector('button[aria-label=停止]');})("+JSON.stringify([...createdWorkspaces])+")";
             const busy=await evaluateReadOnly(boundedClient,expression,{signal:local});
             if(typeof busy!=='boolean')throw blocked('桌面草稿检查未取得明确结果');
             if(busy)throw blocked('当前个人会话有未发送草稿或任务正在运行，请切换到空白工作台');
@@ -510,17 +578,21 @@ export async function connectDev(config,{signal=new AbortController().signal,att
             if(route==='/session' && /^ses_[\w-]+$/.test(result?.id))ownSessions.add(result.id);
             return result;
           }
-          async function readWorkspace(route) {
+          async function readWorkspace(route,requestSignal=local) {
             if(route!=='/runtime-config/skills/application')throw Error('未知的专项策略读取路径');
-            return api.request('GET',route,undefined,local);
+            const scope=requestSignal===local?local:AbortSignal.any([local,requestSignal]);
+            return api.request('GET',route,undefined,scope);
           }
           async function readWorkspaceSessions(workspaceId, requestSignal=local) {
             if(!workspaceIds.includes(workspaceId))throw Error('只允许读取本题工作区的会话列表');
             const scope=requestSignal===local?local:AbortSignal.any([local,requestSignal]);
             return api.request('GET','/workspace/'+encodeURIComponent(workspaceId)+'/sessions',undefined,scope);
           }
+          function probeWorkspaceEngine(requestSignal) {
+            return api.request('GET',engineBase+'/global/health',undefined,AbortSignal.any([local,requestSignal]));
+          }
           await exercise({job,row,ws,peer,client:boundedClient,cleanupClient,signal:local,campaignSignal:signal,
-            readEngine,engineWrite,readWorkspace,readWorkspaceSessions,save,network:rows,
+            readEngine,engineWrite,readWorkspace,readWorkspaceSessions,probeWorkspaceEngine,save,network:rows,
             workspaceServiceOrigin:api.origin,
             registerSubmissionObserver: reconcile=>{reconcileDesktopSubmission=reconcile;}});
         }catch(e){
@@ -542,11 +614,11 @@ export async function connectDev(config,{signal=new AbortController().signal,att
           if(turn?.status==='running'){
             turn.status=e.blocked?'blocked':local.aborted||e.name==='TimeoutError'?'timeout':'failed';turn.ended_at=Date.now();
             turn.reason=cleanText(e.message);
-            if(turn.sessionId)turn.network=rows.filter(n=>n.sessionId===turn.sessionId && n.started_at>=turn.started_at);
+            if(turn.sessionId)turn.network=rows.filter(n=>n.method!=='OPTIONS' && n.sessionId===turn.sessionId && n.started_at>=turn.started_at);
             reconcileDesktopSubmission?.();
             const lateReplyPending=!signal.aborted && turn.status==='timeout' &&
               pendingDesktopReplyRecovery(job,{...row,status:'timeout',workspace_network:rows});
-            if(!unavailable&&e.code!=='APPROVAL_UI_IDENTITY_UNVERIFIED'&&!turn.abortReceipt&&
+            if(!unavailable&&turn.submit_channel!=='desktop-loopback-engine'&&e.code!=='APPROVAL_UI_IDENTITY_UNVERIFIED'&&!turn.abortReceipt&&
                 !turn.engine_terminal_observed_at&&turn.submission_correlation!=='ambiguous-http'&&!lateReplyPending){
               try{turn.stop_requested=await stopOwnTurn(diagnosticClient(),row,turn);}catch(err){diagnostics.push('stop: '+cleanText(err.message));}
             }
@@ -555,7 +627,7 @@ export async function connectDev(config,{signal=new AbortController().signal,att
           await save();throw e;
         }finally{
           reconcileDesktopSubmission?.();
-          row.workspace_network=rows;
+          row.workspace_network=rows.filter(n=>n.method!=='OPTIONS');
           const transition=desktopTransitionGuard(row.turns,row);
           if(transition) {
             row.desktop_transition_guard=transition;

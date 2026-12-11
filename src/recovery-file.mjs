@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process';
-import { readFile, stat } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { resolveBun } from './runtime-tools.mjs';
 
 const exec = promisify(execFile);
 const fixture = fileURLToPath(new URL('./recovery-file-fixture.mjs', import.meta.url));
@@ -54,8 +55,7 @@ export async function runRecoveryFile(job, row, context) {
   if (!spec) throw Error('未知文件恢复用例 ' + job.case_id);
   const { config, signal, save } = context;
   const special = row.special = { scope: spec.scope, checks: [], artifacts: [], missing: [] };
-  const standardBun = path.join(config.clientRoot, 'apps/desktop/resources/sidecars', process.platform === 'win32' ? 'bun.exe' : 'bun');
-  const bun = config.bunPath ?? ((await stat(standardBun).catch(() => null))?.isFile() ? standardBun : 'bun');
+  const bun = resolveBun(config);
   const receipt = path.join(job.folder, receiptName);
   let executionError;
   try {

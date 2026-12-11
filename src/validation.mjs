@@ -76,7 +76,7 @@ function flowVerdictOf(items) {
 }
 
 function statusWithoutCheck(row) {
-  if (['precondition-unmet', 'blocked', 'timeout', 'cancelled', 'planned', 'running'].includes(row.status)) {
+  if (['failed', 'precondition-unmet', 'blocked', 'timeout', 'cancelled', 'planned', 'running'].includes(row.status)) {
     return row.status;
   }
   if (row.grading?.business === 'failed' && row.grading.evidence !== 'missing') return 'failed';

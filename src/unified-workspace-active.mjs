@@ -28,7 +28,7 @@ async function wait(context, label, probe, deadline) {
     if (result) return result;
     await sleep(250, undefined, {signal:context.signal});
   } while (Date.now() < deadline);
-  throw Error(label);
+  throw Object.assign(Error(label), {name:"TimeoutError"});
 }
 
 function selectFinal(messages, sessionId, parentId) {
@@ -167,7 +167,7 @@ export async function switchWhileRunning(context, turn, draftRoute) {
   evidence.accepted_at = Date.now();
   const peerRoute = "#/workspace/" + encodeURIComponent(peer.id) + "/session";
   const listScope = new AbortController();
-  let toB, back, answer, peerList;
+  let toB, back, answer, peerList, listEvidence;
   try {
     toB = await activate(context, peer, originalRoute, peerRoute, evidence);
     peerList = recordList({...context, signal:AbortSignal.any([signal,listScope.signal])}, toB);
@@ -187,8 +187,11 @@ export async function switchWhileRunning(context, turn, draftRoute) {
     recordBrowserList(context, toB);
     await save();
     back = await activate(context, ws, peerRoute, originalRoute, evidence, sid);
-    await Promise.all([peerList, recordList(context, back)]);
     recordBrowserList(context, back);
+    listEvidence = Promise.all([peerList, recordList(context, back)]).then(() => {
+      recordBrowserList(context, toB);
+      recordBrowserList(context, back);
+    });
   } catch (error) {
     const alreadyReturning = evidence.switches.some(action => action.route === originalRoute && action.navigation_attempted_at);
     if (toB && !alreadyReturning) recordBrowserList(context, toB);
@@ -206,4 +209,5 @@ export async function switchWhileRunning(context, turn, draftRoute) {
   }
   await save();
   signal.throwIfAborted();
+  return {listEvidence};
 }

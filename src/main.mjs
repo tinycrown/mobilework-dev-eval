@@ -32,12 +32,13 @@ try {
     suite: { type: 'string' }, module: { type: 'string', multiple: true }, chain: { type: 'string', multiple: true },
     all: { type: 'boolean' }, 'local-only': { type: 'boolean' }, compare: { type: 'string' }, strict: { type: 'boolean' },
     'client-root': { type: 'string' }, cdp: { type: 'string' }, list: { type: 'boolean' },
+    'max-flow-errors': { type: 'string' },
     plan: { type: 'boolean' }, probe: { type: 'boolean' }, help: { type: 'boolean' },
   } });
   if (values.help) {
     console.log('node src/main.mjs [--module <编号> | --chain <编号> | --all] [--local-only] [--compare <基线目录或 run.json>]');
     console.log('  [--case <编号>] [--suite recovery|local-recovery] [--client-root <工作树>] [--cdp <本机地址>]');
-    console.log('  [--config <文件>] [--output <记录目录>] [--strict] [--plan | --probe | --list]');
+    console.log('  [--config <文件>] [--output <记录目录>] [--strict] [--max-flow-errors <正整数>] [--plan | --probe | --list]');
     console.log('  默认以流程执行结果决定退出码，--strict 同时要求业务断言、链路证据和适用的人工复核通过。');
   } else if (values.list) {
     listContracts();
@@ -74,7 +75,8 @@ try {
     process.once('SIGTERM', cancel);
     try {
       const result = await runCampaign(config, { mode: values.plan ? 'plan' : values.probe ? 'probe' : 'run',
-        signal: actor.signal, baseline, strict: values.strict });
+        signal: actor.signal, baseline, strict: values.strict,
+        maxFlowErrors: values['max-flow-errors'] === undefined ? undefined : Number(values['max-flow-errors']) });
       process.exitCode = result.exitCode;
     } finally {
       process.removeListener('SIGINT', cancel);

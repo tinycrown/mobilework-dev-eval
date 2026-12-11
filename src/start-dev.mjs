@@ -44,7 +44,13 @@ async function waitForCompiledRenderer(origin,expectedEntry,signal) {
   signal.throwIfAborted();
 }
 
-let preview,previewExit,compiledRoot;
+let preview,previewExit,compiledRoot,devChild;
+const onSignal=()=>{
+  if(devChild && devChild.exitCode===null && devChild.signalCode===null)devChild.kill();
+  if(preview && preview.exitCode===null && preview.signalCode===null)preview.kill();
+};
+process.once('SIGINT',onSignal);
+process.once('SIGTERM',onSignal);
 try {
   const {values}=parseArgs({options:{config:{type:'string'},'compiled-renderer':{type:'boolean'}}});
   const config=await loadConfig(values.config);
@@ -70,7 +76,7 @@ try {
     if(env.MOBILEWORK_ELECTRON_START_URL?.trim())throw Error('--compiled-renderer 自行启动前端，请清除 MOBILEWORK_ELECTRON_START_URL');
     const port=Number(env.PORT || '5173');
     if(!Number.isInteger(port)||port<1||port>65535 || port===Number(endpoint.port))throw Error('前端 PORT 必须是与调试端口不同的有效端口');
-    if(await portIsOpen('localhost',port))throw Error('前端端口已被占用，请为编译前端设置可用的 PORT');
+    if(await portIsOpen('127.0.0.1',port))throw Error('前端端口已被占用，请为编译前端设置可用的 PORT');
     const appRoot=path.join(config.clientRoot,'apps/app');
     const productRequire=createRequire(path.join(appRoot,'package.json'));
     const {resolveDesktopEnvFile}=productRequire('../desktop/scripts/desktop-env-file.cjs');
@@ -89,20 +95,24 @@ try {
     if(await childExit(build))throw Error('测试渲染端构建失败');
     const entry=moduleEntry(await readFile(path.join(built,'index.html'),'utf8'));
     if(!entry)throw Error('构建结果缺少渲染端入口');
-    preview=spawn(process.execPath,[vite,'preview','--config',previewConfig,'--host','localhost','--strictPort','--port',String(port),'--outDir',built],options);
+    // 固定使用可探测的 IPv4 回环监听，桌面继续使用原 localhost 来源。
+    preview=spawn(process.execPath,[vite,'preview','--config',previewConfig,'--host','127.0.0.1','--strictPort','--port',String(port),'--outDir',built],options);
     previewExit=childExit(preview);
     env.MOBILEWORK_ELECTRON_START_URL='http://localhost:'+port;
     await Promise.race([
-      waitForCompiledRenderer(env.MOBILEWORK_ELECTRON_START_URL,entry,AbortSignal.timeout(15000)),
+      waitForCompiledRenderer('http://127.0.0.1:'+port,entry,AbortSignal.timeout(15000)),
       previewExit.then(code=>{throw Error('测试前端服务提前退出 '+code);}),
     ]);
   }
   console.log('启动 dev 客户端 '+config.clientRoot+'，调试端口 '+endpoint.port);
   const win=process.platform==='win32';
   const child=spawn(win?(process.env.ComSpec || 'cmd.exe'):'pnpm',win?['/d','/c','pnpm dev']:['dev'],{cwd:config.clientRoot,env,stdio:'inherit'});
+  devChild=child;
   process.exitCode=await childExit(child);
 } catch(error){console.error(error.message);process.exitCode=1;}
 finally{
+  process.removeListener('SIGINT',onSignal);
+  process.removeListener('SIGTERM',onSignal);
   if(preview){
     if(preview.exitCode===null && preview.signalCode===null)preview.kill();
     await previewExit?.catch(()=>{});

@@ -106,5 +106,5 @@ test('严格通过与业务通过、前置受阻及提前取消分开统计',asy
   assert.match(markdown,/流程完成 3 条。结果验收通过 1 条，失败 0 条，待核验 5 条。严格通过 1 条/);
   assert.match(markdown,/引擎独立通过 1 条/);
   assert.match(markdown,/cases\/ENGINE\/turns\/01-engine\.json/);
-  assert.match(markdown,/ENGINE \| 1 \| 超时 \| 60000 \| 3 \| readback-budget/);
+  assert.match(markdown,/ENGINE \| 1 \| 超时 \| 60000 ms \| 3 \| readback-budget/);
 });

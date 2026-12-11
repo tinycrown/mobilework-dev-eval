@@ -1,5 +1,5 @@
 {
-  "clientRoot": "D:/myCode/MobileWork/pubilc/client_pubilc/client",
+  "clientRoot": "D:/myCode/MobileWork/pubilc/client_pubilc/MW-V1.0.1",
   "datasetRoot": "../test_data/mobilework-eval-datasets/selected",
   "outputDir": "./runs",
   "cdpUrl": "http://127.0.0.1:9223",

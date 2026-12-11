@@ -65,12 +65,12 @@ export function desktopTransitionGuard(turns, row) {
     if (candidate.submit_channel === 'desktop-loopback-engine') {
       return !(candidate.engine_user_message_verified_at && candidate.engine_terminal_verified_at);
     }
-    return !candidate.engine_terminal_observed_at ||
-      (candidate.desktop_submit_state === 'attempted' && !candidate.desktop_user_message_observed_at);
+    return !candidate.engine_terminal_observed_at || (candidate.desktop_submit_state === 'attempted' &&
+      (!candidate.desktop_user_message_observed_at || ['timeout','unavailable'].includes(candidate.desktop_reply_readback?.status)));
   });
   if (!turn) return pendingDesktopNavigation(row) ? {status:'unresolved',reason:'DESKTOP_NAVIGATION_UNCONFIRMED'} : null;
   const reason = turn.submission_correlation === 'ambiguous-http' ? 'SUBMISSION_AMBIGUOUS' :
-    turn.engine_terminal_observed_at ? 'DESKTOP_ROUTE_UNCONFIRMED' :
+    turn.engine_terminal_observed_at ? (turn.desktop_user_message_observed_at ? 'DESKTOP_REPLY_READBACK_UNCONFIRMED' : 'DESKTOP_ROUTE_UNCONFIRMED') :
       turn.submission_http_status === 204 ? 'ENGINE_TERMINAL_UNCONFIRMED' : 'SUBMISSION_RECEIPT_UNCONFIRMED';
   return {status:'unresolved', reason, turnIndex:turn.index};
 }
@@ -119,13 +119,35 @@ function approvalAllowsLateReadback(job, row, turn) {
   return matched.length === 1;
 }
 
+export const desktopFileRecoveryDrivers = new Set(['FILE-DESKTOP-E2E','FLOW-SESSION-E2E']);
+
+export function pendingAcceptedDesktopSettlement(row) {
+  const guard=desktopTransitionGuard(row.turns,row);
+  if (!guard || guard.reason==='SUBMISSION_AMBIGUOUS' || row.status==='cancelled') return false;
+  const turn=row.turns.find(item=>item.index===guard.turnIndex);
+  if (!turn || turn.stop_requested===true || turn.abortReceipt) return false;
+  if (turn.submit_channel==='desktop-loopback-engine') {
+    const receipt=turn.submission_receipt;
+    return receipt?.status===204 && receipt.workspaceId===row.workspaceId &&
+      receipt.sessionId===turn.sessionId && receipt.messageID===turn.messageID;
+  }
+  return Boolean(findAcceptedPromptRequest(row.workspace_network??[],row.workspaceId,turn));
+}
+
+function desktopReadbackInterrupted(row, turn) {
+  return (row.status==='timeout' && turn.status==='timeout') ||
+    (['failed','blocked'].includes(row.status) && ['failed','blocked'].includes(turn.status) &&
+      row.error?.code==='CDP_CONNECTION_LOST');
+}
+
 export function pendingDesktopReplyRecovery(job, row) {
   const turns = row.turns;
-  if (row.status !== 'timeout' || row.flow_recovery?.status === 'completed' || job.special_driver ||
+  if (row.flow_recovery?.status === 'completed' ||
+      (job.special_driver && !desktopFileRecoveryDrivers.has(job.special_driver)) ||
       !Array.isArray(job.prompts) || !job.prompts.length ||
       !Array.isArray(turns) || turns.length !== job.prompts.length || pendingDesktopNavigation(row)) return null;
   const turn = turns.at(-1);
-  if (turn.status !== 'timeout' || !Number.isFinite(turn.ended_at) ||
+  if (!desktopReadbackInterrupted(row,turn) || !Number.isFinite(turn.ended_at) ||
       turn.desktop_submit_state === 'not-submitted' || turn.desktop_submit_state === 'settled' ||
       turn.submit_channel === 'desktop-loopback-engine' || turn.submission_correlation === 'ambiguous-http' ||
       turn.stop_requested === true || turn.abortReceipt || !/^ses_[\w-]+$/.test(turn.sessionId ?? '') ||
@@ -316,7 +338,7 @@ function capturedTools(answers, turn) {
 // Keep the most recent observed state even when the engine fails before a final UI response.
 export async function observeEngine(messages, turn, save, caseDir) {
   const sameSession=({info})=>info?.sessionID==null || info.sessionID===turn.sessionId;
-  const answers=messages.filter(m=>sameSession(m) && m.info?.role==='assistant' && m.info.parentID===turn.messageID);
+  const answers=messages.filter(m=>sameSession(m) && m.info?.role==='assistant' && !m.info.summary && m.info.parentID===turn.messageID);
   const user=messages.find(m=>sameSession(m) && m.info?.role==='user' && m.info.id===turn.messageID);
   if(!user&&!answers.length)return;
   const observedAt=Date.now();
@@ -330,11 +352,17 @@ export async function observeEngine(messages, turn, save, caseDir) {
   await saveJson(path.join(caseDir,engineReceipt),receipt);
   Object.assign(turn,{engine_receipt:engineReceipt,last_snapshot_sha256:checksum,engine_observed_at:observedAt});
   if(user)turn.engine_user_message_observed_at??=observedAt;
-  if(!answers.length){await save();return;}
   const last=answers.at(-1);
-  if(last.info.time?.completed && (last.info.error || (last.info.finish && !['tool-calls','unknown'].includes(last.info.finish)))){
-    turn.engine_terminal_observed_at??=observedAt;
+  if (user && last?.info.id && Number.isFinite(last.info.time?.completed) &&
+      (last.info.error || (last.info.finish && !['tool-calls','unknown'].includes(last.info.finish)))) {
+    const previous=turn.steps?.at(-1);
+    if (turn.assistant_message_id!==last.info.id || previous?.time?.completed!==last.info.time.completed ||
+        previous?.finish!==last.info.finish) turn.engine_terminal_observed_at=observedAt;
+    else turn.engine_terminal_observed_at??=observedAt;
+  } else {
+    delete turn.engine_terminal_observed_at;
   }
+  if(!last){await save();return;}
   const snapshot={
     steps:answers.map(({info})=>({id:info.id,model:info.modelID,provider:info.providerID,
       modelCallId:info.modelCallId??info.modelCallID,traceId:info.traceId,spanId:info.spanId,finish:info.finish,tokens:info.tokens,time:info.time})),

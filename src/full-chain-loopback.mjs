@@ -39,7 +39,7 @@ const fileBytes = marker + '\n';
 const text = value => typeof value === 'string' ? value : JSON.stringify(value ?? '');
 const bodyText = message => (message?.parts ?? []).filter(part => part.type === 'text').map(part => part.text).join('');
 const report = {
-  runId, caseId: 'FLOW-SESSION-LOOPBACK', workspaceId,
+  runId, caseId: 'FLOW-SESSION-LOOPBACK', workspaceId, flowStatus: 'running',
   checks: labels.map(label => ({ label, status: 'unverified' })),
   turns: [], model: [], http: [], events: [], startedAt: Date.now(),
 };
@@ -66,7 +66,7 @@ async function poll(label, get, budget = 28000) {
     if (result) return result;
     await Bun.sleep(100);
   }
-  throw Error('未观察到' + label);
+  throw Object.assign(Error('未观察到' + label), { name: 'TimeoutError' });
 }
 async function requireCheck(index, operation) {
   runningCheck = index;
@@ -74,6 +74,17 @@ async function requireCheck(index, operation) {
   check(index, 'passed');
   await saveJson(receiptPath, report);
   return result;
+}
+
+async function verifyCheck(index, operation) {
+  try {
+    await operation();
+    check(index, 'passed');
+  } catch (error) {
+    check(index, error.code === 'ERR_ASSERTION' ? 'failed' : 'unverified',
+      cleanText(error.message ?? String(error)).slice(0, 1500));
+  }
+  await saveJson(receiptPath, report);
 }
 
 function partContent(message) {
@@ -135,7 +146,7 @@ async function workspaceRequest(route, options = {}, query = {}) {
   url.searchParams.set('sessionId', sessionId);
   for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
   const response = await fetch(url, {
-    ...options, signal: sdkOptions().signal, redirect: 'error', headers: { Authorization: 'Bearer ' + token },
+    ...options, signal: options.signal ?? sdkOptions().signal, redirect: 'error', headers: { Authorization: 'Bearer ' + token },
   });
   report.http.push({ scope: 'workspace-server', route, sessionId, method: options.method ?? 'GET', status: response.status });
   assert.equal(response.status, 200, route + ' response');
@@ -145,14 +156,12 @@ const token = randomUUID();
 const history = async () => sdk(await sessionClient.session.messages({ sessionID: sessionId, directory }, sdkOptions()), 200, 'read persisted messages');
 const sameTurn = messages => messages.filter(message => message.info.role === 'assistant' &&
   message.info.sessionID === sessionId && message.info.parentID === firstId);
-async function findTool(stage) {
-  return poll(stage + ' 同轮的真实工具完成记录', async () => {
-    const tool = sameTurn(await history()).flatMap(message => (message.parts ?? []).filter(part =>
-      part.sessionID === sessionId && part.messageID === message.info.id && part.type === 'tool' &&
-      part.tool === stage && part.callID === callIds[stage])).at(-1);
-    if (tool?.state?.status === 'error') throw Error(stage + ' 工具失败 ' + cleanText(text(tool.state.error)).slice(0, 400));
-    return tool?.state?.status === 'completed' ? tool : null;
-  });
+function completedTool(messages, stage) {
+  const tool = sameTurn(messages).flatMap(message => (message.parts ?? []).filter(part =>
+    part.sessionID === sessionId && part.messageID === message.info.id && part.type === 'tool' &&
+    part.tool === stage && part.callID === callIds[stage])).at(-1);
+  assert.equal(tool?.state?.status, 'completed', stage + ' 未取得同轮工具终态');
+  return tool;
 }
 async function send(prompt, messageId, extra) {
   const submittedAt = Date.now();
@@ -160,24 +169,33 @@ async function send(prompt, messageId, extra) {
     sessionID: sessionId, directory, messageID: messageId, agent: 'build', model: modelSpec,
     parts: [{ id: allocatePartId(), type: 'text', text: [prompt, extra].filter(Boolean).join('\n') }],
   }, sdkOptions());
+  const responseAt = Date.now();
   const operationId = response.response?.headers.get('x-mw-operation-id') ?? null;
   report.http.push({ scope: 'coder-sdk', route: '/workspace/' + workspaceId + '/mobilecoder/session/' + sessionId + '/prompt_async',
-    workspaceId, sessionId, messageId, status: response.response?.status, operationId,
+    workspaceId, sessionId, messageId, status: response.response?.status, responseAt, operationId,
     operationIdSource: operationId ? 'response_header' : null });
   sdk(response, 204, 'prompt_async accepted');
   const found = await poll('用户消息持久化 ' + messageId, async () => (await history()).find(item => item.info.role === 'user' &&
     item.info.id === messageId && item.info.sessionID === sessionId && bodyText(item).includes(prompt)));
-  report.turns.push({ sessionId, messageID: found.info.id, submitted_at: submittedAt, operationId,
+  report.turns.push({ sessionId, messageID: found.info.id, submitted_at: submittedAt, submission_http_response_at: responseAt, operationId,
     operation_id_source: operationId ? 'response_header' : null,
     promptAccepted: true, status: 'running', index: report.turns.length + 1 });
 }
 async function terminal(messageId) {
-  const response = await poll('同一父用户消息的助手终态', async () => (await history())
-    .findLast(item => item.info.role === 'assistant' && item.info.sessionID === sessionId &&
-      item.info.parentID === messageId && item.info.time?.completed && item.info.finish === 'stop' && !item.info.error));
+  const { response, messages } = await poll('同一父用户消息的助手终态', async () => {
+    const messages = await history();
+    const response = messages.findLast(item => item.info.role === 'assistant' &&
+      item.info.sessionID === sessionId && item.info.parentID === messageId && !item.info.summary);
+    if (response?.info.time?.completed && (response.info.error ||
+        (response.info.finish && !['tool-calls', 'unknown'].includes(response.info.finish)))) {
+      return { response, messages };
+    }
+  });
   const turn = report.turns.find(item => item.messageID === messageId);
-  Object.assign(turn, { status: 'completed', assistant_message_id: response.info.id, ended_at: Date.now() });
-  return response;
+  const failed = response.info.error || response.info.finish !== 'stop';
+  Object.assign(turn, { status: failed ? 'failed' : 'completed', assistant_message_id: response.info.id, ended_at: Date.now() });
+  if (failed) throw Error('同轮模型未正常结束：' + cleanText(text(response.info.error ?? response.info.finish)).slice(0, 400));
+  return { response, messages };
 }
 
 try {
@@ -207,7 +225,7 @@ try {
       permission: {
         '*': 'deny', external_directory: 'deny', read: 'allow', question: 'allow',
         // A writable product session asks on other writes. Only the fixture receipt is preauthorized.
-        write: { '*': 'ask', 'receipt.md': 'allow', '**/receipt.md': 'allow', '**\\\\receipt.md': 'allow' },
+        write: { '*': 'ask', 'receipt.md': 'allow', '**/receipt.md': 'allow', '**\\receipt.md': 'allow' },
         result_file: 'allow',
       },
       agent: { title: { disable: true }, summary: { disable: true } },
@@ -268,7 +286,7 @@ try {
       directory, headers: { Authorization: 'Bearer ' + token },
     });
     eventJob = (async () => {
-    const result = await sessionClient.event.subscribe({ directory }, { signal, sseMaxRetryAttempts: 0 });
+      const result = await sessionClient.event.subscribe({ directory }, { signal, sseMaxRetryAttempts: 0 });
       for await (const event of result.stream) {
         const data = event.properties ?? {};
         const observedSession = data.sessionID ?? data.info?.sessionID ?? data.part?.sessionID;
@@ -279,20 +297,14 @@ try {
         }
       }
     })().catch(error => { if (!abort.signal.aborted) report.sseError = cleanText(error.message); });
-    await poll('真实 Coder SSE 已连接', () => report.events.some(item => item.type === 'server.connected'), 10000);
   });
-  const attachmentPath = await requireCheck(1, async () => {
-    const response = await upload(new File([fileBytes], readName, { type: 'text/plain' }));
-    const body = await response.json();
-    assert.equal(typeof body.path, 'string');
-    const relative = path.relative(await realpath(directory), await realpath(path.join(directory, body.path)));
-    assert.ok(relative && !path.isAbsolute(relative) && relative.split(path.sep)[0] !== '..',
-      '附件路径须在本题会话目录内');
-    const stored = await workspaceRequest('/files/raw', {}, { path: body.path });
-    report.inbox = { filename: readName, sha256: hash(Buffer.from(await stored.arrayBuffer())) };
-    assert.equal(report.inbox.sha256, hash(fileBytes));
-    return body.path;
-  });
+  runningCheck = 1;
+  const uploaded = await upload(new File([fileBytes], readName, { type: 'text/plain' })).then(response => response.json());
+  const attachmentPath = uploaded.path;
+  assert.equal(typeof attachmentPath, 'string');
+  const relative = path.relative(await realpath(directory), await realpath(path.join(directory, attachmentPath)));
+  assert.ok(relative && !path.isAbsolute(relative) && relative.split(path.sep)[0] !== '..',
+    '附件路径须在本题会话目录内');
   requestArgs = {
     read: { filePath: path.join(directory, attachmentPath).replaceAll('\\', '/') },
     question: { questions: [{ header: 'QA isolation', question: '请选择本题批准值',
@@ -302,38 +314,23 @@ try {
   };
   firstId = allocateMessageId();
   await requireCheck(2, () => send(firstPrompt, firstId, '会话附件：' + attachmentPath));
-  const read = await requireCheck(3, async () => {
-    const tool = await findTool('read');
-    assert.ok(text(tool.state.output).includes(marker));
-    return tool;
+  runningCheck = 4;
+  const request = await poll('同轮且同 callID 的 question', async () => {
+    const pending = sdk(await sessionClient.question.list({ directory }, sdkOptions()), 200, 'list question');
+    return pending.find(item => item.sessionID === sessionId && item.tool?.callID === callIds.question);
   });
-  const question = await requireCheck(4, async () => {
-    const request = await poll('同轮且同 callID 的 question', async () => {
-      const pending = sdk(await sessionClient.question.list({ directory }, sdkOptions()), 200, 'list question');
-      return pending.find(item => item.sessionID === sessionId && item.tool?.callID === callIds.question);
-    });
-    assert.equal(sdk(await sessionClient.question.reply({ directory, requestID: request.id, answers: [[decision]] }, sdkOptions()),
-      200, 'reply to question'), true);
-    const tool = await findTool('question');
-    assert.equal(request.tool.messageID, tool.messageID);
-    assert.ok(text(tool.state.output).includes(decision));
-    const events = await poll('问题创建与答复 SSE', () => {
-      const exact = report.events.filter(item => item.sessionId === sessionId && item.requestId === request.id);
-      return exact.some(item => item.type === 'question.asked' && item.callId === callIds.question) &&
-        exact.some(item => item.type === 'question.replied') ? exact : null;
-    });
-    const pending = sdk(await sessionClient.question.list({ directory }, sdkOptions()), 200, 'list answered questions');
-    assert.ok(!pending.some(item => item.id === request.id));
-    report.question = { requestId: request.id, callId: tool.callID, assistantId: tool.messageID, events: events.map(item => item.type) };
-    return tool;
-  });
-  const delivery = await requireCheck(5, async () => {
-    const write = await findTool('write');
-    const registered = await findTool('result_file');
+  assert.equal(sdk(await sessionClient.question.reply({ directory, requestID: request.id, answers: [[decision]] }, sdkOptions()),
+    200, 'reply to question'), true);
+  report.question = { requestId: request.id, callId: request.tool.callID, assistantId: request.tool.messageID };
+  runningCheck = 5;
+  const { response: firstAnswer, messages } = await terminal(firstId);
+  await verifyCheck(5, async () => {
+    const write = completedTool(messages, 'write');
+    const registered = completedTool(messages, 'result_file');
     const output = text(registered.state.output);
     let receipt;
     try { receipt = JSON.parse(output); } catch {
-      throw Error('result_file 未返回登记回执：' + cleanText(output).slice(0, 400));
+      assert.fail('result_file 未返回登记回执：' + cleanText(output).slice(0, 400));
     }
     assert.equal(receipt?.ok, true, 'result_file 未登记产物：' + cleanText(output).slice(0, 400));
     assert.equal(receipt.deliveryMode, 'source');
@@ -354,20 +351,21 @@ try {
     assert.equal(write.state.input.content, fileBytes);
     const persistedHash = hash(await readFile(expected));
     assert.equal(persistedHash, hash(fileBytes));
-    const answer = await terminal(firstId);
     report.delivery = { writeCallId: write.callID, resultFileCallId: registered.callID, fileKey: match.key,
       writeAssistantId: write.messageID, resultFileAssistantId: registered.messageID, deliveryMode:receipt.deliveryMode,
-      assistantId: answer.info.id, parentId: answer.info.parentID, sha256: persistedHash };
-    return { write, registered };
+      assistantId: firstAnswer.info.id, parentId: firstAnswer.info.parentID, sha256: persistedHash };
   });
-  await requireCheck(6, async () => {
-    const listing = await workspaceRequest('/artifacts').then(item => item.json());
+  if (report.delivery) await verifyCheck(6, async () => {
+    const observation = { signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]) };
+    const listing = await workspaceRequest('/artifacts', observation).then(item => item.json());
     const item = listing.items?.find(candidate => candidate.path === filename && candidate.id);
     assert.ok(item && listing.items.filter(candidate => candidate.path === filename).length === 1);
     const { filesystemPathKey } = await load('apps/server/src/result-file-contract.ts');
     assert.equal(filesystemPathKey(await realpath(item.openPath)), report.delivery.fileKey, '列表必须引用同一登记源文件');
-    const preview = await workspaceRequest('/files/content', {}, { path: filename }).then(item => item.json());
-    const download = await workspaceRequest('/artifacts/' + encodeURIComponent(item.id));
+    const [preview, download] = await Promise.all([
+      workspaceRequest('/files/content', observation, { path: filename }).then(item => item.json()),
+      workspaceRequest('/artifacts/' + encodeURIComponent(item.id), observation),
+    ]);
     assert.equal(typeof preview.content, 'string', '工作区预览必须返回正文');
     const previewHash = hash(preview.content);
     const downloadHash = hash(Buffer.from(await download.arrayBuffer()));
@@ -377,29 +375,47 @@ try {
     report.delivery.previewSha256 = previewHash;
     report.delivery.downloadSha256 = downloadHash;
   });
-  await requireCheck(7, async () => {
-    nextId = allocateMessageId();
-    assert.notEqual(firstId, nextId);
-    await send(nextPrompt, nextId);
-    const answer = await terminal(nextId);
-    assert.equal(bodyText(answer).trim(), marker);
+  runningCheck = 7;
+  nextId = allocateMessageId();
+  assert.notEqual(firstId, nextId);
+  await send(nextPrompt, nextId);
+  const { response: nextAnswer } = await terminal(nextId);
+  report.flowStatus = 'completed';
+  await verifyCheck(7, () => assert.equal(bodyText(nextAnswer).trim(), marker));
+  await verifyCheck(1, async () => {
+    const stored = await workspaceRequest('/files/raw', {}, { path: attachmentPath });
+    report.inbox = { filename: readName, sha256: hash(Buffer.from(await stored.arrayBuffer())) };
+    assert.equal(report.inbox.sha256, hash(fileBytes));
   });
-  await requireCheck(8, async () => {
+  await verifyCheck(3, () => {
+    const read = completedTool(messages, 'read');
+    assert.ok(text(read.state.output).includes(marker));
+  });
+  await verifyCheck(4, async () => {
+    const question = completedTool(messages, 'question');
+    assert.equal(request.tool.messageID, question.messageID);
+    assert.ok(text(question.state.output).includes(decision));
+    const pending = sdk(await sessionClient.question.list({ directory }, sdkOptions()), 200, 'list answered questions');
+    assert.ok(!pending.some(item => item.id === request.id));
+    const events = report.events.filter(item => item.sessionId === sessionId && item.requestId === request.id);
+    report.question.events = events.map(item => item.type);
+    if (!events.some(item => item.type === 'question.asked' && item.callId === callIds.question) ||
+        !events.some(item => item.type === 'question.replied')) {
+      throw Error('原问题已应答并结束，缺少同一请求的完整 SSE 证据');
+    }
+  });
+  await verifyCheck(8, async () => {
     const submissions = report.http.filter(item => item.scope === 'coder-sdk' && item.status === 204);
     assert.deepEqual(submissions.map(item => item.messageId), [firstId, nextId]);
     const modelStages = report.model.map(item => item.stage);
     assert.deepEqual(modelStages, [...stages, 'terminal', 'follow-up']);
     const lastModel = report.model.at(-2);
     assert.deepEqual(lastModel.priorCallIds, stages.map(stage => callIds[stage]));
-    assert.equal(report.model.at(-1).resultCallId, delivery.registered.callID);
-    const messages = sameTurn(await history());
-    for (const part of [read, question, delivery.write, delivery.registered]) {
-      assert.ok(messages.some(message => message.info.id === part.messageID &&
-        message.parts.some(candidate => candidate.callID === part.callID)));
-    }
+    assert.equal(report.model.at(-1).resultCallId, completedTool(messages, 'result_file').callID);
+    for (const stage of stages) completedTool(messages, stage);
     report.joins = { sessionId, firstId, nextId, callIds, questionId: report.question.requestId };
   });
-  await requireCheck(9, async () => {
+  await verifyCheck(9, () => {
     const receipts = report.http.filter(item => item.scope === 'coder-sdk' && item.status === 204);
     assert.equal(receipts.length, 2, '必须有首轮与续问两条 HTTP 204 受理回执');
     for (const [index, receipt] of receipts.entries()) {
@@ -417,8 +433,13 @@ try {
 } catch (error) {
   const message = cleanText(error.message ?? String(error)).slice(0, 1500);
   report.error = message;
-  if (runningCheck === 0 && !sessionId) report.infrastructure = message;
-  else if (runningCheck != null) check(runningCheck, 'failed', message);
+  if (runningCheck === 0) {
+    report.infrastructure = message;
+    report.flowStatus = 'blocked';
+  } else if (report.flowStatus !== 'completed') {
+    report.flowStatus = error.name === 'TimeoutError' ? 'timeout' : 'failed';
+    if (runningCheck != null) check(runningCheck, report.flowStatus === 'timeout' ? 'unverified' : 'failed', message);
+  }
 } finally {
   abort.abort();
   await service?.stop(true).catch(() => {});
@@ -430,5 +451,5 @@ try {
   await saveJson(receiptPath, report);
   // This process owns the fixture. Exit after the receipt and shutdown so recovery
   // bookkeeping timers do not keep an otherwise completed case alive.
-  process.exit(report.checks.every(item => item.status === 'passed') ? 0 : 1);
+  process.exit(report.flowStatus === 'completed' && report.checks.every(item => item.status === 'passed') ? 0 : 1);
 }

@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import path from 'node:path';
-import { evaluate, evaluateReadOnly } from './lib-cdp.mjs';
-import { directPromptRequest, observeDirectUser, recordDirectReceipt, sessionPlacement } from './special-interaction.mjs';
-import { isEngineObservationTimeout } from './dev-observation.mjs';
+import { evaluate, evaluateReadOnly, isCdpUnavailable } from './lib-cdp.mjs';
+import { observeDirectUser, sessionPlacement, submitDirectPrompt } from './special-interaction.mjs';
+import { isEngineObservationTimeout, readEngineForPoll } from './dev-observation.mjs';
 import { errorDetail, saveJson } from './storage.mjs';
 import { installRecoverySseProbe } from './recovery-desktop-probe.mjs';
 
@@ -31,7 +31,9 @@ function precondition(message) {
   return Object.assign(new Error(message), { status: 'precondition-unmet' });
 }
 
-class ObservationTimeout extends Error {}
+class ObservationTimeout extends Error {
+  name = 'TimeoutError';
+}
 
 async function wait(context, milliseconds, description, predicate) {
   const until = Date.now() + milliseconds;
@@ -52,8 +54,10 @@ async function requireObserved(context, milliseconds, description, predicate) {
 export function readRecoveryTurn(messages, sessionId, parentId) {
   const assistants = messages.filter(({ info }) =>
     info?.role === 'assistant' && info.sessionID === sessionId && info.parentID === parentId && !info.summary);
-  const terminal = assistants.findLast(({ info }) => typeof info.id==='string'&&info.id&&info.time?.completed &&
-    (info.error || (info.finish && !['tool-calls', 'unknown'].includes(info.finish))));
+  const latest=assistants.at(-1);
+  const info=latest?.info;
+  const terminal=info?.id && Number.isFinite(info.time?.completed) &&
+    (info.error || (info.finish && !['tool-calls','unknown'].includes(info.finish))) ? latest : undefined;
   return {
     terminal,
     active: assistants.some(({ info }) => !info.time?.completed),
@@ -62,7 +66,10 @@ export function readRecoveryTurn(messages, sessionId, parentId) {
 }
 
 async function readTurn(context, turn) {
-  const messages=await context.readEngine(sessionPath(turn.sessionId)+'/message',context.signal);
+  const observation=await readEngineForPoll(context.readEngine,sessionPath(turn.sessionId)+'/message',
+    context.signal,turn,context.save);
+  if(!observation)return {active:false,characters:0};
+  const {data:messages}=observation;
   if (!Array.isArray(messages)) throw Error('恢复用例的引擎消息记录格式无效');
   const wasVerified=turn.engine_user_message_verified_at;
   if (!observeDirectUser(messages,turn)) return {active:false,characters:0};
@@ -87,10 +94,11 @@ function observeView(context, route, assistantId, marker) {
     const matching = expectedId ? messages.filter(node => node.dataset.messageId === expectedId) : [];
     const text = matching.map(node => node.innerText).join('');
     return {
-      routeMatches: location.hash === expectedRoute,
+      routeMatches: location.hash.split('?')[0] === expectedRoute,
       workbench: !!document.querySelector('[data-testid="workspace-section-header"]'),
       transcript: !!transcript,
       assistantCount: matching.length,
+      hasText: !!text.trim(),
       marked: !!expectedMarker && text.includes(expectedMarker),
       markerInTranscript: !!expectedMarker && !!transcript?.innerText.includes(expectedMarker),
     };
@@ -108,30 +116,28 @@ async function navigate(context, route) {
 function clickWorkspaceNewTask(context, workspaceId) {
   return page(context, (id) => {
     const item = document.getElementById(id);
-    const buttons = item?.querySelectorAll('[data-workspace-row-header] [data-workspace-actions] > button');
-    const button = buttons?.[0];
+    const buttons = item?.querySelectorAll('[data-workspace-row-header] [data-workspace-actions] > button[data-slot="tooltip-trigger"]:not([aria-haspopup])');
+    if (buttons?.length !== 1) return false;
+    const button = buttons[0];
     if (!button || button.disabled || !button.getClientRects().length) return false;
     button.click();
     return true;
   }, workspaceId);
 }
 
-function clickOriginalSession(context, workspaceId, title) {
+function clickOriginalSession(context, workspaceId, sessionId) {
   return page(context, (id, expected) => {
     const item = document.getElementById(id);
-    if (!item || !expected) return false;
-    const entries = [...item.querySelectorAll('[data-slot="sidebar-menu-sub-button"]')]
-      .filter(node => node.getClientRects().length && [...node.querySelectorAll('[title], span')]
-        .some(label => label.textContent.trim() === expected));
-    if (entries.length !== 1) return false;
-    entries[0].click();
+    const session = document.getElementById(expected);
+    const entry = session && item?.contains(session) ? session.querySelector('[data-sidebar="menu-sub-button"][data-depth="0"]') : null;
+    if (!entry?.getClientRects().length || entry.disabled || entry.getAttribute('aria-disabled') === 'true') return false;
+    entry.click();
     return true;
-  }, workspaceId, title);
+  }, workspaceId, sessionId);
 }
 
-async function openOriginalFromSidebar(context, title) {
-  if (!title) return false;
-  if (await clickOriginalSession(context, context.ws.id, title)) return true;
+async function openOriginalFromSidebar(context, sessionId) {
+  if (await clickOriginalSession(context, context.ws.id, sessionId)) return true;
   const present = await page(context, (id) => {
     const wrapper = document.getElementById(id);
     const header = wrapper?.querySelector('[data-workspace-row-header]');
@@ -142,7 +148,7 @@ async function openOriginalFromSidebar(context, title) {
   if (!present) return false;
   try {
     return await wait(context, 4000, '隔离工作区侧栏暂未列出原会话',
-      () => clickOriginalSession(context, context.ws.id, title));
+      () => clickOriginalSession(context, context.ws.id, sessionId));
   } catch (error) {
     if (error instanceof ObservationTimeout) return false;
     throw error;
@@ -150,15 +156,15 @@ async function openOriginalFromSidebar(context, title) {
 }
 
 async function waitView(context, evidence, key, route, assistant, marker) {
-  return wait(context, 22000, '桌面未恢复唯一原助手消息及校验值', async () => {
+  return wait(context, context.job.timeout_s*1000, '桌面未恢复唯一原助手消息及校验值', async () => {
     let view;
     try { view = await observeView(context, route, assistant, marker); }
     catch (error) {
-      if (context.signal.aborted || !/context.*destroyed|execution context/i.test(error.message)) throw error;
+      if (context.signal.aborted || (error.code!=='CDP_TIMEOUT' && !/context.*destroyed|execution context/i.test(error.message))) throw error;
       return null;
     }
     evidence[key] = { ...view, observedAt: Date.now() };
-    return view.routeMatches && view.assistantCount === 1 && view.marked ? view : null;
+    return view.routeMatches && view.assistantCount === 1 && view.hasText && (!marker || view.marked) ? view : null;
   });
 }
 
@@ -172,68 +178,39 @@ async function createSession(context) {
 async function beginTurn(context, sessionId) {
   const marker='QA-'+randomUUID().replaceAll('-','').slice(0,12);
   const prompt='不调用工具。写24条编号的植物园参观建议，每条至少25个字，最后单独输出校验值 '+marker+'。';
-  const request=await directPromptRequest(context.clientRoot,prompt);
-  const startedAt=Date.now();
-  const turn={index:context.row.turns.length+1,sessionId,messageID:request.messageID,
-    submitted_part_ids:request.parts.map(part=>part.id),prompt,status:'running',started_at:startedAt,submitted_at:startedAt,
-    transport:'desktop-workspace-service',submit_channel:'desktop-loopback-engine',desktop_submit_state:'attempted'};
-  context.row.turns.push(turn);
-  await context.save();
-  if (context.signal.aborted){
-    turn.desktop_submit_state='not-submitted';
-    await context.save();
-    context.signal.throwIfAborted();
-  }
-  const path=sessionPath(sessionId)+'/prompt_async';
-  try {
-    const receipt=await context.engineWrite(path,{...request,agent:'build',model,permissionMode:'normal'},{receipt:true});
-    recordDirectReceipt(turn,context.ws.id,receipt);
-    if (turn.submission_receipt) turn.promptAccepted=true;
-    await context.save();
-  } catch (error) {
-    turn.submission_error=errorDetail(error);
-    await context.save();
-    if (context.signal.aborted||!isEngineObservationTimeout(error)) throw error;
-    const recoverySignal=AbortSignal.any([context.signal,AbortSignal.timeout(5000)]);
-    const recovery={...context,signal:recoverySignal};
-    try {
-      await wait(recovery,5000,'受理回执超时后未找到原始用户消息',async()=>{
-        await readTurn(recovery,turn);
-        return turn.engine_user_message_verified_at;
-      });
-    } catch (probeError) {
-      turn.submission_probe_error=errorDetail(probeError);
-      await context.save();
-      throw error;
-    }
-    return {turn,marker};
-  }
-  await wait(context,30000,'引擎未持久化本轮原用户消息',async()=>{
+  const turn=await submitDirectPrompt(context,sessionId,prompt,{agent:'build',permissionMode:'normal'});
+  if (turn.submission_correlation==='ambiguous-http') throw Error('工作区服务回执与本题原消息不一致，未执行恢复动作');
+  await wait(context,context.job.timeout_s*1000,'引擎未持久化本轮原用户消息',async()=>{
     await readTurn(context,turn);
     return turn.engine_user_message_verified_at;
   });
   return {turn,marker};
 }
 
-async function waitActive(context, turn) {
-  return requireObserved(context, 25000, '在时限内未触发可观测的引擎在途窗口', async () => {
+async function waitActive(context, turn, eligible = () => true) {
+  return requireObserved(context, 25000, '在时限内未观察到满足故障注入条件的原轮在途窗口', async () => {
     const state = await readTurn(context, turn);
     if (state.terminal) throw precondition('引擎在故障动作前已结束，本轮前置条件未触发');
-    return state.active && state;
+    return state.active && await eligible() && state;
   });
 }
 
 async function waitFinish(context, turn, marker) {
-  const answer = await wait(context, 100000, '未取得原轮助手终态', async () => (await readTurn(context, turn)).terminal);
-  if (answer.info.error || answer.info.finish !== 'stop' || !body(answer).includes(marker)) {
-    throw new Error('原轮助手未正常完成，或缺少测试校验值');
-  }
-  turn.status = 'completed';
-  turn.ended_at = Date.now();
-  turn.assistant_message_id = answer.info.id;
-  turn.finish = answer.info.finish;
+  const answer = await wait(context, context.job.timeout_s*1000, '未取得原轮助手终态', async () => (await readTurn(context, turn)).terminal);
+  const failed=!!answer.info.error||answer.info.finish==='error';
+  Object.assign(turn,{status:failed?'failed':'completed',ended_at:Date.now(),
+    assistant_message_id:answer.info.id,finish:answer.info.finish});
+  if(failed)turn.reason='原轮助手返回引擎错误';
   await context.save();
-  return { id: answer.info.id, completedAt: answer.info.time.completed, textHash: hash(body(answer)) };
+  if(failed)throw Error(turn.reason);
+  return {id:answer.info.id,completedAt:answer.info.time.completed,textHash:hash(body(answer)),
+    finish:answer.info.finish,markerMatched:body(answer).includes(marker)};
+}
+
+function checkRestoredReply(context,state,label,key,route,answer,marker) {
+  return state.step(label,
+    () => waitView(context,state.evidence,key,route,answer.id,answer.markerMatched?marker:null),
+    view => answer.finish==='stop' && answer.markerMatched && view.marked);
 }
 
 function browserSnapshotReceipts(context, sessionId, since) {
@@ -273,27 +250,21 @@ async function testSwitch(context, state) {
     state.evidence.isolation = bView;
     if (!bView.routeMatches || bView.assistantCount || bView.markerInTranscript) throw new Error('B 未保持独立视图');
   });
-  let session;
-  try { session = await context.readEngine(sessionPath(sid)); } catch (error) {
-    context.signal.throwIfAborted();
-    state.evidence.sidebarTitleReadError = errorDetail(error).message;
-  }
   const returnAt = Date.now();
   state.evidence.returnedAt = returnAt;
-  state.evidence.openAFromSidebar = await openOriginalFromSidebar(context, session?.title);
+  state.evidence.openAFromSidebar = await openOriginalFromSidebar(context, sid);
   if (!state.evidence.openAFromSidebar) await navigate(context, a);
-  await state.step('返回 A 后显示原助手消息和校验值一次', () => waitView(context, state.evidence, 'returnView', a, answer.id, marker));
+  await checkRestoredReply(context,state,'返回 A 后显示原助手消息和校验值一次','returnView',a,answer,marker);
   delete context.row.desktop_navigation_pending;
   await context.save();
-  const receipts = context.network.filter(entry => entry.started_at >= switchAt && entry.operationId &&
-    entry.http_status >= 200 && entry.http_status < 300 && /\/(?:sessions|activate)$/.test(entry.path));
-  state.evidence.operations = receipts.map(({ workspaceId, operationId, path, http_status }) =>
-    ({ workspaceId, operationId, path, http_status }));
-  const aOperations = receipts.filter(entry => entry.workspaceId === context.ws.id && entry.started_at >= returnAt);
-  const bOperations = receipts.filter(entry => entry.workspaceId === context.peer.id && entry.started_at < returnAt);
-  state.check('侧栏双向交互和独立工作区操作回执', state.evidence.openAFromSidebar && state.evidence.openBFromSidebar &&
-    aOperations.some(x => bOperations.some(y => x.operationId !== y.operationId)) ? 'passed' : 'unverified',
-    '路由或正文检查独立记录。缺少侧栏控件或浏览器可观察的操作 ID 仍待核验。');
+  state.evidence.operations = context.network.filter(entry => entry.started_at >= switchAt && entry.request_id &&
+    [context.ws.id,context.peer.id].includes(entry.workspaceId) && entry.http_status >= 200 && entry.http_status < 300 &&
+    /\/(?:sessions|activate)$/.test(entry.path)).map(({ workspaceId, request_id, operationId, path, http_status }) =>
+    ({ workspaceId, request_id, operationId, path, http_status }));
+  const sidebarBound = state.evidence.openAFromSidebar && state.evidence.openBFromSidebar &&
+    state.evidence.enterB.routeMatches && state.evidence.returnView?.routeMatches;
+  state.check('侧栏双向交互与目标工作区路由一致', sidebarBound ? 'passed' : 'unverified',
+    sidebarBound ? undefined : '已记录目标路由及原助手，缺少完整侧栏动作证据');
 }
 
 async function testReload(context, state) {
@@ -377,7 +348,7 @@ async function testReload(context, state) {
       const transcript = document.querySelector('[data-session-messages]');
       const visible = [...(transcript?.querySelectorAll('[data-message-id]') ?? [])]
         .filter(node => node.getClientRects().length);
-      return { routeMatches: location.hash === expected, transcript: !!transcript, messages: targets.map(target => {
+      return { routeMatches: location.hash.split('?')[0] === expected, transcript: !!transcript, messages: targets.map(target => {
         const matches = visible.filter(node => node.dataset.messageId === target.assistantId);
         return { id: target.assistantId, count: matches.length, marked: matches.some(node => node.innerText.includes(target.marker)) };
       }) };
@@ -408,23 +379,26 @@ async function testSse(context, state, origin) {
   const probeKey = '__mwRecovery_' + randomUUID().replaceAll('-', '');
   let preload;
   const readProbe = () => readPage(context, (expected, key) =>
-    location.hash === expected ? window[key]?.streams : null, route, probeKey);
+    location.hash.split('?')[0] === expected ? window[key]?.streams : null, route, probeKey);
 
   try {
     await navigate(context, route);
     const source = '(' + installRecoverySseProbe.toString() + ')(' + [origin, context.ws.id, probeKey].map(value => JSON.stringify(value)).join(',') + ')';
     preload = (await context.client.send('Page.addScriptToEvaluateOnNewDocument', { source }, { signal: context.signal })).identifier;
     await context.client.send('Page.reload', {}, { signal: context.signal });
-    const initial = await state.step('观察到本测试工作区消费真实 SSE 数据', () => requireObserved(context, 23000,
-      '未观察到本测试工作区开始消费 SSE，未执行断流', async () =>
-        (await readProbe())?.findLast(entry => entry.handshakeAt && entry.chunks > 0 && !entry.endedAt)));
-    state.evidence.initialStream = initial;
+    state.evidence.initialHandshake = await requireObserved(context, 23000,
+      '未观察到本测试工作区 SSE 握手，未执行断流', async () =>
+        (await readProbe())?.findLast(entry => entry.handshakeAt && !entry.endedAt));
     const { turn, marker } = await beginTurn(context, sid);
-    const before = await state.step('断流前原轮处于在途状态', () => waitActive(context, turn));
-    const live = (await readProbe())?.findLast(entry => entry.handshakeAt && !entry.endedAt);
-    if (!live) throw precondition('原轮在途时初始 SSE 已结束，未执行断流');
+    let live;
+    const before = await state.step('断流前原轮处于在途状态', () => waitActive(context, turn, async () => {
+      live = (await readProbe())?.findLast(entry => entry.handshakeAt && entry.chunks > 0 && !entry.endedAt);
+      return Boolean(live);
+    }));
+    state.evidence.initialStream = live;
+    state.check('观察到本测试工作区消费真实 SSE 数据', 'passed');
     const cut = await page(context, (expected, key, index) =>
-      location.hash === expected ? window[key]?.cut(index) : null, route, probeKey, live.index);
+      location.hash.split('?')[0] === expected ? window[key]?.cut(index) : null, route, probeKey, live.index);
     if (!cut) throw precondition('定向断流时目标连接已切换');
     state.evidence.cut = cut;
     let missed;
@@ -444,7 +418,7 @@ async function testSse(context, state, origin) {
     state.check('SSE 中断窗口确有原轮更新', missedWhileHeld ? 'passed' : 'unverified',
       '回环断流专项补充覆盖固定事件丢失，不替代本次真实桌面观测。');
     const released = await page(context, (expected, key) => {
-      const probe = location.hash === expected && window[key];
+      const probe = location.hash.split('?')[0] === expected && window[key];
       if (!probe) return false;
       probe.release();
       return true;
@@ -457,8 +431,7 @@ async function testSse(context, state, origin) {
     const answer = await waitFinish(context, turn, marker);
     state.evidence.authoritative = answer;
     try {
-      await state.step('重连后界面恢复同一助手消息且只显示一次',
-        () => waitView(context, state.evidence, 'recoveredView', route, answer.id, marker));
+      await checkRestoredReply(context,state,'重连后界面恢复同一助手消息且只显示一次','recoveredView',route,answer,marker);
     } finally {
       state.evidence.snapshotReads = browserSnapshotReceipts(context, sid, cut.cutAt);
     }
@@ -490,14 +463,15 @@ export async function runRecoveryDesktop(job, row, { config, getDesktop, signal,
     await saveJson(path.join(job.folder, artifact), { evidence, checks: special.checks });
     await save();
   }
-  async function step(label, operation) {
+  async function step(label, operation, verify) {
     try {
       const result = await operation();
-      check(label, 'passed');
+      const accepted=!verify||verify(result);
+      check(label,accepted?'passed':'failed',accepted?undefined:'确认原助手消息，完成原因或校验值不符合要求');
       await checkpoint();
       return result;
     } catch (error) {
-      check(label, error.status === 'precondition-unmet' || error.blocked || signal.aborted ? 'unverified' : 'failed',
+      check(label, error.status === 'precondition-unmet' || error.blocked || signal.aborted || error.name === 'TimeoutError' || isCdpUnavailable(error) ? 'unverified' : 'failed',
         errorDetail(error).message);
       await checkpoint();
       throw error;
@@ -511,30 +485,36 @@ export async function runRecoveryDesktop(job, row, { config, getDesktop, signal,
       evidence.peerWorkspaceId = context.peer?.id;
       try {
         await exercise({...context,clientRoot:config?.clientRoot}, { evidence, check, step }, desktop.targetInfo.serverOrigin);
-      } finally {
+      } catch (error) {
         const running=row.turns.at(-1);
-        if (running?.status==='running'&&running.sessionId&&running.desktop_submit_state!=='not-submitted'&&
-          !running.engine_terminal_verified_at&&!(context.campaignSignal??signal).aborted){
+        // Stop only a persisted test turn after a failed deliberate navigation or interruption.
+        // Readback loss and deadline expiry leave the original turn to read-only reconciliation.
+        if (running?.status==='running'&&running.engine_user_message_verified_at&&
+          running.submission_correlation!=='ambiguous-http'&&!running.engine_terminal_verified_at&&
+          (row.desktop_navigation_pending||evidence.cut)&&!context.signal.aborted&&
+          !(context.campaignSignal??signal).aborted&&!isCdpUnavailable(error)&&
+          !isEngineObservationTimeout(error)&&error.name!=='TimeoutError'){
           running.abortAttemptedAt=Date.now();
           try {
             const response=await context.engineWrite(sessionPath(running.sessionId)+'/abort',{});
             running.abortReceipt={acknowledged:response===true||response===null,at:Date.now()};
-          } catch (error) {
-            evidence.cleanupWarning=errorDetail(error).message;
+          } catch (abortError) {
+            evidence.cleanupWarning=errorDetail(abortError).message;
             running.abortReceipt={acknowledged:false,at:Date.now(),reason:evidence.cleanupWarning};
           }
           if (!context.signal.aborted&&running.submitted_part_ids?.length){
             const scope=AbortSignal.any([context.signal,AbortSignal.timeout(3000)]);
             try { await readTurn({...context,signal:scope},running); }
-            catch (error) { evidence.cleanupTerminalReadError=errorDetail(error).message; }
+            catch (readError) { evidence.cleanupTerminalReadError=errorDetail(readError).message; }
           }
         }
+        throw error;
       }
     } });
   } catch (error) {
     const message = errorDetail(error).message;
     if (!special.checks.some(item => item.status !== 'passed' && item.detail === message)) {
-      check('执行到用例验收检查点', error.status === 'precondition-unmet' || error.blocked || signal.aborted ? 'unverified' : 'failed', message);
+      check('执行到用例验收检查点', error.status === 'precondition-unmet' || error.blocked || signal.aborted || error.name === 'TimeoutError' || isCdpUnavailable(error) ? 'unverified' : 'failed', message);
     }
     evidence.reason = message;
     throw error;

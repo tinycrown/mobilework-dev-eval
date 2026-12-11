@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {runInNewContext} from 'node:vm';
-import {pendingDesktopReplyRecovery, readLateDesktopReply, reconcileDesktopReply} from '../src/dev-observation.mjs';
+import {pendingAcceptedDesktopSettlement, pendingDesktopReplyRecovery, readLateDesktopReply, reconcileDesktopReply} from '../src/dev-observation.mjs';
 import {inventory} from '../src/dev-turn.mjs';
 
 const workspaceId='ws_test';
@@ -45,9 +45,37 @@ test('late recovery requires all planned desktop turns and a unique captured 204
     {...turn,submit_request_id:'another-request'}, {...turn,status:'cancelled'},
   ]) assert.equal(pendingDesktopReplyRecovery(job,{...row,turns:[row.turns[0],replacement]}),null);
   for (const workspace_network of [[],[{...receipt,http_status:502}],[{...receipt,messageID:'msg_foreign'}],
-    [receipt,{...receipt,request_id:'duplicate-204'}]]) {
+    [receipt,{...receipt,request_id:'different-op',operationId:'op_'+'b'.repeat(64)}],
+    [receipt,{...receipt,request_id:'no-op',operationId:undefined}]]) {
     assert.equal(pendingDesktopReplyRecovery(job,{...row,workspace_network}),null);
   }
+  const retry={...receipt,request_id:'retry-204'};
+  row.workspace_network.push(retry);
+  assert.deepEqual(pendingDesktopReplyRecovery(job,row),{turn,receipt});
+  turn.submit_request_id=retry.request_id;
+  assert.deepEqual(pendingDesktopReplyRecovery(job,row),{turn,receipt:retry});
+});
+
+test('only supported desktop final drivers and scoped after-submit disconnects can recover an exact UI reply',()=>{
+  const {job,row,turn,receipt}=candidate();
+  for (const special_driver of ['FILE-DESKTOP-E2E','FLOW-SESSION-E2E']) {
+    assert.deepEqual(pendingDesktopReplyRecovery({...job,special_driver},row),{turn,receipt});
+  }
+  row.status=turn.status='failed';
+  row.error={code:'CDP_CONNECTION_LOST'};
+  assert.deepEqual(pendingDesktopReplyRecovery(job,row),{turn,receipt});
+  row.error={code:'CDP_EVALUATION_ERROR'};
+  assert.equal(pendingDesktopReplyRecovery(job,row),null);
+});
+
+test('a late nonfinal 204 can hold the transition without passing an unsent round',()=>{
+  const {job,row,turn}=candidate();
+  row.turns=[turn];
+  turn.index=1;
+  assert.equal(pendingDesktopReplyRecovery(job,row),null);
+  assert.equal(pendingAcceptedDesktopSettlement(row),true);
+  turn.submission_correlation='ambiguous-http';
+  assert.equal(pendingAcceptedDesktopSettlement(row),false);
 });
 
 test('approval recovery waits for an observed terminal and excludes an unresolved pending request',()=>{
@@ -75,19 +103,19 @@ test('approval recovery waits for an observed terminal and excludes an unresolve
 test('late DOM probe binds the session, latest visible user, exact assistant body and stopped state',()=>{
   const body={innerText:'恢复的正文',getClientRects:()=>[{}],closest:()=>null};
   const user={...body,dataset:{messageId:messageID}};
-  const state={hash:route,workspaceId,user,body,stop:[],approval:[]};
+  const state={hash:route,workspaceId,users:[user],body,stop:[],approval:[]};
   const context={location:{get hash(){return state.hash;}},localStorage:{getItem(){return state.workspaceId;}},
     CSS:{escape:value=>value}, document:{querySelectorAll(selector){
       if (selector==='button[aria-label="停止"]') return state.stop;
       if (selector.includes('[data-permission-request-id]')) return state.approval;
-      if (selector.includes('[data-message-role="user"]')) return [state.user];
+      if (selector.includes('[data-message-role="user"]')) return state.users;
       assert.match(selector,/\[data-message-id="msg_answer"\] \.markdown-content\.prose$/);
       return [state.body];
     }}, args:[route,workspaceId,messageID,assistantId]};
   const probe=()=>runInNewContext('('+readLateDesktopReply.toString()+')(...args)',context);
   assert.equal(probe()?.text,body.innerText);
   for (const [key,value] of Object.entries({hash:route+'_other',workspaceId:'ws_other',
-    user:{...user,dataset:{messageId:'msg_newer'}},body:{...body,closest:()=>({hidden:true})},stop:[body]})) {
+    users:[user,{...user,dataset:{messageId:'msg_newer'}}],body:{...body,closest:()=>({hidden:true})},stop:[body]})) {
     const old=state[key];state[key]=value;
     assert.equal(probe(),null,key);
     state[key]=old;

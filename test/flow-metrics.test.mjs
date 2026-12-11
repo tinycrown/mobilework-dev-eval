@@ -63,11 +63,13 @@ test('missing, misbound and contemporaneous late timestamps do not become durati
     desktop_reply_readback:{status:'confirmed',assistant_id:'msg_other',ended_at:2460}});
   const duplicate = desktopTurn(3);
   const wrongRequest = desktopTurn(4);
+  const conflicting = desktopTurn(5);
   const {cases,byChannel} = summarizeFlowMetrics([{case_id:'SAMPLE',status:'completed',workspaceId,
     workspace_network:[receipt(late,{response_at:undefined}),receipt(mismatch),receipt(duplicate),
-      receipt(duplicate,{request_id:'cdp_duplicate'}),receipt(wrongRequest,{request_id:'cdp_wrong'})],
-    turns:[late,mismatch,duplicate,wrongRequest]}]);
-  const [lateMetrics,mismatchMetrics,duplicateMetrics,wrongRequestMetrics] = cases[0].turns;
+      receipt(duplicate,{request_id:'cdp_duplicate',response_at:3150}),receipt(wrongRequest,{request_id:'cdp_wrong'}),
+      receipt(conflicting),receipt(conflicting,{request_id:'cdp_conflict',operationId:'op_'+'b'.repeat(64)})],
+    turns:[late,mismatch,duplicate,wrongRequest,conflicting]}]);
+  const [lateMetrics,mismatchMetrics,duplicateMetrics,wrongRequestMetrics,conflictingMetrics] = cases[0].turns;
   assert.equal(lateMetrics.stages.submitToAccepted.durationMs,null);
   assert.equal(lateMetrics.stages.submitToAccepted.reason,'response-timestamp-unavailable');
   assert.equal(lateMetrics.stages.submitToFirstVisible.durationMs,null);
@@ -76,9 +78,11 @@ test('missing, misbound and contemporaneous late timestamps do not become durati
   assert.equal(lateMetrics.stages.engineTerminalToDesktopReadback.reason,'terminal-first-observed-with-late-readback');
   assert.equal(mismatchMetrics.stages.submitToFirstVisible.reason,'reversed-timestamps');
   assert.equal(mismatchMetrics.stages.engineTerminalToDesktopReadback.reason,'assistant-id-mismatch');
-  assert.equal(duplicateMetrics.stages.submitToAccepted.status,'missing');
+  assert.equal(duplicateMetrics.stages.submitToAccepted.durationMs,60);
+  assert.equal(duplicateMetrics.ids.requestId,duplicate.submit_request_id);
   assert.equal(wrongRequestMetrics.ids.requestId,null);
-  assert.equal(byChannel.desktop.stages.submitToAccepted.measured,1);
+  assert.equal(conflictingMetrics.stages.submitToAccepted.status,'missing');
+  assert.equal(byChannel.desktop.stages.submitToAccepted.measured,2);
 });
 
 test('local SDK and direct engine use their own timestamps and leave desktop-only stages inapplicable', () => {
@@ -89,9 +93,17 @@ test('local SDK and direct engine use their own timestamps and leave desktop-onl
     turns:[{index:1,status:'completed',sessionId,messageID:'msg_direct',assistant_message_id:'msg_direct_reply',
       submitted_at:1200,submit_channel:'desktop-loopback-engine',engine_terminal_verified_at:1400,
       engine_terminal_verified_assistant_id:'msg_direct_reply',
-      submission_receipt:{status:204,workspaceId,sessionId,messageID:'msg_direct'}}]};
+      engine_user_message_verified_at:1220,
+      submission_receipt:{status:204,workspaceId,sessionId,messageID:'msg_direct',engineMessageObserved:true,
+        operationId,operation_id_source:'response_header'}}]};
+  direct.workspace_network = [receipt(direct.turns[0],{request_id:'irrelevant-cdp-request',operationId:'op_'+'b'.repeat(64)})];
   const {cases,byChannel} = summarizeFlowMetrics([local,direct,{case_id:'NEVER-STARTED',status:'blocked'}]);
   assert.deepEqual(cases.map(c=>c.turns.length),[1,1,0]);
+  const [directTurn] = cases[1].turns;
+  assert.equal(directTurn.ids.operationId,operationId);
+  assert.equal(directTurn.ids.requestId,null);
+  assert.equal(directTurn.stages.submitToAccepted.durationMs,null);
+  assert.equal(directTurn.stages.submitToAccepted.source,'loopback-engine-http-204');
   for (const item of cases.slice(0,2)) {
     const [turn] = item.turns;
     assert.equal(turn.stages.submitToAccepted.reason,'response-timestamp-unavailable');
@@ -101,6 +113,51 @@ test('local SDK and direct engine use their own timestamps and leave desktop-onl
     assert.equal(turn.cdp.observedReadTimeouts,null);
     assert.equal(byChannel[turn.channel].stages.submitToAccepted.p50Ms,null);
   }
+});
+
+test('direct operation evidence requires the original scope, persisted user and authoritative header', () => {
+  const submission = {status:204,workspaceId,sessionId,messageID:'msg_direct',operationId,
+    operation_id_source:'response_header',engineMessageObserved:true};
+  const turn = {status:'completed',sessionId,messageID:'msg_direct',submit_channel:'desktop-loopback-engine',
+    submitted_at:1200,engine_user_message_verified_at:1250,submission_receipt:submission};
+  const candidates = [
+    {submission_receipt:{...submission,workspaceId:'ws_foreign'}},
+    {submission_receipt:{...submission,sessionId:'ses_foreign'}},
+    {submission_receipt:{...submission,messageID:'msg_foreign'}},
+    {submission_receipt:{...submission,status:200}},
+    {submission_receipt:{...submission,engineMessageObserved:false}},
+    {submission_receipt:{...submission,operation_id_source:'request_header'}},
+    {submission_receipt:{...submission,operationId:'legacy'}},
+    {engine_user_message_verified_at:undefined},
+    {engine_user_message_verified_at:1199},
+    {submission_correlation:'ambiguous-http'},
+    {submission_receipt_mismatch:true},
+    {desktop_submit_state:'not-submitted'},
+  ];
+  const {cases} = summarizeFlowMetrics([{case_id:'DIRECT',workspaceId,
+    turns:candidates.map(change=>({...turn,...change}))},
+    {case_id:'UNSCOPED',turns:[{...turn,submission_receipt:{...submission,workspaceId:undefined}}]}]);
+  for (const result of cases.flatMap(item=>item.turns)) {
+    assert.equal(result.ids.operationId,null);
+    assert.equal(result.ids.requestId,null);
+    assert.equal(result.stages.submitToAccepted.durationMs,null);
+  }
+  const [foreign] = cases[0].turns;
+  assert.equal(foreign.stages.submitToAccepted.reason,'unique-prompt-204-unavailable');
+  assert.equal(cases[0].turns[4].stages.submitToAccepted.reason,'response-timestamp-unavailable');
+});
+
+test('reports the observed deferral of the desktop user message separately from CDP read timeouts', () => {
+  const {cases} = summarizeFlowMetrics([{case_id:'SAMPLE',workspaceId,turns:[
+    desktopTurn(1,{desktop_confirmation_deferred_at:1200}),
+    desktopTurn(2,{desktop_confirmation_deferred_at:1999}),
+    desktopTurn(3,{submit_channel:'desktop-loopback-engine',desktop_confirmation_deferred_at:3300}),
+  ]}]);
+  const [deferred,reversed,direct] = cases[0].turns;
+  assert.equal(deferred.cdp.userConfirmationDeferredAfterMs,200);
+  assert.equal(deferred.cdp.observedReadTimeouts,0);
+  assert.equal(reversed.cdp.userConfirmationDeferredAfterMs,undefined);
+  assert.equal(direct.cdp.userConfirmationDeferredAfterMs,undefined);
 });
 
 test('per-turn usage keeps exact tool IDs and raw token counters without estimating a cache ratio', () => {

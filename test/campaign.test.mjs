@@ -74,6 +74,25 @@ test('a transient initial connection error blocks one case and keeps the batch l
   await release();
 });
 
+test('flow error limit stops before the next case and ignores verification-only issues',async t=>{
+  const config=await fixture(t,['SES-02','SES-01','FIL-01','FIL-02']);
+  const attempted=[];
+  const result=await runCampaign(config,{maxFlowErrors:2,log:()=>{},connect:async()=>({
+    run:async job=>{
+      attempted.push(job.case_id);
+      if(job.case_id==='SES-01')throw Error('发送失败');
+      if(job.case_id==='FIL-01')throw Object.assign(Error('终态超时'),{name:'TimeoutError'});
+    },
+  })});
+  assert.deepEqual(attempted,['SES-02','SES-01','FIL-01']);
+  assert.deepEqual(result.rows.map(row=>row.status),['completed','failed','timeout','cancelled']);
+  assert.equal(result.rows[0].grading.business,'unverified');
+  assert.equal(result.rows[3].started_at,undefined);
+  assert.equal(result.state.status,'stopped');
+  assert.deepEqual(result.state.flowErrorStop.errors,[{caseId:'SES-01',status:'failed'},{caseId:'FIL-01',status:'timeout'}]);
+  assert.equal(result.exitCode,2);
+});
+
 test('transport loss after observed engine termination can reconnect the next case',async t=>{
   const cfg=await fixture(t,['SES-02','SES-01','FIL-01']);
   const connectionBinding=['target','origin','server','fixture-account','fixture-login',1];
@@ -252,6 +271,71 @@ test('an exactly accepted final turn can settle late before the next desktop cas
   assert.equal(original.flow_recovery.original_case.error.code,'DESKTOP_REPLY_READBACK_TIMEOUT');
   assert.equal(original.ended_at,original.flow_recovery.confirmed_at);
   assert.ok(original.ended_at>=original.flow_recovery.original_case.ended_at);
+});
+
+test('a stopped original transcript releases the next case while missing desktop prose stays unverified',async t=>{
+  const cfg=await fixture(t,['SES-02','SES-01']);
+  const trace=[];
+  const result=await runCampaign(cfg,{log:()=>{},lateRecoveryTimeoutMs:1000,connect:async()=>({
+    close(){},
+    async reconcileTransition(job,row){
+      trace.push('check '+job.case_id);
+      const turn=row.turns.at(-1);
+      const at=Date.now();
+      Object.assign(turn,{status:'completed',desktop_submit_state:'settled',text:'BOX-281',ended_at:at,
+        desktop_settlement_readback:{at,renderer_confirmed:true,finish:'stop',engine_error:false}});
+      row.flow_recovery={status:'completed',turnIndex:turn.index,confirmed_at:at,evidence:{renderer_reply_confirmed:false}};
+      return true;
+    },
+    async run(job,row){
+      trace.push(job.case_id);
+      if(job.case_id==='SES-02')timeOutAcceptedFinalTurn(job,row);
+    },
+  })});
+  assert.deepEqual(trace,['SES-02','check SES-02','SES-01']);
+  assert.equal(result.exitCode,0);
+  const original=result.rows[0];
+  assert.equal(original.status,'completed');
+  assert.equal(original.flow_recovery.original_case.status,'timeout');
+  assert.equal(original.turns.at(-1).visible_text,undefined);
+  assert.equal(original.turns.at(-1).desktop_reply_readback.status,'timeout');
+  assert.notEqual(original.grading.evidence,'complete');
+});
+
+test('a delayed first-round receipt holds the next workspace until original settlement without passing the unsent follow-up',async t=>{
+  const cfg=await fixture(t,['SES-02','SES-01']);
+  const trace=[];
+  let checks=0;
+  const result=await runCampaign(cfg,{log:()=>{},lateRecoveryTimeoutMs:1000,lateRecoveryPollMs:1,connect:async()=>({
+    close(){},
+    async run(job,row) {
+      trace.push(job.case_id);
+      if (job.case_id!=='SES-02') return;
+      assert.equal(job.prompts.length,2);
+      row.workspaceId='ws_original';
+      row.turns=[{index:1,status:'running',sessionId:'ses_original',messageID:'msg_original',
+        submitted_at:Date.now()-20,desktop_submit_state:'attempted'}];
+      throw Object.assign(Error('等待原用户消息超时'),{name:'TimeoutError'});
+    },
+    async reconcileTransition(job,row) {
+      trace.push('check '+job.case_id);
+      const [turn]=row.turns;
+      if (++checks===1) {
+        row.workspace_network=[{workspaceId:row.workspaceId,sessionId:turn.sessionId,messageID:turn.messageID,
+          request_id:'original-post',method:'POST',http_status:204,path:'/workspace/ws_original/mobilecoder/session/ses_original/prompt_async',
+          started_at:turn.submitted_at+1,response_at:Date.now()}];
+        return false;
+      }
+      if (checks===2) return false;
+      turn.desktop_submit_state='settled';
+      return true;
+    },
+  })});
+  assert.deepEqual(trace,['SES-02','check SES-02','check SES-02','check SES-02','SES-01']);
+  assert.equal(result.rows[0].turns.length,1);
+  assert.equal(result.rows[0].status,'timeout');
+  assert.equal(result.rows[0].desktop_transition_guard.status,'resolved');
+  assert.equal(result.rows[1].status,'completed');
 });
 
 test('late settlement budget expires once or stops on cancellation without running the next desktop case',async t=>{

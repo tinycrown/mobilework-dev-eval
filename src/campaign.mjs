@@ -11,7 +11,9 @@ import { errorDetail, saveJson } from './storage.mjs';
 import { writeReport } from './report.mjs';
 import { passesStrictCase } from './grade.mjs';
 import { runSpecialCase } from './special-cases.mjs';
-import { desktopTransitionGuard, pendingDesktopNavigation, pendingDesktopReplyRecovery, reconcileCapturedPromptReceipts } from './dev-observation.mjs';
+import { desktopFileRecoveryDrivers, desktopTransitionGuard, pendingAcceptedDesktopSettlement, pendingDesktopNavigation, pendingDesktopReplyRecovery, reconcileCapturedPromptReceipts } from './dev-observation.mjs';
+
+const flowErrorStatuses = new Set(['failed','timeout','blocked','precondition-unmet']);
 
 const usesDesktop = job => !job.special_driver || job.transport === 'desktop' ||
   (job.transport == null && !['BND-SES-03','BND-OPS-02','MEM-01','MEM-03','MOD-07'].includes(job.case_id));
@@ -36,13 +38,28 @@ async function grade(job,row) {
 }
 
 function desktopFlowConfirmed(job,row) {
-  return !job.special_driver && job.prompts.length>0 && row.turns.length===job.prompts.length &&
-    row.turns.every(turn=>turn.status==='completed' && turn.desktop_reply_readback?.status==='confirmed') &&
+  const final=row.turns.at(-1);
+  if(job.special_driver==='INT-01'){
+    return row.turns.length===1 && final?.status==='completed' && final.submit_channel==='desktop-loopback-engine' &&
+      Number.isFinite(final.engine_user_message_verified_at) && Number.isFinite(final.engine_terminal_verified_at) &&
+      !pendingDesktopNavigation(row);
+  }
+  const canSettleWithoutProse=!job.special_driver && !job.scenario_id &&
+    row.flow_recovery?.status==='completed' && row.flow_recovery.turnIndex===final?.index &&
+    final?.desktop_settlement_readback?.renderer_confirmed===true &&
+    final.desktop_settlement_readback.finish==='stop' && !final.desktop_settlement_readback.engine_error;
+  return (!job.special_driver || job.special_driver==='INT-05' || desktopFileRecoveryDrivers.has(job.special_driver)) &&
+    job.prompts.length>0 && row.turns.length===job.prompts.length &&
+    row.turns.every(turn=>turn.status==='completed' && (turn.desktop_reply_readback?.status==='confirmed' ||
+      (turn===final && canSettleWithoutProse))) &&
     !pendingDesktopNavigation(row);
 }
 
 export async function runCampaign(config, {mode='run', signal=new AbortController().signal, log=console.log,
-  connect, baseline, strict=false, lateRecoveryTimeoutMs=180_000, lateRecoveryPollMs=2_000}={}) {
+  connect, baseline, strict=false, maxFlowErrors, lateRecoveryTimeoutMs=180_000, lateRecoveryPollMs=2_000}={}) {
+  if (maxFlowErrors !== undefined && (!Number.isSafeInteger(maxFlowErrors) || maxFlowErrors < 1)) {
+    throw Error('流程错误上限须为正整数');
+  }
   await mkdir(config.outputDir,{recursive:true});
   const stamp = new Date().toISOString().replace(/[:.]/g,'-');
   const runDir = await mkdtemp(path.join(config.outputDir,stamp+'-'));
@@ -150,13 +167,29 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
           if (!await desktop?.reconcileTransition?.(job,row,{signal:scope,save})) return;
           signal.throwIfAborted();
           row.desktop_transition_guard={...row.desktop_transition_guard,status:'resolved',confirmed_at:Date.now()};
-          if (row.status==='timeout' && row.flow_recovery?.status==='completed' &&
-              desktopFlowConfirmed(job,row)) {
-            row.flow_recovery.original_case={status:row.status,ended_at:row.ended_at,error:row.error,reason:row.reason};
-            row.status='completed';
-            row.ended_at=row.flow_recovery.confirmed_at??Date.now();
-            delete row.error;
-            delete row.reason;
+          if (row.flow_recovery?.status==='completed' && desktopFlowConfirmed(job,row)) {
+            const applicable=desktopFileRecoveryDrivers.has(job.special_driver);
+            let verified=true;
+            if (applicable) {
+              try {
+                const { completeRecoveredFileDesktop } = await import('./recovery-file-desktop.mjs');
+                verified=await completeRecoveredFileDesktop(job,row);
+              } catch(error) {
+                verified=false;
+                row.flow_recovery.driver_error=errorDetail(error);
+              }
+            }
+            if (verified) {
+              row.flow_recovery.original_case={status:row.status,ended_at:row.ended_at,error:row.error,reason:row.reason};
+              row.status='completed';
+              row.ended_at=row.flow_recovery.confirmed_at??Date.now();
+              delete row.error;
+              delete row.reason;
+              if (job.special_driver==='FLOW-SESSION-E2E') {
+                const { updateDesktopEvidenceChecks } = await import('./full-chain.mjs');
+                await updateDesktopEvidenceChecks(job,row);
+              }
+            }
           }
           await grade(job,row);
           await save();
@@ -177,15 +210,16 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
       async function checkDesktopBeforeTransition({reconnect=true}={}) {
         if (!pendingDesktop) return;
         const { job, row }=pendingDesktop;
-        if (!pendingDesktopReplyRecovery(job,row)) {
+        const pendingAccepted=()=>pendingDesktopReplyRecovery(job,row) || pendingAcceptedDesktopSettlement(row);
+        if (!pendingAccepted()) {
           await recheckDesktop(AbortSignal.any([signal,AbortSignal.timeout(reconnect?6000:4000)]),{reconnect});
-          if (!pendingDesktop || !pendingDesktopReplyRecovery(job,row)) return;
+          if (!pendingDesktop || !pendingAccepted()) return;
         }
         if (pendingDesktop.lateRecoveryAttempted || permanentDesktopError || lateRecoveryTimeoutMs<=0) return;
         pendingDesktop.lateRecoveryAttempted=true;
         const deadline=AbortSignal.timeout(lateRecoveryTimeoutMs);
         const recovery=AbortSignal.any([signal,deadline]);
-        log('['+job.case_id+'] 已受理的尾轮超时，正在核对原请求的引擎和桌面终态');
+        log('['+job.case_id+'] 已受理的原轮观测中断，正在只读核对原请求');
         while (!recovery.aborted) {
           await recheckDesktop(AbortSignal.any([recovery,AbortSignal.timeout(6000)]));
           signal.throwIfAborted();
@@ -200,10 +234,28 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
         for(const [i,job] of jobs.entries()) {
           signal.throwIfAborted();
           const row=rows[i];
-          if (job.blockedReason) { log('['+job.case_id+'] 受阻：'+job.blockedReason); continue; }
-          if (state.desktopTransitionGuard && usesDesktop(job)) {
+          if (state.desktopTransitionGuard && (maxFlowErrors !== undefined || (!job.blockedReason && usesDesktop(job)))) {
             await checkDesktopBeforeTransition();
           }
+          if (maxFlowErrors !== undefined) {
+            const errors=rows.slice(0,i).filter(item=>flowErrorStatuses.has(item.status));
+            if (errors.length>=maxFlowErrors) {
+              const message='已达到流程错误上限 '+maxFlowErrors+'，后续用例停止启动';
+              const cancellable = rows.slice(i).filter(next => !next.blockedReason);
+              state.flowErrorStop={limit:maxFlowErrors,errors:errors.map(item=>({caseId:item.case_id,status:item.status})),
+                cancelledBeforeStart:cancellable.length};
+              for (const [index,next] of rows.slice(i).entries()) {
+                if (next.blockedReason) continue;
+                next.status='cancelled';
+                next.reason=message;
+                await grade(jobs[i+index],next);
+                await saveJson(jobs[i+index].result_path,next);
+              }
+              log(message);
+              break;
+            }
+          }
+          if (job.blockedReason) { log('['+job.case_id+'] 受阻：'+job.blockedReason); continue; }
           if (state.desktopTransitionGuard && usesDesktop(job)) {
             const {blockingCaseId,reason}=state.desktopTransitionGuard;
             row.status='blocked';
@@ -217,6 +269,10 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
             continue;
           }
           row.status='running'; row.started_at=Date.now();
+          if (usesDesktop(job) && typeof collector.snapshotHealth === 'function') {
+            const snap = collector.snapshotHealth();
+            if (snap.totalRequests > 0 || snap.openWorkspaceSSE > 0) row.env_load_at_start = snap;
+          }
           collector.setCase(job.case_id);
           const save=async () => {
             enrichTurns(job,row);
@@ -250,7 +306,12 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
             row.status=signal.aborted?'cancelled':timeout.aborted?'timeout':
               error.status==='precondition-unmet'?'precondition-unmet':
                 error.blocked||error.status==='blocked'?'blocked':error.name==='TimeoutError'?'timeout':'failed';
-            row.error=errorDetail(error);row.reason=row.error.message;
+            row.error=errorDetail(error);
+            if (timeout.aborted && !signal.aborted && /The operation was aborted due to timeout/i.test(row.error.message ?? '')) {
+              const activeStage = (row.desktop_stages ?? []).findLast?.(s => s.status === 'timeout' || s.status === 'running')?.name;
+              row.error.message = '用例达到 ' + job.timeout_s + 's 时限超时' + (activeStage ? '（阶段：' + activeStage + '）' : '');
+            }
+            row.reason=row.error.message;
             const turn=row.turns.at(-1);
             if(turn?.status==='running'){turn.status=row.status;turn.ended_at=Date.now();turn.reason=row.reason;}
           } finally {
@@ -278,9 +339,12 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
           log('['+job.case_id+'] '+row.status+' / '+row.grading.business+' / '+row.grading.evidence);
         }
         signal.throwIfAborted();
-        if (pendingDesktop) await checkDesktopBeforeTransition({reconnect:false});
-        state.status=state.desktopTransitionGuard || rows.every(r=>['blocked','precondition-unmet'].includes(r.status))
-          ? 'blocked' : 'completed';
+        if (pendingDesktop && pendingDesktopReplyRecovery(pendingDesktop.job, pendingDesktop.row)) {
+          await checkDesktopBeforeTransition();
+        }
+        state.status=state.flowErrorStop ? 'stopped' :
+          state.desktopTransitionGuard || rows.every(r=>['blocked','precondition-unmet'].includes(r.status))
+            ? 'blocked' : 'completed';
         if (state.status==='blocked' && !state.desktopTransitionGuard && (permanentDesktopError || lastConnectError)) {
           state.error=errorDetail(permanentDesktopError ?? lastConnectError);
         }

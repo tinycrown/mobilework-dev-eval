@@ -58,7 +58,7 @@ function headers(value) {
     if (safeId(fields.get(key))) ids[name] = fields.get(key);
   }
   const w3c = /^\w{2}-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/i.exec(fields.get("traceparent") ?? "");
-  if (w3c) ids.traceId = w3c[1];
+  if (w3c) ids.traceId = w3c[1].toLowerCase();
   return ids;
 }
 
@@ -69,7 +69,7 @@ function backendIds(source, row) {
     if (safeId(row.s)) ids.sessionId = row.s;
     if (safeId(row.r)) ids.messageId = row.r;
     const tp = /^[0-9a-f]{2}-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/i.exec(row.tp ?? "");
-    if (tp) Object.assign(ids, { traceId: tp[1], spanId: tp[2] });
+    if (tp) Object.assign(ids, { traceId: tp[1].toLowerCase(), spanId: tp[2].toLowerCase() });
   }
   return ids;
 }
@@ -164,6 +164,50 @@ export function createCollector(runDir, { logFiles = [], productTraceFiles = [] 
   let active = null, sequence = 0, pending = [], closed = false;
   const stats = { started: iso(), events: {}, cases: {}, observedErrors: 0, pendingDropped: 0,
     unmatched: 0, ambiguous: 0, observerErrors: 0, writeErrors: 0, openRequestsAtClose: 0, backend: [] };
+  const openWorkspaceSse = new Set();
+  const routeLatencies = new Map();
+  const health = { totalRequests: 0, optionsRequests: 0, maxConcurrentWorkspaceSSE: 0,
+    http409Count: 0, errAbortedCount: 0, errInsufficientResourcesCount: 0, mwErrorCodes: {} };
+  function recordRouteLatency(method, route, elapsedMs) {
+    if (!Number.isFinite(elapsedMs) || elapsedMs < 0) return;
+    const key = method + " " + route;
+    let list = routeLatencies.get(key);
+    if (!list) { list = []; routeLatencies.set(key, list); }
+    if (list.length < 500) list.push(elapsedMs);
+  }
+  function percentile(sorted, fraction) {
+    return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * fraction) - 1))] ?? null;
+  }
+  function buildNetworkHealth() {
+    const slowestRoutes = [...routeLatencies.entries()].map(([route, samples]) => {
+      const sorted = [...samples].sort((a, b) => a - b);
+      return { route, count: sorted.length, p50Ms: percentile(sorted, 0.5),
+        p95Ms: percentile(sorted, 0.95), maxMs: sorted[sorted.length - 1] ?? null };
+    }).sort((a, b) => (b.p50Ms ?? 0) - (a.p50Ms ?? 0)).slice(0, 10);
+    return {
+      totalRequests: health.totalRequests,
+      optionsRequests: health.optionsRequests,
+      optionsRatioPct: health.totalRequests ? Number((health.optionsRequests / health.totalRequests * 100).toFixed(1)) : 0,
+      currentOpenWorkspaceSSE: openWorkspaceSse.size,
+      maxConcurrentWorkspaceSSE: health.maxConcurrentWorkspaceSSE,
+      http409Count: health.http409Count,
+      errAbortedCount: health.errAbortedCount,
+      errInsufficientResourcesCount: health.errInsufficientResourcesCount,
+      mwErrorCodes: { ...health.mwErrorCodes },
+      slowestRoutes,
+    };
+  }
+  function snapshotHealth() {
+    return {
+      openWorkspaceSSE: openWorkspaceSse.size,
+      openRequests: requests.size,
+      totalRequests: health.totalRequests,
+      optionsRequests: health.optionsRequests,
+      http409Count: health.http409Count,
+      errAbortedCount: health.errAbortedCount,
+      errInsufficientResourcesCount: health.errInsufficientResourcesCount,
+    };
+  }
   function write(file, item) {
     try {
       if (!fds.has(file)) fds.set(file, openSync(path.join(runDir, file), "a", 0o600));
@@ -280,11 +324,22 @@ export function createCollector(runDir, { logFiles = [], productTraceFiles = [] 
           workspaceService:['ready','waiting','unobserved'].includes(p.workspaceService) ? p.workspaceService : undefined });
       } else if (method === "Network.requestWillBeSent") {
         const r = p.request, rm = routeMeta(r.url); if (!rm) return;
+        health.totalRequests++;
+        if (r.method === "OPTIONS") {
+          health.optionsRequests++;
+          return;
+        }
         const prior = requests.get(p.requestId);
         if (prior && p.redirectResponse) handle({ ...prior, kind: "redirect", httpStatus: safeNumber(p.redirectResponse.status), observedAt });
         const ids = { ...rm.ids, ...headers(r.headers) };
         const meta = { route: rm.route, ids, cdpRequestId: safeId(p.requestId),
-          method: safeName(r.method), startTick: safeNumber(p.timestamp), observedAt };
+          method: safeName(r.method), startTick: safeNumber(p.timestamp), observedAt, startedMs: Date.now() };
+        if (rm.route === "/workspace/:id/mobilecoder/event") {
+          openWorkspaceSse.add(p.requestId);
+          if (openWorkspaceSse.size > health.maxConcurrentWorkspaceSSE) {
+            health.maxConcurrentWorkspaceSSE = openWorkspaceSse.size;
+          }
+        }
         if (rm.ids.permissionId && rm.route.endsWith("/reply") && r.method === "POST" &&
             typeof r.postData === "string" && r.postData.length < 2048) {
           try {
@@ -293,22 +348,40 @@ export function createCollector(runDir, { logFiles = [], productTraceFiles = [] 
           } catch { /* Only record standard, structured decisions. */ }
         }
         if (active || match(ids, true)) {
+          if (requests.size >= 4000) {
+            const cutoff = Date.now() - 15 * 60_000;
+            for (const [reqId, entry] of requests) {
+              if (entry.route !== "/workspace/:id/mobilecoder/event" && entry.startedMs < cutoff) {
+                requests.delete(reqId);
+              }
+            }
+          }
           if (requests.size >= 4000) { requests.delete(requests.keys().next().value); stats.pendingDropped++; }
           requests.set(p.requestId, meta);
-          handle({ ...meta, kind: "request", observedAt });
+          const { startedMs: _ignored, ...eventMeta } = meta;
+          handle({ ...eventMeta, kind: "request", observedAt });
         }
       } else if (["Network.responseReceived", "Network.loadingFailed", "Network.loadingFinished"].includes(method)) {
+        if (method !== "Network.responseReceived") openWorkspaceSse.delete(p.requestId);
         const meta = requests.get(p.requestId); if (!meta) return;
+        const { startedMs: _ignored, ...eventMeta } = meta;
         const elapsedMs = Number.isFinite(p.timestamp) && Number.isFinite(meta.startTick)
           ? Math.round((p.timestamp - meta.startTick) * 1000) : undefined;
         if (method === "Network.responseReceived") {
           Object.assign(meta.ids, headers(p.response.headers));
           meta.httpStatus = safeNumber(p.response.status);
-          handle({ ...meta, kind: "response", elapsedMs, observedAt });
+          if (meta.httpStatus === 409) health.http409Count++;
+          recordRouteLatency(meta.method ?? "GET", meta.route, elapsedMs);
+          handle({ ...eventMeta, httpStatus: meta.httpStatus, kind: "response", elapsedMs, observedAt });
         } else {
           requests.delete(p.requestId);
-          handle({ ...meta, kind: method === "Network.loadingFailed" ? "request-failed" : "request-finished",
-            elapsedMs, bytes: safeNumber(p.encodedDataLength), codes: diagnostics([p.errorText]).codes,
+          const codes = diagnostics([p.errorText]).codes;
+          if (method === "Network.loadingFailed") {
+            if (codes.includes("ERR_ABORTED")) health.errAbortedCount++;
+            if (codes.includes("ERR_INSUFFICIENT_RESOURCES")) health.errInsufficientResourcesCount++;
+          }
+          handle({ ...eventMeta, kind: method === "Network.loadingFailed" ? "request-failed" : "request-finished",
+            elapsedMs, bytes: safeNumber(p.encodedDataLength), codes,
             canceled: p.canceled === true || undefined, blockedReason: safeName(p.blockedReason), observedAt });
         }
       } else if (["Network.eventSourceMessageReceived","Network.webSocketFrameReceived","Network.webSocketFrameSent"].includes(method)) {
@@ -319,6 +392,10 @@ export function createCollector(runDir, { logFiles = [], productTraceFiles = [] 
         if (!["error", "warning", "warn", "assert"].includes(level)) return;
         const details = diagnostics([e.text, e.exception?.description, ...(p.args ?? []).map(a => a.value ?? a.description)],
           (e.stackTrace ?? p.stackTrace)?.callFrames ?? []);
+        for (const code of details.codes) {
+          if (code === "ERR_INSUFFICIENT_RESOURCES") health.errInsufficientResourcesCount++;
+          if (/^MW\d+/.test(code)) health.mwErrorCodes[code] = (health.mwErrorCodes[code] ?? 0) + 1;
+        }
         write("events.ndjson", { kind: method === "Runtime.exceptionThrown" ? "renderer-exception" : "renderer-console",
           level, ...details, caseId: active, attribution: "renderer-window" });
       } else if (["Inspector.detached", "Inspector.targetCrashed", "Page.frameDetached", "Page.domContentEventFired",
@@ -356,11 +433,19 @@ export function createCollector(runDir, { logFiles = [], productTraceFiles = [] 
         fd = openSync(file, "r");
         const st = fstatSync(fd);
         if (!st.isFile()) { src.problem = "not-a-file"; continue; }
+        let readStart = cursor.offset ?? 0;
+        let readPartial = cursor.partial;
         if (!cursor.missing && (st.dev !== cursor.dev || st.ino !== cursor.inode || st.size < cursor.offset)) {
-          src.problem = "source-rotated-or-truncated"; continue;
+          if (productRegistries.has(path.resolve(file)) && st.size < cursor.offset) {
+            src.truncatedReset = true;
+            readStart = 0;
+            readPartial = false;
+          } else {
+            src.problem = "source-rotated-or-truncated"; continue;
+          }
         }
         const end = st.size;
-        const truncated = await readAddedLines(fd, cursor.offset ?? 0, end, cursor.partial, line => {
+        const truncated = await readAddedLines(fd, readStart, end, readPartial, line => {
           src.scanned++;
           let row; try { row = JSON.parse(line); } catch { src.invalid++; return; }
           const ids = backendIds(src.source, row);
@@ -372,6 +457,9 @@ export function createCollector(runDir, { logFiles = [], productTraceFiles = [] 
           const sourceTime = row?.at ?? row?.ts ?? row?.timestamp;
           const when = typeof sourceTime === "number" ? safeNumber(sourceTime) :
             typeof sourceTime === "string" && /^\d{4}-\d\d-\d\dT[0-9:.+Z-]{8,32}$/.test(sourceTime) ? sourceTime : undefined;
+          const whenMs = typeof when === "number" ? when : (typeof when === "string" ? safeNumber(Date.parse(when)) : undefined);
+          const traceId = typeof ids.traceId === "string" ? ids.traceId.toLowerCase() : "";
+          const spanId = typeof ids.spanId === "string" ? ids.spanId.toLowerCase() : "";
           const item = { kind: "backend", caseId, source: src.source, sourceIndex:index, ids, sourceTime: when,
             event: safeName(row.event ?? row.name) ??
               (src.source === "model-trace-registry.ndjson" ? "model.trace" :
@@ -384,12 +472,12 @@ export function createCollector(runDir, { logFiles = [], productTraceFiles = [] 
           const seq = write("backend.ndjson", item);
           if (seq && productRegistries.has(path.resolve(file)) &&
             (src.source === "engine-trace-registry.ndjson" || src.source === "model-trace-registry.ndjson") &&
-            ids.sessionId && ids.messageId && /^[0-9a-f]{32}$/.test(ids.traceId ?? "") &&
-            ids.traceId !== "0".repeat(32) && /^[0-9a-f]{16}$/.test(ids.spanId ?? "") &&
-            ids.spanId !== "0".repeat(16) && Number.isFinite(when)) {
+            ids.sessionId && ids.messageId && /^[0-9a-f]{32}$/.test(traceId) &&
+            traceId !== "0".repeat(32) && /^[0-9a-f]{16}$/.test(spanId) &&
+            spanId !== "0".repeat(16) && Number.isFinite(whenMs)) {
             const key = caseId + "/" + ids.sessionId + "/" + ids.messageId;
             if (!turnTraceRecords.has(key)) turnTraceRecords.set(key, []);
-            turnTraceRecords.get(key).push({ seq, source: src.source, ids, sourceTime: when });
+            turnTraceRecords.get(key).push({ seq, source: src.source, ids: { ...ids, traceId, spanId }, sourceTime: whenMs });
           }
         });
         Object.assign(src, truncated);
@@ -397,27 +485,29 @@ export function createCollector(runDir, { logFiles = [], productTraceFiles = [] 
       finally { if (fd !== undefined) closeSync(fd); }
     }
     stats.ended = iso();
+    stats.networkHealth = buildNetworkHealth();
     for (const fd of fds.values()) closeSync(fd);
     stats.traceIndexes = traceIndex.finish(stats);
     writeFileSync(path.join(runDir, "capture-stats.json"), JSON.stringify(stats, null, 2), { mode: 0o600 });
-    pending = []; requests.clear(); owners.clear(); known.clear();
+    pending = []; requests.clear(); owners.clear(); known.clear(); openWorkspaceSse.clear(); routeLatencies.clear();
     return stats;
   }
 
   function reconcileDesktopTraces(job, row) {
     if (!closed || (job.special_driver && job.case_id!=="FLOW-SESSION-E2E") ||
         job.case_id !== row.case_id || !job.run_id || job.run_id !== row.run_id ||
-        row.status !== "completed" || !row.turns.every(turn => turn.status === "completed")) return 0;
+        !Array.isArray(row.turns) || !row.turns.length) return 0;
     let matched = 0;
     for (const turn of row.turns) {
-      if (turn.trace_evidence || turn.submission_correlation==="ambiguous-http" ||
+      if (turn.status !== "completed" || turn.trace_evidence || turn.submission_correlation==="ambiguous-http" ||
           (!turn.engine_user_message_observed_at && !turn.assistant_message_id)) continue;
       const receipt=findAcceptedPromptRequest(row.workspace_network ?? turn.network ?? [],row.workspaceId,turn);
       if (!receipt) continue;
       const operationId=receipt.operation_id_source==="response_header" && validOperationId(receipt.operationId)
         ? receipt.operationId : null;
-      if (!Number.isFinite(row.started_at) || !Number.isFinite(turn.ended_at) || !Number.isFinite(row.ended_at) ||
-          receipt.started_at < row.started_at || turn.ended_at > row.ended_at || receipt.started_at >= turn.ended_at) continue;
+      if (!Number.isFinite(row.started_at) || !Number.isFinite(turn.ended_at) ||
+          (Number.isFinite(row.ended_at) && turn.ended_at > row.ended_at) ||
+          receipt.started_at < row.started_at || receipt.started_at >= turn.ended_at) continue;
       const key = row.case_id + "/" + turn.sessionId + "/" + turn.messageID;
       const records = (turnTraceRecords.get(key) ?? []).filter(({ids, sourceTime}) =>
         sourceTime >= receipt.started_at && sourceTime <= turn.ended_at &&
@@ -454,5 +544,5 @@ export function createCollector(runDir, { logFiles = [], productTraceFiles = [] 
   }
 
   write("events.ndjson", { kind: "capture-start" });
-  return { onEvent, noteRow, setCase, close, reconcileDesktopTraces };
+  return { onEvent, noteRow, setCase, close, reconcileDesktopTraces, snapshotHealth };
 }

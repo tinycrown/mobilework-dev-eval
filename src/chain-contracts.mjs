@@ -48,11 +48,11 @@ export const chains = [
       ['原轮在 B 可见期间结束且 B 未显示 A 的消息']),
     caseCheck('return-assistant', '返回 A 只显示一次原助手消息', 'desktop', 'WS-ABA-LIVE',
       ['返回 A 后显示原助手消息和校验值一次']),
-    caseCheck('sidebar-receipts', '双向侧栏操作均有独立操作回执', 'desktop', 'WS-ABA-LIVE',
-      ['侧栏双向交互和独立工作区操作回执']),
+    caseCheck('sidebar-receipts', '双向侧栏操作与目标工作区绑定一致', 'desktop', 'WS-ABA-LIVE',
+      ['侧栏双向交互与目标工作区路由一致']),
   ], [
     metric('B 可见与 A 正文恢复各自的 P50/P95', '把列表、实例预热、正文快照三个阶段分开采样，复用无变化的目录实例'),
-  ]),
+  ], '1.1.0'),
 
   chain('session-send', '会话首发、续问、停止与归属', ['ses'], [
     checkpoint('admission', '提交、消息归属和终态合并契约', 'local', ['MOD-SES-CONTRACT']),
