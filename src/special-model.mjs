@@ -1,11 +1,8 @@
 import path from 'node:path';
 import { realpath, readFile } from 'node:fs/promises';
-import { execFile } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { promisify } from 'node:util';
-import { inspectProduct, windowsTcpListenerPids } from './product.mjs';
-
-const exec = promisify(execFile);
+import { inspectProduct } from './product.mjs';
+import { isElectronExecutable, lookupProcessExecutable, lookupTcpListenerPids } from './platform-process.mjs';
 const blocked = (message,code,cause) => Object.assign(Error(message,{cause}),{code,blocked:true});
 const starting = (message,code,cause) => Object.assign(blocked(message,code,cause),{starting:true});
 
@@ -20,29 +17,22 @@ async function probeModelProxy(config,signal,product) {
     if (!Number.isInteger(port) || port<1 || port>65535) {
       throw starting('模型代理端口尚未发布','MODEL_PROXY_PORT_UNAVAILABLE');
     }
-    if (process.platform === 'win32') {
-      const owners = await windowsTcpListenerPids(port,signal,['127.0.0.1']);
-      if (owners.length!==1) throw starting('本机模型代理端口 '+port+' 未发布唯一监听进程','MODEL_PROXY_LISTENER_UNAVAILABLE');
-      const [pid]=owners;
-      const command = [
-        "$ErrorActionPreference='Stop'",
-        "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)",
-        "(Get-Process -Id " + pid + ").Path",
-      ].join('\n');
-      let stdout;
-      try {
-        ({stdout} = await exec('powershell.exe',['-NoProfile','-NonInteractive','-Command',command],{windowsHide:true,timeout:8000,signal}));
-      } catch (error) {
-        signal.throwIfAborted();
-        throw starting('本机模型代理端口 '+port+' 进程信息暂不可读','MODEL_PROXY_LISTENER_UNAVAILABLE',error);
-      }
-      if (!stdout.trim()) throw starting('本机模型代理端口 '+port+' 未发布唯一监听进程','MODEL_PROXY_LISTENER_UNAVAILABLE');
-      const exe = await realpath(stdout.trim());
-      const rel = path.relative(await realpath(config.clientRoot),exe);
-      if (!rel || path.isAbsolute(rel) || rel.split(path.sep)[0]==='..' || path.basename(exe).toLowerCase()!=='electron.exe' ||
-          (product.desktopRuntime && pid!==product.desktopRuntime.pid)) {
-        throw blocked('模型代理的监听进程与当前测试窗口不匹配','MODEL_PROXY_OWNER_MISMATCH');
-      }
+    const owners = await lookupTcpListenerPids(port, signal, { addresses: ['127.0.0.1'] });
+    if (owners.length !== 1) throw starting('本机模型代理端口 ' + port + ' 未发布唯一监听进程', 'MODEL_PROXY_LISTENER_UNAVAILABLE');
+    const [pid] = owners;
+    let exePath;
+    try {
+      exePath = await lookupProcessExecutable(pid, signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      throw starting('本机模型代理端口 ' + port + ' 进程信息暂不可读', 'MODEL_PROXY_LISTENER_UNAVAILABLE', error);
+    }
+    if (!exePath) throw starting('本机模型代理端口 ' + port + ' 未发布唯一监听进程', 'MODEL_PROXY_LISTENER_UNAVAILABLE');
+    const exe = await realpath(exePath);
+    const rel = path.relative(await realpath(config.clientRoot), exe);
+    if (!rel || path.isAbsolute(rel) || rel.split(path.sep)[0] === '..' || !isElectronExecutable(exe) ||
+        (product.desktopRuntime && pid !== product.desktopRuntime.pid)) {
+      throw blocked('模型代理的监听进程与当前测试窗口不匹配', 'MODEL_PROXY_OWNER_MISMATCH');
     }
     const origin='http://127.0.0.1:'+port;
     const timeout=AbortSignal.timeout(5000);

@@ -32,6 +32,14 @@ async function sourceFile(root, relative, datasetRoot) {
 function promptsFor(c, job) {
   const prompts = [...(c.input?.prompts ?? (c.input?.prompt ? [c.input.prompt] : []))];
   if (c.case_id === 'SES-02') prompts.unshift('测试柜编号为 BOX-281，请回复收到。');
+  // The scorer requires the exact Markdown filename but the original prompt
+  // only names the JSON. State the delivery contract without exposing the oracle.
+  if (c.case_id === 'OPS-C03' && c.source==='mobilework-v1.1' && c.driver==='conversation' &&
+      prompts.length===1 && typeof prompts[0]==='string' && !prompts[0].includes('处置复盘.md') &&
+      job.expected.files?.includes('处置复盘.md')) {
+    prompts[0]+='\n请将处置复盘以 Markdown 格式保存到输出目录，文件名为「处置复盘.md」。';
+    job.prompt_adjustment='OPS-C03 指定处置复盘.md';
+  }
   return prompts.map(prompt => {
     const text = c.input.variant_prompt ? c.input.variant_prompt + '\n' + prompt : prompt;
     return text.replaceAll('{{INPUT_DIR}}', () => job.input_dir).replaceAll('{{OUTPUT_DIR}}', () => job.output_dir);
@@ -115,7 +123,11 @@ export async function prepareCases(config, runDir) {
           '-I','-X','utf8',job.workbuddy_adapter,'stage','--case-id',id,'--workspace',workspace,
         ],{timeout:90_000,windowsHide:true,maxBuffer:1024*1024});
         const fixture=JSON.parse(stdout);
-        if (path.resolve(fixture.workspace??'')!==workspace || !Array.isArray(fixture.prompts)
+        const resolvedWorkspace=await realpath(workspace).catch(()=>path.resolve(workspace));
+        const resolvedFixtureWorkspace=fixture.workspace
+          ? await realpath(fixture.workspace).catch(()=>path.resolve(fixture.workspace))
+          : '';
+        if (resolvedFixtureWorkspace!==resolvedWorkspace || !Array.isArray(fixture.prompts)
             || fixture.prompts.length!==1 || typeof fixture.prompts[0]!=='string' || !fixture.prompts[0].trim()
             || !/^[a-f0-9]{64}$/.test(fixture.workspace_sha256??'')) {
           throw new Error('适配器返回了无效的工作区、题面或素材指纹');

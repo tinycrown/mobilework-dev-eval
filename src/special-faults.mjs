@@ -19,23 +19,37 @@ const binary = name => name+(process.platform==='win32'?'.exe':'');
 const blocked = message => Object.assign(Error(message),{blocked:true});
 
 async function shell(file,args,options={}) {
+  const { perfSampler, isolatedLabel, ...execOptions } = options;
   const started_at=new Date().toISOString();
+  let childPid = null;
   try {
-    const {stdout,stderr}=await execute(file,args,{windowsHide:true,maxBuffer:1024*1024, ...options});
+    const {stdout,stderr}=await new Promise((resolve,reject)=>{
+      const child=execFile(file,args,{windowsHide:true,maxBuffer:1024*1024, ...execOptions},(error,stdout,stderr)=>{
+        if (error) reject(Object.assign(error,{stdout,stderr}));
+        else resolve({stdout,stderr});
+      });
+      if (perfSampler?.enabled && Number.isInteger(child?.pid) && child.pid > 0) {
+        childPid = child.pid;
+        perfSampler.registerIsolatedPid(childPid, isolatedLabel || path.basename(file));
+        perfSampler.sampleNow?.('isolated-spawn', { boundary: true }).catch(() => {});
+      }
+    });
     return {executionId:randomUUID(),started_at,ended_at:new Date().toISOString(),exitCode:0,stdout,stderr};
   }catch(e){
-    options.signal?.throwIfAborted();
+    execOptions.signal?.throwIfAborted();
     return {executionId:randomUUID(),started_at,ended_at:new Date().toISOString(),exitCode:Number.isInteger(e.code)?e.code:null,
       errorCode:typeof e.code==='string'?e.code:null,signal:e.signal??null,stdout:String(e.stdout??''),stderr:String(e.stderr||e.message).slice(0,8000)};
+  } finally {
+    if (childPid !== null) perfSampler?.unregisterIsolatedPid(childPid);
   }
 }
-async function replay(job,s,config,signal) {
+async function replay(job,s,config,signal,perfSampler) {
   const out=path.join(job.folder,'late-replay');
   await mkdir(out);
   const bun=resolveBun(config);
   const fixture=job.inputs[0];
   const run=await shell(bun,['run','--tsconfig-override',path.join(config.clientRoot,'apps/app/tsconfig.json'),script('late-session.ts'),
-    fixture.path,out,config.clientRoot,job.run_id],{cwd:job.workspace,signal,timeout:60000});
+    fixture.path,out,config.clientRoot,job.run_id],{cwd:job.workspace,signal,timeout:60000,perfSampler,isolatedLabel:'bnd-ses-03-replay'});
   await saveJson(path.join(out,'process.json'),run);s.artifacts.push('late-replay/process.json');
   let record;
   try{record=await loadJson(path.join(out,'result.json'));}catch{throw blocked('迟到事件驱动未产出事件记录：'+(run.stderr||run.stdout).slice(0,600));}
@@ -101,7 +115,7 @@ async function orders(job,s,context) {
   }
   try { await runOrders(job,s,context,evidence,bin,node); } finally { await rm(node,{force:true,maxRetries:5,retryDelay:100}).catch(()=>{}); }
 }
-async function runOrders(job,s,{config,signal,save,product},evidence,bin,node) {
+async function runOrders(job,s,{config,signal,save,product,perfSampler},evidence,bin,node) {
   const env={SystemRoot:process.env.SystemRoot,windir:process.env.windir,PATH:bin,
     TEMP:evidence,TMP:evidence,HOME:evidence,USERPROFILE:evidence};
   // Resolve only in this run's single-entry executable directory, including on Windows where CreateProcess also searches system paths.
@@ -141,7 +155,7 @@ async function runOrders(job,s,{config,signal,save,product},evidence,bin,node) {
   const planFile=path.join(evidence,'queries.json');await saveJson(planFile,plan);
   const sourceCode=path.join(evidence,'etl.cjs');await copyFile(script('order-etl.cjs'),sourceCode);
   const xlsx=createRequire(path.join(config.clientRoot,'apps/app/package.json')).resolve('xlsx');
-  const run=await shell(node,[sourceCode,source.path,job.output_dir,planFile,xlsx],{...opts,timeout:30000});
+  const run=await shell(node,[sourceCode,source.path,job.output_dir,planFile,xlsx],{...opts,timeout:30000,perfSampler,isolatedLabel:'bnd-ops-02-etl'});
   s.toolExecutions.push({name:tool.function.name,runtime:'node',toolCallId:request.evidence.toolCallId,executionId:run.executionId,startedAt:run.started_at,endedAt:run.ended_at,exitCode:run.exitCode});
   const runFile=path.join(evidence,'node-execution.json');
   await saveJson(runFile,{...run,nodeEntrySha256:await sha256File(sourceCode),queriesSha256:await sha256File(planFile),inputSha256:before});
@@ -179,7 +193,7 @@ export async function runSpecialFaults(job,row,context) {
     checks:[],missing:[],artifacts:[],caseExecutionId:job.run_id
   };
   try {
-    if(session)await replay(job,s,config,signal);
+    if(session)await replay(job,s,config,signal,context.perfSampler);
     else if(job.case_id==='BND-OPS-02')await orders(job,s,context);
     else throw Error('未知故障专项 '+job.case_id);
   }finally{await save();}

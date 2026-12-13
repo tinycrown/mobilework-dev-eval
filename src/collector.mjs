@@ -2,6 +2,7 @@ import { randomInt } from "node:crypto";
 import { closeSync, createReadStream, fstatSync, mkdirSync, openSync, readSync, writeFileSync, writeSync } from "node:fs";
 import path from "node:path";
 import { createTraceIndex } from "./trace-index.mjs";
+import { createNetworkTimeline, routeMeta } from "./network-timeline.mjs";
 import { findAcceptedPromptRequest, validOperationId } from "./submission-receipt.mjs";
 
 const limitPending = 2400;
@@ -77,89 +78,6 @@ function backendIds(source, row) {
   return ids;
 }
 
-const routeWords = new Set(("api workspace workspaces mobilecoder session sessions message messages part event events " +
-  "global permission reply prompt prompt_async status abort inbox file files content artifact artifacts agent agents " +
-  "tool tools run skills memory model health config command summarize list experimental " +
-  "deliverables-summary provider mcp sandbox snapshot run-recovery stop children activity stream " +
-  "approval approvals approve reject question project vcs path exec auth").split(" "));
-// New API names are only safe at known positions. For example, GET .../artifacts/resolve
-// downloads an artifact named "resolve", while POST .../artifacts/resolve is the resolver.
-const staticRoutes = new Set([
-  "/venusguard/api/v1/host/stream", "/asset/api/v1/out/manager/register",
-  "/runtime-config/skills/application", "/knowledge/list", "/blueprint/mcp",
-  "/engine/runtime", "/ai-label/jobs", "/capabilities",
-]);
-function routeLabel(parts, method) {
-  const literal = "/" + parts.join("/");
-  if (staticRoutes.has(literal)) return literal;
-  const labels = parts.map(p => routeWords.has(p) ? p : ":id");
-  const [root, second, resource, action] = parts;
-  if (root === "workspaces" && second) {
-    labels[1] = ":id";
-    if (parts.length === 2 && method === "POST" &&
-        ["local", "remote", "register", "bootstrap", "default-storage", "automation"].includes(second)) labels[1] = second;
-    if (parts.length === 3 && ["activate", "prepare", "remote", "display-name", "default"].includes(resource))
-      labels[2] = resource;
-  }
-  if (root === "workspace" && second) {
-    labels[1] = ":id";
-    if (resource === "artifacts" && action) {
-      labels[3] = parts.length === 4 && method === "POST" && ["resolve", "register"].includes(action) ? action : ":id";
-    }
-    if (resource === "inbox" && action) labels[3] = ":id";
-    if (resource === "sessions" && action) {
-      labels[3] = ":id";
-      if (parts.length === 5 && parts[4] === "context-usage") labels[4] = "context-usage";
-    }
-    if (resource === "files" && parts.length === 4 &&
-        ["resolve-path", "preview-base", "stat", "raw", "pdf-preview"].includes(action)) labels[3] = action;
-    if (resource === "runtime-config" || resource === "runtime-model") labels[2] = resource;
-    if (resource === "mobilecoder") {
-      if (action === "skill") labels[3] = "skill";
-      if (action === "sandbox" && parts[4] === "policy") labels[4] = "policy";
-      if (action === "sandbox" && parts[4] === "session" && parts[5]) {
-        labels[5] = ":id";
-        if (parts[7] && ["approval", "approvals"].includes(parts[6])) labels[7] = ":id";
-      }
-      if (["permission", "question", "session"].includes(action) && parts[4] &&
-          !(action === "session" && parts.length === 5 && parts[4] === "status")) labels[4] = ":id";
-      if (action === "session" && parts[5] === "message" && parts[6]) labels[6] = ":id";
-    }
-  }
-  return "/" + labels.join("/");
-}
-function routeMeta(address, method) {
-  let url;
-  try { url = new URL(address); } catch { return; }
-  if (!["http:", "https:", "ws:", "wss:"].includes(url.protocol) ||
-      !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) || url.username || url.password) return;
-  const parts = url.pathname.split("/").filter(Boolean);
-  if (!parts.some(p => routeWords.has(p)) && !staticRoutes.has(url.pathname)) return;
-  const ids = {};
-  for (let i = 0; i < parts.length - 1; i++) {
-    const v = safeId(parts[i + 1]);
-    if (!v) continue;
-    if (i === 0 && (parts[i] === "workspace" || (parts[i] === "workspaces" && parts.length === 3))) ids.workspaceId = v;
-    if (parts[i] === "session" && v.startsWith("ses_")) ids.sessionId = v;
-    if (parts[i] === "message" && v.startsWith("msg_")) ids.messageId = v;
-    if (parts[i] === "permission" && v.startsWith("per_")) ids.permissionId = v;
-    if (parts[i] === "question" && v.startsWith("que_")) ids.questionId = v;
-  }
-  const sid = safeId(url.searchParams.get("sessionId"));
-  if (sid?.startsWith("ses_")) ids.sessionId ??= sid;
-  // Stored paths contain only API vocabulary; query strings and user-provided filenames are omitted.
-  if (parts.length === 3 && parts[0] === "workspace" && parts[2] === "deliverables-summary" && ids.workspaceId)
-    return { route: "/workspace/:id/deliverables-summary", ids };
-  if (parts.length === 6 && parts[0] === "workspace" && parts[2] === "run-recovery" &&
-      safeId(parts[3])?.startsWith("ses_") && safeId(parts[4])?.startsWith("msg_") &&
-      ["retry-now", "force-retry", "stop"].includes(parts[5])) {
-    ids.sessionId = parts[3];
-    ids.messageId = parts[4];
-    return { route: "/workspace/:id/run-recovery/:id/:id/" + parts[5], ids };
-  }
-  return { route: routeLabel(parts, method), ids };
-}
-
 function diagnostics(values, frames = []) {
   const sample = values.filter(v => typeof v === "string").map(v => v.slice(0, 1200)).join(" ");
   const codes = [...new Set(sample.match(/\b(?:MW\d{6,14}|ERR_[A-Z_]{2,56}|E(?:CONNREFUSED|CONNRESET|TIMEDOUT|PIPE|ACCES|NOENT|PERM|BUSY))\b/g) ?? [])];
@@ -214,11 +132,12 @@ async function readAddedLines(fd, start, end, partial, consume) {
   return { tooLong, partial: length > 0 || discard };
 }
 
-export function createCollector(runDir, { logFiles = [], productTraceFiles = [], latencySampleIndex = randomInt } = {}) {
+export function createCollector(runDir, { logFiles = [], productTraceFiles = [], latencySampleIndex = randomInt, readMessageConflict } = {}) {
   mkdirSync(runDir, { recursive: true });
   const fds = new Map();
   const initial = [...new Set(logFiles)].map((file,i) => ({ file, index:i+1, cursor: initialOffset(file) }));
   const traceIndex = createTraceIndex(runDir);
+  const timeline = createNetworkTimeline({ dir: runDir, readMessageConflict });
   const owners = new Map(), requests = new Map(), known = new Map();
   const productRegistries = new Set(productTraceFiles.map(file => path.resolve(file)));
   const turnTraceRecords = new Map();
@@ -467,6 +386,7 @@ export function createCollector(runDir, { logFiles = [], productTraceFiles = [],
   function onEvent(method, p = {}) {
     if (closed) return;
     try {
+      timeline.observe(method, p);
       const observedAt = iso();
       if (method === "DevEval.rendererHealth") {
         write("events.ndjson", { kind: "renderer-health", caseId: active, attribution: "renderer-window",
@@ -600,6 +520,7 @@ export function createCollector(runDir, { logFiles = [], productTraceFiles = [],
   async function close() {
     if (closed) return stats;
     setCase(null); flushPending(); closed = true;
+    stats.networkTimeline = await timeline.close();
     stats.unmatched = pending.length; stats.openRequestsAtClose = requests.size;
     // Both product registries can contribute join keys needed by subsequent optional sources.
     const ordered = [...initial].sort((a,b) =>

@@ -339,6 +339,21 @@ document.querySelector('[aria-label=运行任务]').onclick=async()=>{
  if(response.status!==204)throw Error('Prompt not accepted');
  const readHistory=async()=>await (await fetch(session+'/message')).json();
  let history=await readHistory();
+ if(history.some(m=>m.info.parentID==='msg_'+n && m.parts.some(p=>p.callID==='call_late'))){
+   while(!await (await fetch('/fixture-settling')).json())await new Promise(r=>setTimeout(r,100));
+   const card=document.createElement('div');
+   card.dataset.permissionRequestId='per_late';
+   card.innerHTML='<span>fixture.txt</span><button>允许一次</button>';
+   const send=()=>fetch('/workspace/ws_test/mobilecoder/permission/per_late/reply',{
+     method:'POST',body:JSON.stringify({reply:'once'})});
+   const failed=await send();
+   if(failed.status!==503)throw Error('Expected failed automatic reply');
+   document.body.appendChild(card);
+   await new Promise(resolve=>card.querySelector('button').onclick=async()=>{
+     if((await send()).ok){card.remove();resolve();}
+   });
+   history=await readHistory();
+ }
  if(history.some(entry=>entry.info.parentID==='msg_'+n && entry.parts.some(p=>p.tool==='question' && p.state.status==='running'))){
    if(!await showQuestionFixture(session))return;
    history=await readHistory();
@@ -354,10 +369,13 @@ for(const [scenario,title] of [
   ['plain','existing hidden Electron target: register a test workspace, send two UI turns, join tool/network/visible evidence and detach'],
   ['first','hidden Electron target: answer two question pages in one POST, settle and continue the same session'],
   ['manual','hidden Electron target: independent question timeout stops only the owned turn and confirms cleanup'],
+  ['late','hidden Electron target: approval after timeout uses one bound click, then confirms the original reply'],
 ])test(title, {
   skip: !binary && 'Set MOBILEWORK_EVAL_TEST_ELECTRON to an installed Electron executable',timeout:40000
 }, async t=>{
-  const withQuestions=scenario!=='plain';
+  const late=scenario==='late';
+  const withQuestions=scenario==='first'||scenario==='manual';
+  let settling=false;
   const root=await mkdtemp(path.join(os.tmpdir(),'mobilework-dev-eval-test-'));
   const sessions=[],workspaces=[],calls=[];
   const questions=[
@@ -380,7 +398,21 @@ for(const [scenario,title] of [
       workspaces.push({id:'ws_test',path:data.folderPath,workspaceType:'local'});res.end('{}');return;
     }
     if(route==='/workspace/ws_test/sessions'){res.end('[]');return;}
-    if(withQuestions && route==='/workspace/ws_test/mobilecoder/session/ses_fixture' && req.method==='GET'){
+    if(late && route==='/fixture-settling'){res.end(JSON.stringify(settling));return;}
+    if(late && route==='/workspace/ws_test/mobilecoder/permission'){
+      res.end(JSON.stringify(pending?[{id:'per_late',sessionID:'ses_fixture',permission:'read',patterns:['fixture.txt'],
+        tool:{callID:'call_late',messageID:'asst_2'}}]:[]));return;
+    }
+    if(late && route==='/workspace/ws_test/mobilecoder/permission/per_late/reply'){
+      replies.push(data);
+      if(replies.length===1){res.writeHead(503);res.end('{}');return;}
+      if(!pending){res.writeHead(409);res.end('{}');return;}
+      Object.assign(pending.step,pending.answer);
+      pending.step.info.time.completed=Date.now();
+      pending=null;
+      res.end('true');return;
+    }
+    if((withQuestions||late) && route==='/workspace/ws_test/mobilecoder/session/ses_fixture' && req.method==='GET'){
       res.end(JSON.stringify({id:request.sessionID,directory:workspaces[0].path}));return;
     }
     if(withQuestions && route==='/workspace/ws_test/mobilecoder/session/ses_fixture/abort' && req.method==='POST'){
@@ -428,7 +460,12 @@ for(const [scenario,title] of [
           tokens:{input:10,output:3},time:{completed:Date.now()}},
         parts:[{type:'tool',tool:'read',id:'part_'+n,callID:'call_'+n,state:{status:'completed',input:{filePath:'fixture.txt'},output:'scoped fixture output'}},
           {type:'reasoning',text:'excluded-private-part'},{type:'text',text}]};
-      if(withQuestions && n===1){
+      if(late && n===2){
+        const step={info:{role:'assistant',id:'asst_2',parentID:data.messageID,sessionID:'ses_fixture',time:{created:Date.now()}},
+          parts:[{type:'tool',tool:'read',callID:'call_late',state:{status:'running',input:{filePath:'fixture.txt'}}}]};
+        pending={step,answer};
+        sessions.push(step);
+      }else if(withQuestions && n===1){
         const start=Date.now();
         const step={info:{role:'assistant',id:request.tool.messageID,sessionID:request.sessionID,parentID:data.messageID,
           modelID:'fixture',time:{created:start}},parts:[{type:'tool',id:'part_question',callID:request.tool.callID,tool:'question',
@@ -459,13 +496,15 @@ for(const [scenario,title] of [
   const c={case_id:'SES-02',title:'Synthetic two-turn fixture',source:'mobilework-v1.1',group:'mobilework-basic-15',driver:'conversation',
     asset_root:'mobilework/',input:{files:[],prompt:'读取编号：\n第一行\n\n再读两行\n第四行\n测试柜编号是什么？只回编号。'},expected:{oracle:{answer:'BOX-281'}}};
   await writeFile(path.join(source,'catalog.jsonl'),JSON.stringify(c)+'\n');
-  const keep=!withQuestions && process.env.MW_DEV_EVAL_KEEP_DEMO==='1';
+  const keep=scenario==='plain' && process.env.MW_DEV_EVAL_KEEP_DEMO==='1';
   const outputDir=keep?fileURLToPath(new URL('../runs/demo-synthetic-electron',import.meta.url)):path.join(root,'out');
   const config={cdpUrl:'http://127.0.0.1:'+debugPort,connectTimeoutMs:10000,loginTimeoutMs:3000,
     clientRoot:root,outputDir,datasetRoot:source,caseIds:['SES-02'],logFiles:[]};
   if(scenario==='manual')Object.assign(config,{questionTimeoutSeconds:1,questionMode:'manual'});
+  if(late)Object.assign(config,{caseTimeoutSeconds:9,approvalAssist:true,perf:true,perfIntervalMs:500});
   const logs=[];
-  const result=await runCampaign(config,{signal:AbortSignal.timeout(19000),log:text=>{logs.push(text);if(process.env.MW_FIXTURE_DEBUG)console.log(text);}});
+  const result=await runCampaign(config,{signal:AbortSignal.timeout(late?29000:19000),lateRecoveryPollMs:400,lateRecoveryTimeoutMs:12000,
+    log:text=>{logs.push(text);if(late && text.includes('正在核对原请求'))settling=true;if(process.env.MW_FIXTURE_DEBUG)console.log(text);}});
   const row=JSON.parse(await readFile(path.join(result.dir,'cases/SES-02/result.json'),'utf8'));
   if(scenario==='manual'){
     assert.equal(row.status,'timeout',JSON.stringify({logs,error:row.error}));
@@ -491,6 +530,19 @@ for(const [scenario,title] of [
   assert.equal(row.renderer_workspace.ready,true);
   assert.equal(result.state.target.build.version,'fixture');
   assert.equal(calls.length,2);
+  if(late){
+    assert.equal(row.flow_recovery.original_case.status,'timeout');
+    assert.equal(row.turns[1].desktop_reply_readback.late_confirmed,true);
+    assert.deepEqual(replies,[{reply:'once'},{reply:'once'}]);
+    assert.equal(row.turns[1].approval_assists.length,1);
+    assert.equal(row.turns[1].approval_assists[0].phase,'late-settlement');
+    assert.equal(row.turns[1].late_approvals[0].auto_failed,true);
+    const run=JSON.parse(await readFile(path.join(result.dir,'run.json'),'utf8'));
+    assert.equal(run.counts.strictPassed,0);
+    assert.equal(run.counts.businessPassed,1);
+    assert.ok(run.performance.stageAlignment['SES-02'].lateSettlement.sampleCount>0);
+    assert.ok(run.performance.cases['SES-02'].lateSettlement.sampleCount>0);
+  }
   if(withQuestions){
     assert.deepEqual(replies,[{answers:[['表格'],['升序']]}]);
     assert.equal(pending,null);

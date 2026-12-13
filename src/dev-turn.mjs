@@ -471,8 +471,9 @@ function draftTextOrSubmit(selector,expected,submit,clearWorkspace,phase){
     range.selectNodeContents(editor);
     if(phase==="select"){
       // Ask Lexical to select the full editor model as well as its DOM range.
+      const isMac=/Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
       editor.dispatchEvent(new KeyboardEvent("keydown",{key:"a",code:"KeyA",keyCode:65,which:65,
-        ctrlKey:true,bubbles:true,cancelable:true}));
+        ctrlKey:!isMac,metaKey:isMac,bubbles:true,cancelable:true}));
       return {status:"selected"};
     }
     if(!selection.rangeCount || selection.isCollapsed || !editor.contains(selection.anchorNode) ||
@@ -1020,9 +1021,10 @@ export async function exerciseDesktopJob(context){
           turn.submission_correlation="ambiguous-http";
           throw Object.assign(Error("原轮已出现提交请求，停止重发"),{code:"DESKTOP_RESEND_CONFLICT"});
         }
-        const draft=resend
-          ? await inRoute(client,activeRoute,unsubmittedResendButton,resend.messageID,true)
-          : await inRoute(client,activeRoute,draftTextOrSubmit,input,prompt.replace(/\r\n/g,"\n"),true);
+        const submit=()=>resend
+          ? inRoute(client,activeRoute,unsubmittedResendButton,resend.messageID,true)
+          : inRoute(client,activeRoute,draftTextOrSubmit,input,prompt.replace(/\r\n/g,"\n"),true);
+        const draft=await (context.interact ? context.interact(submit) : submit());
         if(draft===null){
           turn.desktop_submit_state="not-submitted";
           throw Object.assign(Error(resend?"本题的重发按钮已失效":"发送时本题输入框已消失"),{code:"DESKTOP_SUBMIT_NOT_DISPATCHED"});
@@ -1189,7 +1191,10 @@ export async function exerciseDesktopJob(context){
       }
       const reply=boundReply(messages,turn);
       if(reply)delete turn.failure_candidate;
-      await observeQuestions(context,turn,messages,scope,questions);
+      const observe=()=>observeQuestions(context,turn,messages,scope,questions);
+      if(context.interact && messages.some(m=>m.parts?.some(p=>p.tool==='question' && p.state?.status==='running'))){
+        await context.interact(observe);
+      }else await observe();
       if(!reply && context.readFailure && turn.engine_user_message_observed_at && Date.now()-lastFailureProbeAt>=2000){
         lastFailureProbeAt=Date.now();
         sampleSubmission();
@@ -1217,7 +1222,10 @@ export async function exerciseDesktopJob(context){
         }
         throw Error("引擎返回错误 "+JSON.stringify(reply.info.error).slice(0,800));
       }
-      if(approval && !terminalReply(reply) && !row.scenario_evidence.approval)await maybeApprove(context,sid,turn,messages);
+      if(approval && !terminalReply(reply) && !row.scenario_evidence.approval){
+        const approve=()=>maybeApprove(context,sid,turn,messages);
+        await (context.interact ? context.interact(approve) : approve());
+      }
       return reply;
     };
     const final=await measureDesktopStage(row,"engine-and-desktop-reply",()=>until(questions.signal,async()=>{

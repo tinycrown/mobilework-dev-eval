@@ -59,7 +59,8 @@ export function hasApprovalAssist(row) {
 }
 
 export function hasAutoApprovalFailure(row) {
-  return hasApprovalAssist(row) || (row.turns ?? []).some(turn => Boolean(turn.stalled_approval));
+  return hasApprovalAssist(row) || (row.turns ?? []).some(turn =>
+    Boolean(turn.stalled_approval) || turn.late_approvals?.some(event=>event.auto_failed));
 }
 
 export function hasQuestionAssist(row) {

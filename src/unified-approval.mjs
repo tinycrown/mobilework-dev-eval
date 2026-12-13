@@ -5,6 +5,7 @@ import { readEngineForPoll } from "./dev-observation.mjs";
 import { evaluate, isCdpUnavailable } from "./lib-cdp.mjs";
 import { errorDetail } from "./storage.mjs";
 import { validateApprovalFixture } from "./approval-fixture.mjs";
+import { isFixtureOutputRead } from "./approval-output-check.mjs";
 
 function normalized(value, cwd) {
   if (typeof value !== "string" || !value) return null;
@@ -63,9 +64,13 @@ function childTools(messages, sessionId) {
     .flatMap(message=>message.parts??[]).filter(part=>part.type==="tool").map(part=>part.tool);
 }
 
-function clickMatchingPanel(route, requestId, label, patterns) {
+function clickMatchingPanel(route, requestId, label, patterns, userId) {
   if (location.hash.split("?")[0] !== route) return {status:"wrong-route"};
   const visible = el => el.getClientRects().length && !el.closest('[aria-hidden="true"]');
+  if (userId) {
+    const users = [...document.querySelectorAll('[data-session-messages="true"] [data-message-role="user"][data-message-id]')].filter(visible);
+    if (users.at(-1)?.dataset.messageId !== userId) return {status:"wrong-user-turn"};
+  }
   const cards = [...document.querySelectorAll('[data-permission-request-id]')].filter(card =>
     visible(card) && !card.closest('[data-testid="sandbox-approval-panel"],[data-session-messages]'));
   const matching = cards.filter(card => card.getAttribute("data-permission-request-id") === requestId);
@@ -222,7 +227,13 @@ function isPreauthorizedPattern(permission, pattern, cwd, roots) {
 
 export async function maybeAssistStalledApproval(context, sid, turn, pending, autoReplyAttempts = []) {
   const { job, ws, client, readEngine, save, signal, approvalAssist } = context;
-  if (!approvalAssist || job.permission_mode !== "full" || ["permission", "permission-deny"].includes(job.scenario_id)) {
+  const late = context.lateApproval;
+  const refuse = reason => {
+    if (late) late.reason = reason;
+    else turn.approval_assist_refusal={requestId:pending?.requestId,reason};
+    return null;
+  };
+  if (!approvalAssist || pending?.kind === 'sandbox' || job.permission_mode !== "full" || ["permission", "permission-deny"].includes(job.scenario_id)) {
     return null;
   }
   const requestId = pending?.requestId;
@@ -231,6 +242,8 @@ export async function maybeAssistStalledApproval(context, sid, turn, pending, au
   if (existing) return null;
 
   const autoFailed = autoReplyAttempts.some(a => a.canceled || (a.httpStatus && a.httpStatus >= 400) || a.error);
+  if(autoReplyAttempts.some(a=>a.decision && a.decision!=='once' || a.httpStatus>=200 && a.httpStatus<300))return refuse('approval-already-decided');
+  if(late && !autoFailed)return refuse('auto-failure-unconfirmed');
   const delayMs = Number.isFinite(job.approval_assist_delay_ms) && job.approval_assist_delay_ms >= 0
     ? job.approval_assist_delay_ms : 10_000;
   if (!autoFailed && !(Number.isFinite(pending.elapsedMs) && pending.elapsedMs >= delayMs)) return null;
@@ -238,38 +251,48 @@ export async function maybeAssistStalledApproval(context, sid, turn, pending, au
   const read = route => readEngineForPoll(readEngine, route, signal, turn, save);
   const sessionInfo = (await read("/session/" + encodeURIComponent(sid)))?.data;
   const sessionDir = await ownedApprovalDirectory(ws.path ?? job.workspace, sessionInfo?.directory ?? ws.path ?? job.workspace);
+  if (!sessionDir || sessionInfo?.id!==sid || !sessionInfo.directory) return refuse('session-directory-unverified');
   const listRoute = sessionDir ? inDirectory("/permission", sessionDir) : "/permission";
   const pendingList = (await read(listRoute))?.data;
   if (!Array.isArray(pendingList)) return null;
   const request = pendingList.find(item => item?.id === requestId && item.sessionID === sid);
   if (!request) return null;
+  if(!request.tool?.callID || !request.tool.messageID || pendingList.filter(p=>p?.sessionID===sid).length!==1)
+    return refuse('ambiguous-approval-tool');
 
   const messages = (await read("/session/" + encodeURIComponent(sid) + "/message"))?.data;
   if (!Array.isArray(messages)) return null;
+  if(late && messages.findLast(m=>m.info?.role==='user' && m.info.sessionID===sid)?.info.id!==turn.messageID)
+    return refuse('latest-user-mismatch');
   const assistantParts = messages
     .filter(m => m.info?.role === "assistant" && m.info.sessionID === sid && m.info.parentID === turn.messageID)
     .flatMap(m => (m.parts ?? []).filter(p => p.type === "tool").map(p => ({ messageID: m.info.id, part: p })));
-  let matchedTool = null;
-  if (request.tool?.callID) {
-    const matched = assistantParts.find(({ messageID, part }) =>
-      part.callID === request.tool.callID && (!request.tool.messageID || messageID === request.tool.messageID));
-    if (!matched || matched.part.state?.status === "error" || matched.part.state?.status === "completed") return null;
-    matchedTool = matched.part.tool ?? null;
-  }
+  const matches = assistantParts.filter(({ messageID, part }) =>
+    part.callID === request.tool.callID && messageID === request.tool.messageID);
+  if(matches.length!==1 || matches[0].part.state?.status!=='running')return refuse('original-tool-not-running');
+  const matched=matches[0].part;
+  const matchedTool=matched.tool;
 
   const allowedRoots = [ws.path, job.workspace, job.input_dir, job.output_dir]
     .map(root => normalized(root, job.workspace))
     .filter(Boolean);
   const cwd = sessionDir ?? ws.path ?? job.workspace;
   const patterns = Array.isArray(request.patterns) ? request.patterns : [];
-  if (patterns.length && !patterns.every(p => isPreauthorizedPattern(request.permission, p, cwd, allowedRoots))) {
-    return null;
+  if(!patterns.length || !patterns.every(p=>typeof p==='string') || !patterns.some(p=>p.trim()))return refuse('empty-approval-scope');
+  const shell=['bash','shell'].includes(request.permission);
+  const fragmented=patterns.some(p=>!p.trim());
+  const requireBoundRead=shell && (late || fragmented);
+  if (requireBoundRead && (!autoFailed || !['bash','shell'].includes(matchedTool) ||
+      !await isFixtureOutputRead(job,matched.state.input))) return refuse('shell-outside-fixture-read');
+  if (late && !shell && !fileScopePermissions.has(request.permission)) return refuse('unsupported-late-permission');
+  if (!patterns.every(p => (requireBoundRead && !p.trim()) || isPreauthorizedPattern(request.permission, p, cwd, allowedRoots))) {
+    return refuse('pattern-outside-fixture');
   }
 
   const route = "#/workspace/" + encodeURIComponent(ws.id) + "/session/" + encodeURIComponent(sid);
   const targets = [...new Set([...patterns, patterns.join(", ")])];
   const expression = "(" + clickMatchingPanel.toString() + ")(" +
-    [route, request.id, "允许一次", targets].map(arg => JSON.stringify(arg)).join(",") + ")";
+    [route, request.id, "允许一次", targets,turn.messageID].map(arg => JSON.stringify(arg)).join(",") + ")";
   const record = {
     requestId: request.id,
     permission: request.permission ?? null,
@@ -283,13 +306,16 @@ export async function maybeAssistStalledApproval(context, sid, turn, pending, au
     elapsedBeforeAssistMs: pending.elapsedMs ?? null,
     startedAt: Date.now(),
     clickStatus: "pending",
+    phase: late ? 'late-settlement' : 'running',
+    ...(requireBoundRead ? {scopeProof:'verified-output-read'} : {}),
   };
   (turn.approval_assists ??= []).push(record);
   await save();
 
   let result;
   try {
-    result = await evaluate(client, expression, { timeoutMs: 5000, signal });
+    const click=()=>evaluate(client, expression, { timeoutMs: 5000, signal });
+    result = await (context.interact ? context.interact(click) : click());
   } catch (error) {
     if (!isCdpUnavailable(error) && !signal.aborted) throw error;
     record.clickStatus = "unconfirmed";

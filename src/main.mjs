@@ -36,6 +36,9 @@ try {
     'approval-assist': { type: 'boolean' },
     'question-mode': { type: 'string' },
     'question-timeout-seconds': { type: 'string' },
+    perf: { type: 'boolean' },
+    'perf-interval': { type: 'string' },
+    'perf-cooldown': { type: 'string' },
     plan: { type: 'boolean' }, probe: { type: 'boolean' }, help: { type: 'boolean' },
   } });
   if (values.help) {
@@ -46,6 +49,9 @@ try {
     console.log('  --approval-assist 在完全访问模式下自动审批失败退回手工时按安全条件接管点击一次，保留产品失败证据且严格验收仍不通过。');
     console.log('  --question-mode first|manual 桌面追问默认逐题选择第一项，manual 只记录并等待人工应答。');
     console.log('  --question-timeout-seconds <正整数> 每次追问的独立等待秒数，默认 60 秒。');
+    console.log('  --perf 启用独立资源采样（进程树 + CDP Performance.getMetrics），采样失败不影响业务验收。');
+    console.log('  --perf-interval <毫秒> 资源采样周期，默认 5000（精细采样可设 1000）。');
+    console.log('  --perf-cooldown <秒列表> 批次结束后资源回落观测时间点，如 30,60（不计入业务耗时）。');
   } else if (values.list) {
     listContracts();
   } else {
@@ -54,6 +60,19 @@ try {
     if (values['question-mode'] !== undefined) overrides.questionMode = values['question-mode'];
     if (values['question-timeout-seconds'] !== undefined) overrides.questionTimeoutSeconds = Number(values['question-timeout-seconds']);
     if (values['approval-assist'] !== undefined) overrides.approvalAssist = values['approval-assist'];
+    if (values.perf !== undefined) overrides.perf = values.perf;
+    if (values['perf-interval'] !== undefined) {
+      overrides.perf = true;
+      overrides.perfIntervalMs = Number(values['perf-interval']);
+    }
+    if (values['perf-cooldown'] !== undefined) {
+      overrides.perf = true;
+      overrides.perfCooldownSeconds = values['perf-cooldown']
+        .split(',')
+        .map(v => v.trim())
+        .filter(Boolean)
+        .map(Number);
+    }
     if (values.output) overrides.outputDir = path.resolve(values.output);
     if (values['client-root']) overrides.clientRoot = path.resolve(values['client-root']);
     if (values.cdp) overrides.cdpUrl = values.cdp;
@@ -64,8 +83,8 @@ try {
     const localOnly = Boolean(values['local-only']);
     const all = Boolean(values.all || (localOnly && !moduleIds.length && !chainIds.length));
     const hasValidation = all || moduleIds.length > 0 || chainIds.length > 0;
-    if (values.compare && (!hasValidation || values.plan || values.probe)) {
-      throw Error('--compare 需要配合实际模块、链路或全量运行');
+    if (values.compare && (values.plan || values.probe)) {
+      throw Error('--compare 不能与 --plan 或 --probe 同时使用');
     }
     if (values.probe && hasValidation) throw Error('--probe 仅检查桌面连接，不能同时执行链路选择');
 

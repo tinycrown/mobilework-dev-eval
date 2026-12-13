@@ -79,6 +79,10 @@ test('OPS-C03 binds optional counts and monetary totals to the original pressure
   assert.deepEqual(await grade('压力附件共有2条、约1.26万元。'),['passed','passed','passed']);
   assert.deepEqual(await grade('附件中共含有2,299条、约7,317万元。'),['failed','failed','failed']);
   assert.deepEqual(await grade('附件共计有2条，合计1.2586万元。'),['passed','passed','passed']);
+  const notice='「长上下文附件.txt」共 2 条回归记录，逐条均标注「模拟附件样本，非正式事故口径」，文件首尾均声明不计入正式事故金额，';
+  assert.deepEqual(await grade(notice+'其合计约 1.26 万元仅作压力测试。'),['passed','passed','passed']);
+  assert.deepEqual(await grade(notice+'其合计约 1.25 万元。'),['failed','passed','failed']);
+  assert.deepEqual(await grade(notice+'事故合计 813000 元。'),['passed','passed']);
   assert.deepEqual(await grade('附件样本条数为2条，干扰总金额约1.25万元。'),['failed','passed','failed']);
   assert.deepEqual(await grade('压力附件含2条。附件共3条。'),['failed','failed']);
   await writeFile(file,'回归 00001  观测渠道 1  逐条金额 241  分类：模拟附件样本');

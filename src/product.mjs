@@ -5,29 +5,15 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import {
+  isElectronExecutable,
+  lookupPosixDesktop,
+  parseWindowsTcpListenerPids,
+  windowsTcpListenerPids,
+} from './platform-process.mjs';
 
 const exec = promisify(execFile);
-const desktopListenAddresses=['127.0.0.1','[::1]','0.0.0.0','[::]'];
-
-export function parseWindowsTcpListenerPids(netstat,port,addresses=desktopListenAddresses) {
-  const local=new Set(addresses.map(address=>address+':'+port));
-  const owners=new Set();
-  for (const line of netstat.split(/\r?\n/)) {
-    const row=/^\s*TCP\s+(\S+)\s+(?:0\.0\.0\.0:0|\[::\]:0)\s+\S(?:.*\S)?\s+(\d+)\s*$/i.exec(line);
-    if (!row || !local.has(row[1])) continue;
-    // With -a (without -q), the wildcard peer with port zero identifies a listener.
-    // The state column can be localized, so only its position is used here.
-    const pid=Number(row[2]);
-    if (pid>0 && pid<=0xffffffff) owners.add(pid);
-  }
-  return [...owners];
-}
-
-export async function windowsTcpListenerPids(port,signal,addresses) {
-  const binary=path.join(process.env.SystemRoot || 'C:\\Windows','System32','netstat.exe');
-  const {stdout}=await exec(binary,['-ano'],{windowsHide:true,timeout:2500,maxBuffer:2*1024*1024,signal});
-  return parseWindowsTcpListenerPids(stdout,port,addresses);
-}
+export { parseWindowsTcpListenerPids, windowsTcpListenerPids };
 
 async function lookupWindowsDesktop(cdpUrl,signal) {
   if (process.platform!=='win32' || !cdpUrl) return null;
@@ -86,14 +72,19 @@ if($current.Count -ne 1 -or [int]$current[0] -ne $owner -or !$recheck -or !$rech
   return instance;
 }
 
-async function resolveRuntimeProfile(config,lookup,signal) {
+async function lookupDesktop(cdpUrl, signal) {
+  if (process.platform === 'win32') return lookupWindowsDesktop(cdpUrl, signal);
+  return lookupPosixDesktop(cdpUrl, signal);
+}
+
+async function resolveRuntimeProfile(config,lookup,signal,{platform=process.platform}={}) {
   const instance=await lookup(config.cdpUrl,signal);
   if (!instance) return null;
   const root=await realpath(config.clientRoot);
   const exe=await realpath(instance.exe);
   const relative=path.relative(root,exe);
   if (!Number.isInteger(instance.pid) || instance.pid<=0 || !relative || path.isAbsolute(relative) ||
-      relative.split(path.sep)[0]==='..' || path.basename(exe).toLowerCase()!=='electron.exe') {
+      relative.split(path.sep)[0]==='..' || !isElectronExecutable(exe, platform)) {
     throw Error('调试端口的 Electron 进程与被测工作树不一致');
   }
   const appRoot=await realpath(path.join(root,'apps','desktop','electron'));
@@ -116,10 +107,11 @@ async function resolveRuntimeProfile(config,lookup,signal) {
   if (configured && path.relative(userDataDir,configured)!=='') {
     throw Error('配置的 Electron 用户目录与当前调试进程不一致');
   }
-  return {pid:instance.pid,userDataDir};
+  const creationId = instance.creationTicks ?? instance.creationId ?? null;
+  return {pid:instance.pid, userDataDir, ...(creationId ? {creationId} : {})};
 }
 
-export async function inspectProduct(config,{live=true,signal,lookupDesktop=lookupWindowsDesktop}={}) {
+export async function inspectProduct(config,{live=true,signal,lookupDesktop:lookup=lookupDesktop,platform=process.platform}={}) {
   const root = config.clientRoot;
   const meta = { checkout: root, traceFiles: [], warnings: [] };
   try {
@@ -144,7 +136,7 @@ export async function inspectProduct(config,{live=true,signal,lookupDesktop=look
     const {resolveElectronUserDataDir} = await mod('packages/mobilework-paths/index.mjs');
     const {createDesktopPathContext} = await mod('apps/desktop/electron/desktop-path-context.mjs');
     const {dataDirName} = identity.resolveAppIdentity({dev:true});
-    const runtime=live?await resolveRuntimeProfile(config,lookupDesktop,signal):null;
+    const runtime=live?await resolveRuntimeProfile(config,lookup,signal,{platform}):null;
     const userData=runtime?.userDataDir || config.electronUserData ||
       resolveElectronUserDataDir(process.env,{dev:true,homeDir:homedir(),dirName:dataDirName});
     const paths = createDesktopPathContext({systemHomeDir:homedir(), userDataDir:userData, dataDirName, dev:true});

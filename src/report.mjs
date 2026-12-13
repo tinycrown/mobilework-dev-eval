@@ -1,9 +1,12 @@
 import path from 'node:path';
 import { atomicWrite, cleanText, saveJson } from './storage.mjs';
+import { renderNetworkReport } from './network-report.mjs';
 import { compareValidation, summarizeValidation } from './validation.mjs';
 import { flowStageLabels, renderValidation } from './validation-report.mjs';
 import { hasApprovalAssist, hasAutoApprovalFailure, hasQuestionAssist, hasQuestionFailure, passesStrictCase } from './grade.mjs';
 import { flowStageNames, summarizeFlowMetrics } from './flow-metrics.mjs';
+import { summarizeRunModelEfficiencyFromDisk } from './model-efficiency.mjs';
+import { buildEnvironmentFingerprint, compareRuns, renderPerfAndCompareMarkdown } from './perf-compare.mjs';
 
 const labels = {
   planned: '已列入计划', queued: '等待执行', running: '执行中', completed: '执行结束', blocked: '受阻',
@@ -59,6 +62,11 @@ export function present(row) {
   const businessPassed=business==='passed';
   const evidence=row.grading?.evidence ?? 'missing';
   const approvalAssists=turns.flatMap(turn => (turn.approval_assists ?? []).map(item => ({ turn: turn.index, ...item })));
+  const lateApprovals=turns.flatMap(t => (t.late_approvals ?? []).map(a => ({
+    turn:t.index, requestId:a.requestId, kind:a.kind, status:a.status, detected_at:a.detected_at,
+    elapsed_ms:a.elapsed_ms, auto_failed:Boolean(a.auto_failed), clicked_at:a.clicked_at ?? null,
+    reason:a.reason ? cleanText(a.reason) : null,
+  })));
   const questions=turns.flatMap(t=>(t.question_events??[]).map(e=>({
     turn:t.index,questionId:e.questionId,callId:e.callID,toolStatus:e.status,
     ...(e.timed_out_at ? {timeoutSource:t.question_timeout?.source,timeoutSeconds:t.question_timeout?.seconds,
@@ -108,6 +116,7 @@ export function present(row) {
     elapsedMs: row.started_at && row.ended_at ? row.ended_at - row.started_at : null,
     started:row.started_at!=null,
     ...(approvalAssists.length ? { approvalAssists } : {}),
+    ...(lateApprovals.length ? { lateApprovals } : {}),
     ...(questions.length ? {questions} : {}),
     reason: flowDiagnostic ?? completedReason,
     flowReason: row.status==='completed' ? null : flowDiagnostic,
@@ -133,11 +142,37 @@ export function present(row) {
   };
 }
 
+function renderStageResources(alignment) {
+  const entries = Object.entries(alignment ?? {});
+  if (!entries.length) return [];
+  const names = {model_request:'助手步骤', tool_execution:'工具执行', overlap:'助手与工具重叠',
+    unknown:'未归因', lateSettlement:'补结算'};
+  const status = {ok:'已采集', partial:'部分缺测', insufficient_samples:'样本不足'};
+  const mib = bytes => Number.isFinite(bytes) ? (bytes / 1048576).toFixed(2) : null;
+  const lines = ['', '## 分阶段资源观测', '',
+    '按用例 ID 和时间窗关联采样。助手步骤已扣除与工具重叠的时间。隔离用例只统计隔离进程，补结算单列，回落期剔除。', '',
+    '| 用例 | 进程范围 | 阶段 | 时长 ms | 采样条数 | OS 有效 | CDP 有效 | 常驻峰值 MiB | CPU 均值 % | JS 堆峰值 MiB | 状态 |',
+    '| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |'];
+  for (const [id, item] of entries) {
+    const isolated = item.scope === 'isolated';
+    for (const [key, name] of Object.entries(names)) {
+      const bucket = key === 'lateSettlement' ? item.lateSettlement : item.stages?.[key];
+      if (!bucket || (!bucket.durationMs && !bucket.sampleCount)) continue;
+      lines.push('| ' + [id, isolated ? '隔离' : '桌面', name, bucket.durationMs, bucket.sampleCount,
+        bucket.osValidSamples, isolated ? '不适用' : bucket.cdpValidSamples,
+        mib(bucket.residentPeakBytes), bucket.cpuAvgPercent, mib(bucket.jsHeapPeakBytes),
+        status[bucket.status] ?? bucket.status].map(cell).join(' | ') + ' |');
+    }
+  }
+  return lines;
+}
+
 export async function writeReport(dir, state, rows, {plan, baseline}={}) {
   const cases = rows.map(present);
   const flowCompleted=cases.filter(c=>c.flowStatus==='completed').length;
   const flowMetrics = summarizeFlowMetrics(rows);
-  const result = {...state, cases, flowMetrics, counts: {
+  const modelEfficiency = await summarizeRunModelEfficiencyFromDisk(rows, dir);
+  const result = {...state, cases, flowMetrics, modelEfficiency, counts: {
     total: cases.length, completed:flowCompleted, flowCompleted,
     verificationPassed: cases.filter(c=>c.verificationStatus==='passed').length,
     verificationFailed: cases.filter(c=>c.verificationStatus==='failed').length,
@@ -160,9 +195,13 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
     preconditionUnmet: cases.filter(c => c.status === 'precondition-unmet').length,
     cancelledBeforeStart:cases.filter(c=>c.status==='cancelled' && !c.started).length,
   }};
+  result.environmentFingerprint = buildEnvironmentFingerprint(result);
   if (plan) {
     result.validation = summarizeValidation(plan, rows);
     if (baseline && state.ended_at) result.comparison = compareValidation(result, baseline);
+  }
+  if (baseline && state.ended_at) {
+    result.perfComparison = compareRuns(result, baseline);
   }
   await saveJson(path.join(dir, 'run.json'), result);
   const lines = ['# Dev 客户端自动化测试', '', '执行编号 ' + state.runId,
@@ -174,6 +213,7 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
     lines.push('', '已启用审批辅助模式（--approval-assist）：完全访问模式下若自动审批超时退回手工，脚本在通过安全门禁后仅代点一次「允许一次」以继续采集后续链路；但自动审批失败仍独立记录，且该用例 strictPassed 强制为 false。');
   }
   if (state.target?.rendererBundle === 'compiled') lines.push('', '使用编译后的客户端前端。');
+  if (state.promptAdjustments?.length) lines.push('', '补充交付要求 · '+state.promptAdjustments.join('、'));
   if (state.target?.rendererBundle === 'vite-dev') lines.push('', '使用 Vite 开发前端。');
   if (state.error) lines.push('', '运行诊断：' + cleanText(state.error.message));
   if (state.product?.runtimeBindingError) {
@@ -246,6 +286,21 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
       '| 用例 | 观测项 | 结果 | 证据说明 |', '| --- | --- | --- | --- |');
     for (const c of observedCases) for (const item of c.observations) {
       lines.push('| ['+c.case_id+']('+c.result+') | '+[item.code,labels[item.status],item.detail].map(cell).join(' | ')+' |');
+    }
+  }
+  const lateApprovalCases=cases.filter(c=>c.lateApprovals?.length);
+  if (lateApprovalCases.length) {
+    const statuses={observed:'仅观测', clicked:'已点击', 'not-assisted':'未接管',
+      unconfirmed:'点击未确认', stopped:'已中止并清卡'};
+    lines.push('', '## 补结算期间的审批', '',
+      '按原回合记录审批。发现到最后一次观察的间隔单独列出，接管点击不等同于 HTTP 回执。', '',
+      '| 用例 | 回合 | 审批 ID | 类型 | 发现时间 UTC | 已观察 ms | 自动失败证据 | 状态 | 原因 |',
+      '| --- | ---: | --- | --- | --- | ---: | --- | --- | --- |');
+    for (const c of lateApprovalCases) for (const a of c.lateApprovals) {
+      const detected = a.detected_at == null ? null : new Date(a.detected_at);
+      const timestamp = Number.isFinite(detected?.getTime()) ? detected.toISOString() : null;
+      lines.push('| ' + [c.case_id, a.turn, a.requestId, a.kind, timestamp, a.elapsed_ms,
+        a.auto_failed ? '有' : '未观察到', statuses[a.status] ?? a.status, a.reason].map(cell).join(' | ') + ' |');
     }
   }
   const assistedCases=cases.filter(c=>c.approvalAssists?.length);
@@ -509,7 +564,10 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
         r.case_id + '（SSE=' + r.env_load_at_start.openWorkspaceSSE + '，在途请求=' + r.env_load_at_start.openRequests + '）').join('、') + '。');
     }
   }
+  lines.push(...renderNetworkReport(result.networkAnalysis));
   if (result.validation) lines.push(...renderValidation(result.validation,result.comparison));
+  lines.push(...renderPerfAndCompareMarkdown(result));
+  lines.push(...renderStageResources(result.performance?.stageAlignment));
   if(rows.some(r=>r.special)) {
     lines.push('', '## 专项验收', '');
     for(const r of rows.filter(row=>row.special)) {

@@ -87,7 +87,8 @@ test('fallback fixture executes model-format SQL against unseen rows and seriali
 test('replay reports stopped transcript and completed new generation independently',async t=>{
   const {runSpecialFaults}=await import('../src/special-faults.mjs');
   const {sha256File}=await import('../src/hash.mjs');
-  const config=JSON.parse(await readFile(new URL('../config.json',import.meta.url),'utf8'));
+  const {loadConfig}=await import('../src/config.mjs');
+  const config=await loadConfig();
   const file=path.join(path.resolve(config.datasetRoot),'mobilework/04-models/inputs/stream-reply.json');
   let digest;
   try{

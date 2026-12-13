@@ -144,7 +144,8 @@ test('QA approval never clicks for modified paths, extra calls, unrelated reques
 });
 
 test('product asks for the QA Markdown fixture in default mode while a plain external read is automatic',async t=>{
-  const config=JSON.parse(await readFile(new URL('../config.json',import.meta.url),'utf8'));
+  const {loadConfig}=await import('../src/config.mjs');
+  const config=await loadConfig();
   const bun=resolveBun(config),cwd=path.resolve(config.clientRoot,'apps/app');
   try{
     await access(bun);

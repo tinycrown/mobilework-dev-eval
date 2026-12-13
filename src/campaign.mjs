@@ -5,10 +5,14 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { prepareCases, gradeCase } from './cases.mjs';
 import { createCollector } from './collector.mjs';
+import { networkReport } from './network-report.mjs';
 import { inspectProduct, compareBuild } from './product.mjs';
+import { alignResourceSamplesToCases } from './perf-align.mjs';
+import { appendPerfHistory } from './perf-compare.mjs';
+import { createPerfSampler } from './perf-sampler.mjs';
 import { lockClient } from './lock.mjs';
 import { isCdpUnavailable } from './lib-cdp.mjs';
-import { errorDetail, saveJson } from './storage.mjs';
+import { cleanText, errorDetail, saveJson } from './storage.mjs';
 import { writeReport } from './report.mjs';
 import { passesStrictCase } from './grade.mjs';
 import { runSpecialCase } from './special-cases.mjs';
@@ -118,7 +122,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
     questionTimeoutSeconds:config.questionTimeoutSeconds ?? 60 };
   const rows = [];
   const persistReport = () => writeReport(runDir,state,rows,{plan:config.validationPlan,baseline});
-  let jobs = [], client, collector, release, finalReport;
+  let jobs = [], client, collector, release, finalReport, perfSampler;
   async function closeDesktop() {
     const closing = client;
     client = undefined;
@@ -132,6 +136,8 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
       state.dataset_sha256 = jobs.find(job=>job.catalog_sha256)?.catalog_sha256 ?? null;
       state.recovery_catalog_sha256 = jobs.find(job=>job.recovery_catalog_sha256)?.recovery_catalog_sha256 ?? null;
       state.builtin_catalog_sha256 = jobs.find(job=>job.builtin_catalog_sha256)?.builtin_catalog_sha256 ?? null;
+      const adjustments=jobs.map(job=>job.prompt_adjustment).filter(Boolean);
+      if(adjustments.length)state.promptAdjustments=adjustments;
       for (const job of jobs) {
         const row = initialRow(job);
         rows.push(row);
@@ -165,7 +171,19 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
       state.error={message:'所选用例均缺少专项驱动，详见逐题记录。'};
     } else {
       const logFiles=[...new Set([...state.product.traceFiles,...config.logFiles])];
-      collector=createCollector(runDir,{logFiles,productTraceFiles:state.product.traceFiles});
+      collector=createCollector(runDir,{logFiles,productTraceFiles:state.product.traceFiles,
+        readMessageConflict:(id,origin)=>client?.readMessageConflict?.(id,origin)});
+      const needsDesktop=jobs.some(job=>!job.blockedReason && usesDesktop(job));
+      perfSampler=createPerfSampler({
+        runDir,
+        enabled: mode === 'run' && Boolean(config.perf),
+        intervalMs: config.perfIntervalMs ?? 5000,
+        cooldownSeconds: config.perfCooldownSeconds ?? [],
+        getDesktopRuntime: needsDesktop ? () => state.product?.desktopRuntime ?? null : undefined,
+        readCdpMetrics: needsDesktop ? opts => client?.healthy ? client.readPerformanceMetrics?.(opts) : null : undefined,
+        isCdpBusy: () => Boolean(client?.interacting),
+      });
+      try { await perfSampler.start(); } catch { /* perf never blocks business run */ }
       let permanentDesktopError, lastConnectError, originalDesktop;
       async function getDesktop(attachSignal=signal) {
         attachSignal.throwIfAborted();
@@ -233,13 +251,13 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
       }
       if (mode==='probe') await getDesktop();
       let pendingDesktop;
-      async function recheckDesktop(scope,{reconnect=true}={}) {
+      async function recheckDesktop(scope,{reconnect=true,late=false}={}) {
         if (!pendingDesktop) return;
         const {job,row,save}=pendingDesktop;
         try {
           const desktop=reconnect ? await getDesktop(scope) : client;
           if (desktop?.healthy===false) return;
-          if (!await desktop?.reconcileTransition?.(job,row,{signal:scope,save})) return;
+          if (!await desktop?.reconcileTransition?.(job,row,{signal:scope,save,late})) return;
           signal.throwIfAborted();
           row.desktop_transition_guard={...row.desktop_transition_guard,status:'resolved',confirmed_at:Date.now()};
           if (row.flow_recovery?.status==='completed' && desktopFlowConfirmed(job,row)) {
@@ -278,7 +296,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
           delete state.desktopTransitionGuard;
           delete state.error;
           pendingDesktop=undefined;
-          log('['+job.case_id+'] 已通过只读核对确认原桌面状态');
+          log('['+job.case_id+'] 已确认原桌面状态');
         } catch (error) {
           if (error.code==='DESKTOP_TARGET_CHANGED') {
             permanentDesktopError=Object.assign(error,{blocked:true});
@@ -309,13 +327,19 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
         let lastProgress=null;
         const progressScore=p=>p ? [p.assistantCount??0, p.completedTools??0, p.replyChars??0] : null;
         const advanced=(prev,next)=>Boolean(next && (!prev || next[0]>prev[0] || next[1]>prev[1] || next[2]>prev[2]));
-        log('['+job.case_id+'] 已受理的原轮观测中断，正在只读核对原请求');
+        log('['+job.case_id+'] 已受理的原轮观测中断，正在核对原请求'+
+          (approvalAssist && job.permission_mode==='full' ? '（允许核验并接管本题普通审批）' : '（只读）'));
+        const lateGuard=row.desktop_transition_guard;
+        lateGuard.late_started_at=startedAt;
+        lateGuard.original_ended_at=row.ended_at;
+        perfSampler?.setPhase?.('late-settlement',job.case_id);
         const recoveryController=new AbortController();
         const recovery=AbortSignal.any([signal, recoveryController.signal]);
         try {
           while (!recovery.aborted && Date.now()<idleDeadline && Date.now()<hardDeadline) {
             const remaining=Math.max(1, Math.min(idleDeadline, hardDeadline)-Date.now());
-            await recheckDesktop(AbortSignal.any([recovery, AbortSignal.timeout(Math.min(6000, remaining))]));
+            const scopeMs=approvalAssist && job.permission_mode==='full' ? 15000 : 6000;
+            await recheckDesktop(AbortSignal.any([recovery, AbortSignal.timeout(Math.min(scopeMs, remaining))]),{late:true});
             signal.throwIfAborted();
             if (!pendingDesktop || permanentDesktopError) break;
             const nextProgress=progressScore(row.desktop_transition_guard?.last_progress);
@@ -330,6 +354,9 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
           }
         } finally {
           recoveryController.abort();
+          perfSampler?.setPhase?.('idle',null);
+          row.desktop_transition_guard.late_ended_at=Date.now();
+          await saveJson(job.result_path,row);
         }
       }
       state.status=mode==='probe'?'ready':'running';
@@ -373,6 +400,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
             continue;
           }
           row.status='running'; row.started_at=Date.now();
+          try { await perfSampler?.enterCase(job.case_id, 'running'); } catch { /* isolated */ }
           if (usesDesktop(job) && typeof collector.snapshotHealth === 'function') {
             const snap = collector.snapshotHealth();
             if (snap.totalRequests > 0 || snap.openWorkspaceSSE > 0) row.env_load_at_start = snap;
@@ -392,6 +420,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
           try {
             if (job.special_driver) {
               await runSpecialCase(job,row,{signal:scope,save,config:{...config,runDir},product:state.product,
+                perfSampler,
                 getDesktop:()=>getDesktop(scope)});
             } else {
               const desktop=await getDesktop(scope);
@@ -428,6 +457,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
             if(turn?.status==='running'){turn.status=row.status;turn.ended_at=Date.now();turn.reason=row.reason;}
           } finally {
             deadline.dispose?.();
+            try { await perfSampler?.leaveCase(job.case_id); } catch { /* isolated */ }
             const pendingReply=pendingDesktopReplyRecovery(job,row);
             const guard=row.desktop_transition_guard ?? (usesDesktop(job) ? desktopTransitionGuard(row.turns,row) : null)
               ?? (pendingReply ? {status:'unresolved',reason:'DESKTOP_REPLY_READBACK_UNCONFIRMED',
@@ -476,10 +506,30 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
       await saveJson(jobs[i].result_path,row);
     }
   } finally {
+    // Freeze business end time BEFORE cooldown so cooldown wait never inflates business duration,
+    // while keeping desktop CDP connection and lock alive during cooldown observation.
+    state.ended_at = Date.now();
+    if (perfSampler?.enabled) {
+      try {
+        if (!signal.aborted && (config.perfCooldownSeconds?.length ?? 0) > 0) {
+          await perfSampler.runCooldown(config.perfCooldownSeconds, signal);
+        }
+        const perfSummary = await perfSampler.finalize();
+        perfSummary.stageAlignment = alignResourceSamplesToCases(perfSampler.getSamples(), rows, {
+          intervalMs: config.perfIntervalMs ?? 5000,
+          isolatedCaseIds: new Set(jobs.filter(job=>!usesDesktop(job)).map(job=>job.case_id)),
+        });
+        state.performance = perfSummary;
+      } catch (error) {
+        state.performance = { status: 'failed', samples: 0, skipped: 0, errors: 1, coverage: 0, error: cleanText(error?.message || String(error)) };
+      }
+    }
     await closeDesktop();
     try {
       if (collector) {
         state.capture=await collector.close();
+        const timing=await networkReport(runDir,state.capture.networkTimeline,{serverLog:config.networkServerLog});
+        if(timing)state.networkAnalysis=timing;
         if (state.capture.writeErrors || state.capture.observerErrors) {
           state.captureError={message:'采集异常：写入错误 '+state.capture.writeErrors+' 次，事件解析错误 '+state.capture.observerErrors+' 次。'};
         }
@@ -498,8 +548,8 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
       }
     } catch(error) {state.captureError=errorDetail(error);}
     try { await release?.(); } finally {
-      state.ended_at=Date.now();
       finalReport = await persistReport();
+      if (mode === 'run') await appendPerfHistory(config.outputDir, finalReport);
     }
   }
   log('报告 '+path.join(runDir,'报告.md'));

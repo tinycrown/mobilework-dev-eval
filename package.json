@@ -10,7 +10,7 @@
     "start": "node src/main.mjs",
     "joint": "node src/main.mjs --config config.joint-22.json",
     "test": "node --test --test-concurrency=2 test/*.test.mjs",
-    "test:python": "python test/office-audit-label.test.py",
+    "test:python": "node scripts/run-python-test.mjs",
     "plan": "node src/main.mjs --plan",
     "probe": "node src/main.mjs --probe"
   }

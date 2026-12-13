@@ -8,11 +8,19 @@ export async function loadConfig(file = path.join(projectRoot, 'config.json'), o
   const configFile = path.resolve(file);
   const root = path.dirname(configFile);
   const json = JSON.parse((await readFile(configFile, 'utf8')).replace(/^\uFEFF/, ''));
-  const config = { questionMode:'first', questionTimeoutSeconds:60, ...json, ...overrides };
+  const config = { questionMode:'first', questionTimeoutSeconds:60, perf:false, perfIntervalMs:5000, perfCooldownSeconds:[], ...json, ...overrides };
   if (!['first','manual'].includes(config.questionMode)) throw Error('questionMode 仅支持 first 或 manual');
   if (!Number.isSafeInteger(config.questionTimeoutSeconds) || config.questionTimeoutSeconds<1 ||
       config.questionTimeoutSeconds*1000>2147483647) throw Error('questionTimeoutSeconds 应为有效的正整数秒数');
   if (config.approvalAssist!==undefined && typeof config.approvalAssist!=='boolean') throw Error('approvalAssist 应为布尔值');
+  if (typeof config.perf!=='boolean') throw Error('perf 应为布尔值');
+  if (!Number.isSafeInteger(config.perfIntervalMs) || config.perfIntervalMs<250 || config.perfIntervalMs>60000) {
+    throw Error('perfIntervalMs 应为 250 到 60000 之间的正整数毫秒数');
+  }
+  if (!Array.isArray(config.perfCooldownSeconds) ||
+      config.perfCooldownSeconds.some(v => !Number.isSafeInteger(v) || v < 0 || v > 3600)) {
+    throw Error('perfCooldownSeconds 应为 0 到 3600 之间的整数秒数组');
+  }
   for (const key of ['clientRoot', 'datasetRoot', 'outputDir']) {
     if (typeof config[key] !== 'string' || !config[key].trim()) throw Error('配置缺少目录 ' + key);
     config[key] = path.resolve(root, config[key]);
@@ -31,6 +39,10 @@ export async function loadConfig(file = path.join(projectRoot, 'config.json'), o
   }
   if (!Array.isArray(config.logFiles) || config.logFiles.some(item => typeof item !== 'string' || !item.trim())) throw Error('logFiles 应为 NDJSON 文件路径数组');
   config.logFiles = config.logFiles.map(item => path.resolve(root, item));
+  if (config.networkServerLog != null) {
+    if (typeof config.networkServerLog !== 'string' || !config.networkServerLog.trim()) throw Error('networkServerLog 应为本地服务计时文件路径');
+    config.networkServerLog=path.resolve(root,config.networkServerLog);
+  }
   if (config.electronUserData !== undefined) {
     if (typeof config.electronUserData !== 'string' || !config.electronUserData.trim()) throw Error('electronUserData 应为目录路径');
     config.electronUserData = path.resolve(root, config.electronUserData);

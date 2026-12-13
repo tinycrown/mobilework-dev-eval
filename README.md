@@ -75,10 +75,66 @@ $env:MOBILEWORK_ENV = 'prod'
 
 ## 提交、恢复与切题
 
+- 主用例超时后，脚本在有界时间内继续核对原请求。补结算默认只读，无需重发。原提交、会话、用户轮、工具和当前界面都能匹配，并已观察到客户端自动放行失败时，`--approval-assist` 可对同一张普通审批卡点击一次“允许一次”。切走页面、重新绑定失败、沙箱审批或申请归属不明时不会代点。接管后即使交付成功，严格验收也保留失败。
+- 补结算期间的 Shell 审批和包含空片段的 Shell 审批都要求独立检查原命令。仅支持用受限 PowerShell 语法读取本题已声明并已生成的产物、解析 JSON、统计字符和输出字段。不能验证时保留原因。客户端的放行回执全部被取消且卡片仍挂起时，脚本重新核对原工具与唯一待办，只清理确认属于本题的挂起会话。详见 `turn.late_approvals`、`approval_assists` 和 `approval_cleanup`。
+
 - 在本题新建工作区首次打开权限选择器时，脚本只识别产品欢迎指引和对应的跳过确认，取消勾选“不再提示”后退出。其他弹窗继续阻止权限切换。
 - 续问在派发前失败时，脚本最多点击一次本题的重发按钮。重发后若新失败卡片仍在，间隔至少两秒再次核对原会话和 HTTP 记录。确认两次都未派发时记录 `DESKTOP_RESEND_NOT_DISPATCHED`。有提交迹象或记录冲突时继续跟踪或暂停切题。
 - 引擎恢复轮将原始 HTTP 回执绑定到 `submitted_message_id`，用 `messageID` 追踪后续回复。原错误和恢复快照分别保存。业务内容可单独通过，严格验收保留原始错误。
 - INT-02 和 INT-03 在使用默认时限且已收到 204 的情况下，如果到期时本轮唯一的子任务在最近 60 秒内才开始运行，最多追加一次 60 秒。报告和用例文件记录 `approval_grace`。用户或数据集指定的时限始终优先。
+
+## 性能复测
+
+联合基线中的 OPS-C03 原题面可能没有写明复盘文件名。若该题的验收清单明确要求 `处置复盘.md`，驱动会在发题时补上这个交付要求。数据集原题面保存在 `case.json`，实际发题内容保存在 `job.json`，`run.json` 的 `promptAdjustments` 会记录补充内容。两次运行的交付要求有差异时，对比表只列原值。
+
+```sh
+node src/main.mjs --case OPS-C03 --approval-assist --perf --perf-interval 1000 --perf-cooldown 30,60
+node src/main.mjs --case BND-SES-03 --perf --perf-interval 1000
+```
+
+按实际环境指定 `--config` 与 `--cdp`。对照旧批次时加 `--compare <上次运行目录>`。前两条命令分别需要桌面测试窗口和隔离回放夹具。
+
+- 原始采样在 `resource-samples.ndjson`，按 `ts` 对齐。OS 和 CDP 独立计数，每个适用的采样时点只计一次。启动或点击期间可能缺样，报告保留实际覆盖率。纯隔离用例不采集外部桌面窗口。
+- `performance.cases` 记录单题峰值与增量，`performance.stageAlignment` 按助手和工具时间窗汇总。超时后的样本沿用原题 ID，标记为 `late-settlement` 并单列。批末回落不进入业务期峰值。短任务可能只有一个样本，不能据此推断 CPU 占用或泄漏。
+- 首轮回执与重试轮按消息、工具标识去重。未完成批次不判定总体提速、资源改善或 Token 降低。阶段缺样、重试回执缺失与环境差异需结合报告单独核对。
+
+### 工作区轮询与普通审批的网络诊断
+
+桌面采集默认额外保存 `network-timeline.ndjson`。它独立记录本机已识别的 API 路由、匿名源编号、工作区和审批标识、CDP 单调时钟、预检关联、连接及收发时序。保留历史工作区请求，但不把它们塞进用例待匹配队列。文件不保存请求头、原始 URL、参数或正文。运行结束生成 `network-analysis.json` 和报告分段表。单个输入文件超过 48 MiB 时仅保留原始时间线，采集异常单列。批次报告中的发送前耗时可能含预检、调度、建连与连接池等待。无响应时保留缺测，不能据此断定请求未到服务端。
+
+会话消息 GET 返回 409 时，每批最多抽取三次本机小型 JSON 错误的已缓存响应，仅记录标准 MW 错误码及已知代际或身份错误码。读取不发起新的 HTTP 请求，未取得的原因保持未知。
+
+如需复现工作区数量对照，请使用当前检出的 Electron 开发环境和已启动的同版本本地预览页。以下为 PowerShell 示例。预览端口、空闲 CDP 端口和输出目录按本机调整。专用进程在临时目录创建独立配置，不清理原工作区。测试会注册真实 QA 工作区并向模型发题。
+
+```powershell
+# 终端一。启动后确认专用 QA 窗口已登录、可见、无草稿
+New-Item -ItemType Directory runs/network-lab
+$env:MOBILEWORK_ENV='prod'
+$env:MW_MOMA_DIRECT='1'
+node scripts/start-network-qa.mjs runs/network-lab http://localhost:5191 9276 config.joint-22.json
+
+# 终端二。只在独立 QA 窗口使用，启动 Chromium 连接池事件采集
+node scripts/observe-sockets.mjs runs/network-lab
+
+# 终端三。每批新建的当前题会计入下一档历史数
+$lab='runs/network-lab'
+foreach ($n in 0,10,30,60) {
+  node scripts/network-ladder.mjs $lab seed $n
+  if ($LASTEXITCODE) { throw '工作区数量或身份未确认' }
+  node src/main.mjs --config "$lab/runtime.json" --case OPS-C03 --approval-assist --output "$lab/qa$n"
+  if ($LASTEXITCODE) { throw '请检查当前批次报告' }
+  node scripts/network-ladder.mjs $lab observe $n
+  if ($LASTEXITCODE) { throw '只读探测未完成' }
+}
+node scripts/network-ladder.mjs $lab burst 60
+New-Item -ItemType File "$lab/stop-tracing"
+# 待终端二退出后，关闭专用 QA 窗口并汇总
+node scripts/network-matrix.mjs $lab
+```
+
+每档保留一个默认工作区，历史数只统计起跑前的 QA。新增历史目录初始为空。每题结束后的 46 秒配对读比较渲染层与独立 Node 连接的 `GET /workspaces`。可选的 `burst` 只读实验固定最后一档的已注册工作区，交替改变同时发出的摘要查询数，报告 `valid` 标记受并发干扰或采样偏移过大的轮次。配对探测只用于定位，不能替代真实审批。
+
+专用启动脚本从进程输出提取服务计时并自动配置 `networkServerLog`。仅以工作区、审批 ID 和唯一时间窗关联审批。独立跟踪每 30 秒轮换一次，只对无丢失、路由与标识一致、连接 ID 一致且发送时间相差不超过 2 ms 的唯一记录合并。连接池等待区间从申请到绑定，可能含建连。只有 Chromium 的 `SOCKET_POOL_STALLED_MAX_SOCKETS_PER_GROUP` 事件算作命中同组连接数上限。`summary.json` 中的 `matched` 给出有效分母，缺测和跨窗未配对请求不能按零等待解释。
 
 ## 会话与交付恢复
 

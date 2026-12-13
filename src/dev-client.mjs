@@ -10,6 +10,7 @@ import {failureSurface,observeFailedAttempt,ownsStalledTool,productFailureError}
 import {readWorkerFailure} from './worker-failure.mjs';
 import {readSessionQuestions,reconcileQuestionReplies} from './question-assist.mjs';
 import {cleanupQuestion} from './question-timeout.mjs';
+import {checkLateApproval} from './late-approval.mjs';
 
 const shellProbe = `({bridge:typeof window.__MOBILEWORK_ELECTRON__?.invokeDesktop==="function",
   vite:!!document.querySelector('script[src*="/@vite/client"]'),
@@ -428,7 +429,12 @@ export async function connectDev(config,{signal=new AbortController().signal,att
       }
     }
     let pendingSubmission;
-    async function reconcileTransition(job,row,{signal:local,save}) {
+    let interactions=0;
+    async function interact(action){
+      interactions++;
+      try{return await action();}finally{interactions--;}
+    }
+    async function reconcileTransition(job,row,{signal:local,save,late=false}) {
       if (pendingSubmission?.row===row) pendingSubmission.sample?.();
       try {
         const guard=desktopTransitionGuard(row.turns,row);
@@ -470,6 +476,29 @@ export async function connectDev(config,{signal=new AbortController().signal,att
           if (!list || list.pending.some(q=>q.sessionID===turn.sessionId)) return false;
         }
         if (turn && !terminal) {
+          if (late && pendingSubmission?.row===row && createdWorkspaces.has(row.workspaceId) &&
+              recovery?.turn===turn && !navigation && row.status==='timeout' && job.permission_mode==='full' &&
+              !job.scenario_id && !job.special_driver && Array.isArray(messages) &&
+              messages.findLast(m=>m.info?.role==='user')?.info.id===turn.messageID) {
+            const caseDir=path.dirname(job.result_path);
+            await observeEngine(messages,turn,save,caseDir);
+            const last=messages.findLast(m=>m.info?.parentID===turn.messageID && m.info?.role==='assistant');
+            if (last?.parts?.some(p=>p.type==='tool' && p.state?.status==='running')) {
+              const base='/workspace/'+encodeURIComponent(row.workspaceId)+'/mobilecoder';
+              const args=['#/workspace/'+encodeURIComponent(row.workspaceId)+'/session/'+encodeURIComponent(turn.sessionId),
+                turn.messageID].map(v=>JSON.stringify(v)).join(',');
+              const surface=await evaluateReadOnly(client,'('+failureSurface.toString()+')('+args+')',{signal:local});
+              if(surface?.pending){
+                const requests=pendingSubmission.rows;
+                await checkLateApproval({job,ws:{id:row.workspaceId,path:folder},network:requests,
+                  client,save,signal:local,interact,approvalAssist:config.approvalAssist,
+                  readEngine:route=>currentApi.request('GET',base+route,undefined,local),
+                  cleanup:()=>cleanupStalledApproval(row,turn,requests,save,local,caseDir)
+                },turn,messages,surface);
+                if(turn.approval_cleanup?.status==='confirmed')return !desktopTransitionGuard(row.turns,row);
+              }
+            }
+          }
           if (navigation || turn.submit_channel==='desktop-loopback-engine' || turn.submission_http_status!==204 ||
               !turn.engine_user_message_observed_at || messages?.some(m=>m.info?.parentID===turn.messageID)) return false;
           const route='#/workspace/'+encodeURIComponent(row.workspaceId)+'/session/'+encodeURIComponent(turn.sessionId);
@@ -597,6 +626,7 @@ export async function connectDev(config,{signal=new AbortController().signal,att
         return !desktopTransitionGuard(row.turns,row);
       } finally {
         if (pendingSubmission?.row===row) {
+          if(late)row.workspace_network=compactNetworkRows(pendingSubmission.rows);
           if (!desktopTransitionGuard(row.turns,row) && !pendingDesktopReplyRecovery(job,row)) {
             pendingSubmission=undefined;
             network.reset();
@@ -606,12 +636,32 @@ export async function connectDev(config,{signal=new AbortController().signal,att
       }
     }
 
+    const perfEnabledClients = new WeakSet();
     return {
       targetInfo,close,
       reconcileTransition,
+      get interacting(){return interactions>0;},
       get healthy(){return !closed && client.healthy;},
       get connectionBinding(){return [targetInfo.targetId,targetInfo.origin,...api.binding];},
       probeHealth:({signal:probeSignal=signal,timeoutMs=1500}={})=>evaluate(client,healthProbe,{signal:probeSignal,timeoutMs}),
+      async readMessageConflict(requestId,origin) {
+        if(closed||!client?.healthy||origin!==api.origin)return null;
+        const {body,base64Encoded}=await client.send('Network.getResponseBody',{requestId},{timeoutMs:750});
+        if(typeof body!=='string'||body.length>32768)return null;
+        const data=JSON.parse(base64Encoded?Buffer.from(body,'base64').toString('utf8'):body);
+        return {code:data?.code,causeCode:data?.causeCode};
+      },
+      async readPerformanceMetrics({signal:perfSignal=signal,timeoutMs=1500}={}) {
+        if (closed || !client?.healthy) return null;
+        const limit = AbortSignal.timeout(timeoutMs);
+        const scoped = perfSignal ? AbortSignal.any([perfSignal, limit]) : limit;
+        if (!perfEnabledClients.has(client)) {
+          await client.send('Performance.enable', {}, { signal: scoped, timeoutMs });
+          perfEnabledClients.add(client);
+        }
+        const reply = await client.send('Performance.getMetrics', {}, { signal: scoped, timeoutMs });
+        return Array.isArray(reply?.metrics) ? reply.metrics : null;
+      },
       async run(job,row,{signal:caseSignal,save,exercise=exerciseDesktopJob}){
         if(job.blockedReason)throw blocked(job.blockedReason);
         const local=AbortSignal.any([signal,caseSignal]);
@@ -734,7 +784,7 @@ export async function connectDev(config,{signal=new AbortController().signal,att
           function probeWorkspaceEngine(requestSignal) {
             return api.request('GET',engineBase+'/global/health',undefined,AbortSignal.any([local,requestSignal]));
           }
-          await exercise({job,row,ws,peer,client:boundedClient,cleanupClient,signal:local,campaignSignal:signal,
+          await exercise({job,row,ws,peer,client:boundedClient,cleanupClient,signal:local,campaignSignal:signal,interact,
             approvalAssist:Boolean(config.approvalAssist),
             questionMode:config.questionMode ?? 'first',
             questionTimeoutSeconds:config.questionTimeoutSeconds ?? 60,
