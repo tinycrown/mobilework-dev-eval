@@ -33,18 +33,27 @@ try {
     all: { type: 'boolean' }, 'local-only': { type: 'boolean' }, compare: { type: 'string' }, strict: { type: 'boolean' },
     'client-root': { type: 'string' }, cdp: { type: 'string' }, list: { type: 'boolean' },
     'max-flow-errors': { type: 'string' },
+    'approval-assist': { type: 'boolean' },
+    'question-mode': { type: 'string' },
+    'question-timeout-seconds': { type: 'string' },
     plan: { type: 'boolean' }, probe: { type: 'boolean' }, help: { type: 'boolean' },
   } });
   if (values.help) {
     console.log('node src/main.mjs [--module <编号> | --chain <编号> | --all] [--local-only] [--compare <基线目录或 run.json>]');
     console.log('  [--case <编号>] [--suite recovery|local-recovery] [--client-root <工作树>] [--cdp <本机地址>]');
-    console.log('  [--config <文件>] [--output <记录目录>] [--strict] [--max-flow-errors <正整数>] [--plan | --probe | --list]');
+    console.log('  [--config <文件>] [--output <记录目录>] [--strict] [--approval-assist] [--max-flow-errors <正整数>] [--plan | --probe | --list]');
     console.log('  默认以流程执行结果决定退出码，--strict 同时要求业务断言、链路证据和适用的人工复核通过。');
+    console.log('  --approval-assist 在完全访问模式下自动审批失败退回手工时按安全条件接管点击一次，保留产品失败证据且严格验收仍不通过。');
+    console.log('  --question-mode first|manual 桌面追问默认逐题选择第一项，manual 只记录并等待人工应答。');
+    console.log('  --question-timeout-seconds <正整数> 每次追问的独立等待秒数，默认 60 秒。');
   } else if (values.list) {
     listContracts();
   } else {
     if (values.plan && values.probe) throw Error('--plan 与 --probe 只能选一个');
     const overrides = {};
+    if (values['question-mode'] !== undefined) overrides.questionMode = values['question-mode'];
+    if (values['question-timeout-seconds'] !== undefined) overrides.questionTimeoutSeconds = Number(values['question-timeout-seconds']);
+    if (values['approval-assist'] !== undefined) overrides.approvalAssist = values['approval-assist'];
     if (values.output) overrides.outputDir = path.resolve(values.output);
     if (values['client-root']) overrides.clientRoot = path.resolve(values['client-root']);
     if (values.cdp) overrides.cdpUrl = values.cdp;

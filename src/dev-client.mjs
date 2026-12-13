@@ -3,9 +3,13 @@ import {realpath,writeFile} from 'node:fs/promises';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {connectSocket,evaluate,evaluateReadOnly,isCdpUnavailable,loopbackUrl} from './lib-cdp.mjs';
 import {clearFailedDraft,exerciseDesktopJob,inventory} from './dev-turn.mjs';
-import {createNetworkObserver,desktopTransitionGuard,exactDesktopTerminal,measureDesktopStage,observeEngine,operationIdHeader,pendingDesktopNavigation,pendingDesktopReplyRecovery,readLateDesktopReply,readSubmissionOperationId,reconcileDesktopReply,recordDesktopPromptRequest,recordResultVerification} from './dev-observation.mjs';
+import {createNetworkObserver,desktopTransitionGuard,exactDesktopTerminal,hasActiveLaterSessionTurn,measureDesktopStage,observeEngine,operationIdHeader,pendingDesktopNavigation,pendingDesktopReplyRecovery,readLateDesktopReply,readSubmissionOperationId,reconcileDesktopReply,recordDesktopPromptRequest,recordResultVerification,turnProgressFingerprint} from './dev-observation.mjs';
 import {cleanText,errorDetail} from './storage.mjs';
 import {findPromptReceipt} from './submission-receipt.mjs';
+import {failureSurface,observeFailedAttempt,ownsStalledTool,productFailureError} from './desktop-settlement.mjs';
+import {readWorkerFailure} from './worker-failure.mjs';
+import {readSessionQuestions,reconcileQuestionReplies} from './question-assist.mjs';
+import {cleanupQuestion} from './question-timeout.mjs';
 
 const shellProbe = `({bridge:typeof window.__MOBILEWORK_ELECTRON__?.invokeDesktop==="function",
   vite:!!document.querySelector('script[src*="/@vite/client"]'),
@@ -168,6 +172,11 @@ export async function serverApi(client, signal, waitMs, startupScope=signal) {
         body:data===undefined?undefined:JSON.stringify(data)});
     } catch (error) {
       checkDeadline(error);
+      const cause=error.cause?.code;
+      if(['ECONNRESET','ECONNREFUSED','EPIPE','UND_ERR_SOCKET'].includes(cause)){
+        throw Object.assign(Error(method+' '+u.pathname+' 工作区服务连接中断（'+cause+'）',{cause:error}),
+          {code:'WORKSPACE_CONNECTION_LOST'});
+      }
       throw error;
     }
     const readReceipt=()=>({status:r.status,...readSubmissionOperationId(r.status,r.headers.get(operationIdHeader))});
@@ -205,10 +214,18 @@ async function ownWorkspace(api,folder,runDir,name,signal) {
   const actual=await realpath(folder);
   const rel=path.relative(await realpath(runDir),actual);
   if(!rel||rel==='..'||rel.startsWith('..'+path.sep)||path.isAbsolute(rel))throw Error('工作区应位于本批输出目录内');
+  let inventory=null;
   const find=async()=>{
     const list=await api.request('GET','/workspaces',undefined,signal);
     const items=list.items??list.workspaces;
     if(!Array.isArray(items))throw Error('工作区登记接口缺少列表');
+    if(!inventory){
+      inventory={
+        total:items.length,
+        qaCount:items.filter(w=>typeof w.name==='string' && w.name.startsWith('QA ')).length,
+        existingIds:items.filter(w=>typeof w.id==='string' && !(typeof w.path==='string' && path.relative(actual,w.path)==='')).map(w=>w.id),
+      };
+    }
     return items.find(w=>typeof w.path==='string' && path.relative(actual,w.path)==='');
   };
   let ws=await find();
@@ -219,7 +236,19 @@ async function ownWorkspace(api,folder,runDir,name,signal) {
     ws??=await find();
   }
   if(!ws?.id||ws.workspaceType==='remote')throw Error('新建测试工作区未在本地登记表中出现');
-  return {id:ws.id,path:actual};
+  return {id:ws.id,path:actual,inventory};
+}
+
+function compactNetworkRows(rows) {
+  let abortedSnapshots=0;
+  return rows.filter(n=>{
+    if(n.method==='OPTIONS')return false;
+    if(n.method==='GET' && n.path?.endsWith('/snapshot') && n.error==='net::ERR_ABORTED'){
+      abortedSnapshots++;
+      return abortedSnapshots<=5;
+    }
+    return true;
+  });
 }
 
 async function awaitPublishedWorkspaces(client, ids, signal) {
@@ -276,9 +305,10 @@ async function stopOwnTurn(client,row,turn) {
   }.toString()+')('+JSON.stringify('#/workspace/'+encodeURIComponent(row.workspaceId)+'/session/'+encodeURIComponent(turn.sessionId))+','+JSON.stringify(turn.messageID)+')');
 }
 
-export async function connectDev(config,{signal=new AbortController().signal,attachSignal=signal,onEvent=()=>{}}={}) {
+export async function connectDev(config,{signal=new AbortController().signal,attachSignal=signal,onEvent=()=>{},onWorkspacesObserved=()=>{}}={}) {
   // A case can cancel startup without cancelling a connection already shared with later cases.
   const startupSignal=attachSignal===signal?signal:AbortSignal.any([signal,attachSignal]);
+  let inventoryReported=false;
   const network=createNetworkObserver(onEvent);
   const {client:initial,targetInfo,socketUrl}=await connectPage(config,startupSignal,network.observe);
   let client=initial;
@@ -337,6 +367,7 @@ export async function connectDev(config,{signal=new AbortController().signal,att
         if(closed || !candidate.healthy) throw blocked('CDP 连接已断开','CDP_CONNECTION_LOST');
         api=replacement;
         client=candidate;
+        network.attached();
         active=true;
       }catch(error){
         candidate.close();
@@ -344,6 +375,58 @@ export async function connectDev(config,{signal=new AbortController().signal,att
       }
     }
 
+    async function readFailure(workspaceId,turn,after,scope) {
+      // A diagnostic probe must never consume the remaining reply budget or cause a resend.
+      const probe=deadline(4000,scope);
+      try {
+        const worker=await readWorkerFailure({product:config.product,accountId:api.binding[1],
+          turn,after,through:Date.now(),signal:probe});
+        if(!worker)return null;
+        const route='/workspace/'+encodeURIComponent(workspaceId)+'/sessions/'+encodeURIComponent(turn.sessionId)+'/snapshot';
+        const snapshot=await api.request('GET',route,undefined,probe);
+        return {worker,snapshot:snapshot?.item};
+      }catch(error){
+        scope.throwIfAborted();
+        turn.failure_probe_error=errorDetail(error);
+        return null;
+      }
+    }
+    async function cleanupStalledApproval(row,turn,requests,save,scope,caseDir) {
+      if(!createdWorkspaces.has(row.workspaceId) || turn.approval_cleanup)return;
+      const current=await serverApi(client,signal,config.connectTimeoutMs,scope);
+      if(!sameServerBinding(api,current))return;
+      const ws=encodeURIComponent(row.workspaceId),sid=encodeURIComponent(turn.sessionId);
+      const root='/workspace/'+ws+'/mobilecoder';
+      const session='/session/'+sid;
+      const read=path=>current.request('GET',root+path,undefined,scope);
+      const args=['#/workspace/'+ws+'/session/'+sid,turn.messageID].map(x=>JSON.stringify(x)).join(',');
+      const card=()=>evaluateReadOnly(client,'('+failureSurface.toString()+')('+args+')',{signal:scope});
+      const [pending,messages]=await Promise.all([read('/permission'),read(session+'/message')]);
+      const surface=await card();
+      if(!ownsStalledTool({turn,workspaceId:row.workspaceId,requests,pending,messages,surface}))return;
+      const cleanup=turn.approval_cleanup={status:'requested',requested_at:Date.now(),requestId:surface.pending.requestId};
+      const ack=await current.request('POST',root+session+'/abort',{},scope);
+      if(ack!==true)return;
+      turn.stop_requested=true;
+      cleanup.acknowledged_at=Date.now();
+      await save();
+      // A 200 on abort is not a terminal. Require a matching assistant and the pending UI to clear.
+      for(let i=0;i<5;i++){
+        const [after,permissions]=await Promise.all([read(session+'/message'),read('/permission')]);
+        const terminal=exactDesktopTerminal(after,turn);
+        const ui=await card();
+        if(terminal?.info?.error?.name==='MessageAbortedError' && terminal.info.id===turn.assistant_message_id &&
+            after.findLast(m=>m.info?.role==='user')?.info.id===turn.messageID &&
+            ui?.stopped && !ui.pending && Array.isArray(permissions) && !permissions.some(p=>p.sessionID===turn.sessionId)){
+          await observeEngine(after,turn,save,caseDir);
+          cleanup.status='confirmed';
+          turn.ended_at=cleanup.confirmed_at=Date.now();
+          turn.desktop_submit_state='settled';
+          return;
+        }
+        await sleep(500,undefined,{signal:scope});
+      }
+    }
     let pendingSubmission;
     async function reconcileTransition(job,row,{signal:local,save}) {
       if (pendingSubmission?.row===row) pendingSubmission.sample?.();
@@ -370,8 +453,38 @@ export async function connectDev(config,{signal=new AbortController().signal,att
           return currentApi.request('GET',route.pathname+route.search,undefined,local);
         };
         let messages=turn && await readMessages(turn);
+        if (turn && Array.isArray(messages)) {
+          const progress=turnProgressFingerprint(messages,turn);
+          if (progress && row.desktop_transition_guard) row.desktop_transition_guard.last_progress=progress;
+          if (hasActiveLaterSessionTurn(messages,turn)) {
+            turn.later_session_turn_pending=true;
+            return false;
+          }
+        }
         let terminal=turn && exactDesktopTerminal(messages,turn);
-        if (turn && !terminal) return false;
+        if (turn?.question_timeout) {
+          if (!terminal || messages.findLast(m=>m.info?.role==='user' && m.info.sessionID===turn.sessionId)?.info.id!==turn.messageID) return false;
+          const base='/workspace/'+encodeURIComponent(row.workspaceId)+'/mobilecoder';
+          const list=await readSessionQuestions({ws:{path:folder},
+            readEngine:route=>currentApi.request('GET',base+route,undefined,local)},turn,local);
+          if (!list || list.pending.some(q=>q.sessionID===turn.sessionId)) return false;
+        }
+        if (turn && !terminal) {
+          if (navigation || turn.submit_channel==='desktop-loopback-engine' || turn.submission_http_status!==204 ||
+              !turn.engine_user_message_observed_at || messages?.some(m=>m.info?.parentID===turn.messageID)) return false;
+          const route='#/workspace/'+encodeURIComponent(row.workspaceId)+'/session/'+encodeURIComponent(turn.sessionId);
+          const args=[route,turn.messageID].map(value=>JSON.stringify(value)).join(',');
+          const surface=await evaluateReadOnly(client,'('+failureSurface.toString()+')('+args+')',{signal:local});
+          const requests=pendingSubmission?.row===row ? pendingSubmission.rows : row.workspace_network??[];
+          if (!await observeFailedAttempt({turn,workspaceId:row.workspaceId,requests,surface,save,signal:local,
+            readFailure:(...args)=>readFailure(row.workspaceId,...args)})) return false;
+          row.original_timeout={status:row.status,ended_at:row.ended_at,error:row.error};
+          row.error=errorDetail(productFailureError(turn));
+          row.status=turn.status='failed';
+          row.reason=turn.reason=row.error.message;
+          row.ended_at=turn.ended_at=turn.product_failure.confirmedAt;
+          return !desktopTransitionGuard(row.turns,row);
+        }
         if (recovery && recovery.turn === turn && !terminal.info.error) {
           const recovered=await reconcileDesktopReply(job,row,{
             firstMessages:messages, readMessages, readOutputs:inventory, save, caseDir:path.dirname(job.result_path), signal:local,
@@ -386,6 +499,9 @@ export async function connectDev(config,{signal=new AbortController().signal,att
           if (recovered) return true;
         }
         const verifyRoute=navigation ?? (turn?.submit_channel==='desktop-loopback-engine' ? null : turn);
+        let rendererConfirmed=false;
+        const allowRouteChangedEngineOnly=Boolean(turn && !navigation && !turn.question_timeout && !job.scenario_id &&
+          row.error?.code==='DESKTOP_REPLY_ROUTE_CHANGED' && !terminal.info.error && terminal.info.finish==='stop');
         if (verifyRoute) {
           if ((verifyRoute.workspaceId && verifyRoute.workspaceId!==row.workspaceId) ||
               !verifyRoute.sessionId || !verifyRoute.messageID) return false;
@@ -395,16 +511,20 @@ export async function connectDev(config,{signal=new AbortController().signal,att
               return false;
             const visible=el=>el.getClientRects().length && !el.closest('[aria-hidden="true"]');
             if([...document.querySelectorAll('button[aria-label="停止"]')].some(visible)) return false;
+            if([...document.querySelectorAll('div[class*="--mw-question-panel-border"]')].some(visible)) return false;
             if(checkApproval && [...document.querySelectorAll('[data-permission-request-id], [data-testid="sandbox-approval-panel"]')]
               .some(el=>visible(el) && !el.closest('[data-session-messages]'))) return false;
             const users=[...document.querySelectorAll('[data-session-messages="true"]:not([aria-hidden="true"]) [data-message-role="user"][data-message-id]')].filter(visible);
             return users.at(-1)?.dataset.messageId===userId;
           }.toString()+')('+[route,row.workspaceId,verifyRoute.messageID,Boolean(job.scenario_id)].map(value=>JSON.stringify(value)).join(',')+')',{signal:local});
-          if (!verified) return false;
+          if (verified) rendererConfirmed=true;
+          else if (!allowRouteChangedEngineOnly) return false;
         }
-        if (turn && recovery?.turn===turn) {
+        if (turn && (recovery?.turn===turn || turn.retry_recovery || turn.later_session_turn_pending || turn.question_timeout || allowRouteChangedEngineOnly)) {
           // A newer assistant may have replaced the terminal while CDP checked the idle transcript.
           messages=await readMessages(turn);
+          if (hasActiveLaterSessionTurn(messages,turn))return false;
+          if (turn.question_timeout && messages.findLast(m=>m.info?.role==='user' && m.info.sessionID===turn.sessionId)?.info.id!==turn.messageID) return false;
           const confirmed=exactDesktopTerminal(messages,turn);
           if (!confirmed || confirmed.info.id!==terminal.info.id || confirmed.info.time.completed!==terminal.info.time.completed ||
             confirmed.info.finish!==terminal.info.finish || Boolean(confirmed.info.error)!==Boolean(terminal.info.error)) return false;
@@ -422,10 +542,31 @@ export async function connectDev(config,{signal=new AbortController().signal,att
             turn.engine_terminal_verified_assistant_id=terminal.info.id;
             turn.assistant_message_id=terminal.info.id;
           }
+          if (!rendererConfirmed && allowRouteChangedEngineOnly) {
+            const observedAt=turn.engine_terminal_observed_at ?? Date.now();
+            turn.engine_terminal_observed_at=observedAt;
+            turn.route_changed_at??=turn.ended_at ?? observedAt;
+            turn.ended_at=Math.max(turn.ended_at ?? 0, observedAt);
+            turn.assistant_message_id=terminal.info.id;
+            turn.text=(terminal.parts??[]).filter(part=>part.type==='text' && !part.synthetic && !part.ignored)
+              .map(part=>part.text).join('');
+            if (job.output_dir && job.expected?.files?.length) {
+              await recordResultVerification(row,'引擎结束时的产物快照',async()=>{
+                turn.outputs=await inventory(job.output_dir,job.expected.files);
+                turn.engine_output_assistant_id=terminal.info.id;
+              },local);
+            }
+          }
           turn.desktop_submit_state='settled';
+          if(turn.question_timeout && rendererConfirmed){
+            turn.question_cleanup={...turn.question_cleanup,status:'settled-late',confirmed_at:Date.now()};
+            delete turn.pending_question;
+          }
+          if(turn.retry_recovery)turn.retry_recovery.transition_confirmed_at=Date.now();
           turn.desktop_settlement_readback={at:Date.now(),assistant_id:terminal.info.id,finish:terminal.info.finish??null,
-            engine_error:!!terminal.info.error,renderer_confirmed:!!verifyRoute};
-          if (recovery?.turn===turn && verifyRoute && terminal.info.finish==='stop' && !terminal.info.error &&
+            engine_error:!!terminal.info.error,renderer_confirmed:rendererConfirmed,
+            ...(!rendererConfirmed && allowRouteChangedEngineOnly ? {reason:'route-changed'} : {})};
+          if (recovery?.turn===turn && rendererConfirmed && terminal.info.finish==='stop' && !terminal.info.error &&
             !job.special_driver && !job.scenario_id) {
             const at=Date.now();
             const original_turn={status:turn.status,ended_at:turn.ended_at,reason:turn.reason,
@@ -443,7 +584,8 @@ export async function connectDev(config,{signal=new AbortController().signal,att
             turn.ended_at=at;
             row.flow_recovery={status:'completed',turnIndex:turn.index,confirmed_at:at,
               elapsed_ms:Math.max(0,at-original_turn.ended_at),original_turn,evidence:{workspaceId:row.workspaceId,
-                sessionId:turn.sessionId,messageID:turn.messageID,assistant_id:terminal.info.id,finish:terminal.info.finish,
+                sessionId:turn.sessionId,messageID:turn.messageID,submitted_message_id:recovery.receipt.messageID,
+                assistant_id:terminal.info.id,finish:terminal.info.finish,
                 engine_completed_at:terminal.info.time.completed,request_id:recovery.receipt.request_id,
                 http_status:204,operationId:recovery.receipt.operationId??null,renderer_reply_confirmed:false}};
           }
@@ -528,6 +670,7 @@ export async function connectDev(config,{signal=new AbortController().signal,att
             }
             api=current;
             const ws=await ownWorkspace(api,job.workspace,config.runDir,'QA '+job.case_id+' '+job.run_id.slice(0,8),local);
+            if(!inventoryReported && ws.inventory){inventoryReported=true;onWorkspacesObserved(ws.inventory);}
             row.workspaceId=ws.id;
             const peer=job.peerWorkspace?await ownWorkspace(api,job.peerWorkspace,config.runDir,'QA '+job.case_id+' B '+job.run_id.slice(0,8),local):null;
             if(peer)row.peerWorkspaceId=peer.id;
@@ -592,6 +735,10 @@ export async function connectDev(config,{signal=new AbortController().signal,att
             return api.request('GET',engineBase+'/global/health',undefined,AbortSignal.any([local,requestSignal]));
           }
           await exercise({job,row,ws,peer,client:boundedClient,cleanupClient,signal:local,campaignSignal:signal,
+            approvalAssist:Boolean(config.approvalAssist),
+            questionMode:config.questionMode ?? 'first',
+            questionTimeoutSeconds:config.questionTimeoutSeconds ?? 60,
+            readFailure:(...args)=>readFailure(ws.id,...args),
             readEngine,engineWrite,readWorkspace,readWorkspaceSessions,probeWorkspaceEngine,save,network:rows,
             workspaceServiceOrigin:api.origin,
             registerSubmissionObserver: reconcile=>{reconcileDesktopSubmission=reconcile;}});
@@ -599,11 +746,17 @@ export async function connectDev(config,{signal=new AbortController().signal,att
           reconcileDesktopSubmission?.();
           const turn=row.turns.at(-1);
           const diagnostics=[];
+          if(network.closedAt && !local.aborted && !turn?.product_failure &&
+              (isCdpUnavailable(e) || e.code==='WORKSPACE_CONNECTION_LOST' || e.message==='fetch failed')){
+            close();
+            e=Object.assign(Error('桌面目标已关闭，原轮状态须保留待核对',{cause:e}),{code:'DESKTOP_TARGET_CLOSED'});
+          }
           const unavailable=!client.healthy || isCdpUnavailable(e) || e.code==='DESKTOP_TARGET_CHANGED';
           const diagnosticClient=()=>scopedClient(()=>client,deadline(3000,signal));
           if(unavailable){
             const submitted=turn?.submitted_at!=null;
             row.desktop_failure={stage:submitted?'after-submit':'before-submit',code:e.code,method:e.method};
+            if(network.closedAt)row.desktop_failure.target_closed_at=network.closedAt;
             if(!submitted)e.blocked=true;
             row.draft_cleanup={status:'preserved',reason:'desktop-unavailable'};
           }else{
@@ -614,11 +767,29 @@ export async function connectDev(config,{signal=new AbortController().signal,att
           if(turn?.status==='running'){
             turn.status=e.blocked?'blocked':local.aborted||e.name==='TimeoutError'?'timeout':'failed';turn.ended_at=Date.now();
             turn.reason=cleanText(e.message);
-            if(turn.sessionId)turn.network=rows.filter(n=>n.method!=='OPTIONS' && n.sessionId===turn.sessionId && n.started_at>=turn.started_at);
+            if(turn.sessionId)turn.network=compactNetworkRows(rows.filter(n=>n.sessionId===turn.sessionId && n.started_at>=turn.started_at));
             reconcileDesktopSubmission?.();
             const lateReplyPending=!signal.aborted && turn.status==='timeout' &&
               pendingDesktopReplyRecovery(job,{...row,status:'timeout',workspace_network:rows});
-            if(!unavailable&&turn.submit_channel!=='desktop-loopback-engine'&&e.code!=='APPROVAL_UI_IDENTITY_UNVERIFIED'&&!turn.abortReceipt&&
+            if(turn.question_timeout){
+              if(!unavailable && !signal.aborted && createdWorkspaces.has(row.workspaceId)){
+                try{
+                  // The case can expire before the question timer. Batch cancellation still wins.
+                  const scope=deadline(15000,signal);
+                  const current=await serverApi(client,signal,config.connectTimeoutMs,scope);
+                  if(sameServerBinding(api,current)){
+                    const base='/workspace/'+encodeURIComponent(row.workspaceId)+'/mobilecoder';
+                    await cleanupQuestion({turn,ws:{id:row.workspaceId,path:job.workspace},network:rows,client,signal:scope,save,
+                      readEngine:route=>current.request('GET',base+route,undefined,scope),caseDir:path.dirname(job.result_path)});
+                  }
+                }catch(err){diagnostics.push('追问超时清理: '+cleanText(err.message));}
+              }
+            }else if(!unavailable && e.code==='PERMISSION_AUTO_RESOLVE_STALLED' && !local.aborted){
+              try{await cleanupStalledApproval(row,turn,rows,save,deadline(15000,local),path.dirname(job.result_path));}
+              catch(err){diagnostics.push('审批挂起清理: '+cleanText(err.message));}
+            }else if(!unavailable&&!turn.product_failure&&turn.submit_channel!=='desktop-loopback-engine'&&
+                turn.desktop_submit_state!=='not-submitted'&&!turn.later_session_turn_pending&&
+                !['APPROVAL_UI_IDENTITY_UNVERIFIED','WORKSPACE_CONNECTION_LOST'].includes(e.code)&&!turn.abortReceipt&&
                 !turn.engine_terminal_observed_at&&turn.submission_correlation!=='ambiguous-http'&&!lateReplyPending){
               try{turn.stop_requested=await stopOwnTurn(diagnosticClient(),row,turn);}catch(err){diagnostics.push('stop: '+cleanText(err.message));}
             }
@@ -627,11 +798,12 @@ export async function connectDev(config,{signal=new AbortController().signal,att
           await save();throw e;
         }finally{
           reconcileDesktopSubmission?.();
-          row.workspace_network=rows.filter(n=>n.method!=='OPTIONS');
+          row.workspace_network=compactNetworkRows(rows);
+          for (const turn of row.turns) reconcileQuestionReplies(turn,row.workspaceId,row.workspace_network);
           const transition=desktopTransitionGuard(row.turns,row);
           if(transition) {
             row.desktop_transition_guard=transition;
-            pendingSubmission={row,sample:reconcileDesktopSubmission};
+            pendingSubmission={row,sample:reconcileDesktopSubmission,rows};
           } else network.reset();
           await save();
         }

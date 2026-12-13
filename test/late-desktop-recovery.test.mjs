@@ -64,6 +64,10 @@ test('only supported desktop final drivers and scoped after-submit disconnects c
   row.status=turn.status='failed';
   row.error={code:'CDP_CONNECTION_LOST'};
   assert.deepEqual(pendingDesktopReplyRecovery(job,row),{turn,receipt});
+  row.error={code:'WORKSPACE_CONNECTION_LOST'};
+  assert.deepEqual(pendingDesktopReplyRecovery(job,row),{turn,receipt});
+  row.error={code:'DESKTOP_TARGET_CLOSED'};
+  assert.equal(pendingDesktopReplyRecovery(job,row),null);
   row.error={code:'CDP_EVALUATION_ERROR'};
   assert.equal(pendingDesktopReplyRecovery(job,row),null);
 });
@@ -103,10 +107,11 @@ test('approval recovery waits for an observed terminal and excludes an unresolve
 test('late DOM probe binds the session, latest visible user, exact assistant body and stopped state',()=>{
   const body={innerText:'恢复的正文',getClientRects:()=>[{}],closest:()=>null};
   const user={...body,dataset:{messageId:messageID}};
-  const state={hash:route,workspaceId,users:[user],body,stop:[],approval:[]};
+  const state={hash:route,workspaceId,users:[user],body,stop:[],approval:[],question:[]};
   const context={location:{get hash(){return state.hash;}},localStorage:{getItem(){return state.workspaceId;}},
     CSS:{escape:value=>value}, document:{querySelectorAll(selector){
       if (selector==='button[aria-label="停止"]') return state.stop;
+      if (selector==='div[class*="--mw-question-panel-border"]') return state.question;
       if (selector.includes('[data-permission-request-id]')) return state.approval;
       if (selector.includes('[data-message-role="user"]')) return state.users;
       assert.match(selector,/\[data-message-id="msg_answer"\] \.markdown-content\.prose$/);
@@ -115,7 +120,7 @@ test('late DOM probe binds the session, latest visible user, exact assistant bod
   const probe=()=>runInNewContext('('+readLateDesktopReply.toString()+')(...args)',context);
   assert.equal(probe()?.text,body.innerText);
   for (const [key,value] of Object.entries({hash:route+'_other',workspaceId:'ws_other',
-    users:[user,{...user,dataset:{messageId:'msg_newer'}}],body:{...body,closest:()=>({hidden:true})},stop:[body]})) {
+    users:[user,{...user,dataset:{messageId:'msg_newer'}}],body:{...body,closest:()=>({hidden:true})},stop:[body],question:[body]})) {
     const old=state[key];state[key]=value;
     assert.equal(probe(),null,key);
     state[key]=old;

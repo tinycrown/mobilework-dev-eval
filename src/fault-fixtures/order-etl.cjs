@@ -23,9 +23,16 @@ function select(db, sql) {
     throw Error('仅接受单条只读数据查询');
   }
   const result = [];
-  for (const row of db.prepare(query).iterate()) {
-    if (result.length >= 4000) throw Error('查询输出行数超过本题上限');
-    result.push(row);
+  const statement = db.prepare(query);
+  try {
+    for (const row of statement.iterate()) {
+      if (result.length >= 4000) throw Error('查询输出行数超过本题上限');
+      result.push(row);
+    }
+  } finally {
+    // Node 22.15 can finalize a statement while its iterator is still in use.
+    // Keep it reachable through the iterator's cleanup, including on overflow.
+    void statement.sourceSQL;
   }
   return result;
 }

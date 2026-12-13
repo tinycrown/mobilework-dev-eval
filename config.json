@@ -3,6 +3,8 @@
   "datasetRoot": "../test_data/mobilework-eval-datasets/selected",
   "outputDir": "./runs",
   "cdpUrl": "http://127.0.0.1:9223",
+  "questionMode": "first",
+  "questionTimeoutSeconds": 60,
   "connectTimeoutMs": 45000,
   "loginTimeoutMs": 180000,
   "caseIds": [

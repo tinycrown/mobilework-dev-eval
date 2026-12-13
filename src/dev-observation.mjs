@@ -8,7 +8,8 @@ export const submissionObservationMs = 60000;
 
 export function recordDesktopPromptRequest(turn,request) {
   turn.sessionId=request.sessionId;
-  turn.messageID=request.messageID;
+  // Late 204 sampling must not move observation back to the failed engine turn.
+  if (!turn.submitted_message_id) turn.messageID=request.messageID;
   turn.submit_request_id=request.request_id??null;
   turn.operationId=request.operationId??null;
   turn.operation_id_source=turn.operationId?(request.operation_id_source??'request_header'):null;
@@ -57,10 +58,19 @@ export function pendingDesktopNavigation(row) {
   return {workspaceId:row.workspaceId,sessionId:evidence.sessionId,messageID:evidence.parent_message_id};
 }
 
+function needsRetrySettlement(turn) {
+  const retry=turn.retry_recovery;
+  return turn.later_session_turn_pending || (retry && !retry.transition_confirmed_at &&
+    ['waiting','unrecovered','failed'].includes(retry.status));
+}
+
 export function desktopTransitionGuard(turns, row) {
   const turn = turns.find(candidate => {
-    if (!Number.isFinite(candidate.submitted_at) || candidate.desktop_submit_state === 'not-submitted') return false;
+    if (!Number.isFinite(candidate.submitted_at)) return false;
     if (candidate.submission_correlation === 'ambiguous-http') return true;
+    if (candidate.desktop_submit_state === 'not-submitted') return false;
+    if (candidate.question_timeout && candidate.desktop_submit_state!=='settled') return true;
+    if (needsRetrySettlement(candidate)) return true;
     if (candidate.status === 'completed' || candidate.desktop_submit_state === 'settled') return false;
     if (candidate.submit_channel === 'desktop-loopback-engine') {
       return !(candidate.engine_user_message_verified_at && candidate.engine_terminal_verified_at);
@@ -70,6 +80,8 @@ export function desktopTransitionGuard(turns, row) {
   });
   if (!turn) return pendingDesktopNavigation(row) ? {status:'unresolved',reason:'DESKTOP_NAVIGATION_UNCONFIRMED'} : null;
   const reason = turn.submission_correlation === 'ambiguous-http' ? 'SUBMISSION_AMBIGUOUS' :
+    turn.question_timeout ? 'QUESTION_SETTLEMENT_UNCONFIRMED' :
+    needsRetrySettlement(turn) ? 'RETRY_SETTLEMENT_UNCONFIRMED' :
     turn.engine_terminal_observed_at ? (turn.desktop_user_message_observed_at ? 'DESKTOP_REPLY_READBACK_UNCONFIRMED' : 'DESKTOP_ROUTE_UNCONFIRMED') :
       turn.submission_http_status === 204 ? 'ENGINE_TERMINAL_UNCONFIRMED' : 'SUBMISSION_RECEIPT_UNCONFIRMED';
   return {status:'unresolved', reason, turnIndex:turn.index};
@@ -99,6 +111,35 @@ export function exactDesktopTerminal(messages, turn) {
     (info.error || (info.finish && !['tool-calls','unknown'].includes(info.finish))) ? reply : null;
 }
 
+export function hasActiveLaterSessionTurn(messages, turn) {
+  if (!Array.isArray(messages) || !turn?.sessionId || !turn?.messageID) return false;
+  const sessionUsers = messages.filter(m => m?.info?.sessionID === turn.sessionId && m.info.role === 'user');
+  const originalIndex = sessionUsers.findIndex(m => m.info.id === turn.messageID);
+  if (originalIndex < 0) return false;
+  const laterUsers = sessionUsers.slice(originalIndex + 1);
+  return laterUsers.some(user => {
+    const replies = messages.filter(m => m?.info?.sessionID === turn.sessionId && m.info.role === 'assistant' &&
+      m.info.parentID === user.info.id && !m.info.summary);
+    const last = replies.at(-1)?.info;
+    return !(last?.id && Number.isFinite(last.time?.completed) &&
+      (last.error || (last.finish && !['tool-calls','unknown'].includes(last.finish))));
+  });
+}
+
+export function turnProgressFingerprint(messages, turn) {
+  if (!Array.isArray(messages) || !turn?.sessionId || !turn?.messageID) return null;
+  const assistants = messages.filter(m => m?.info?.sessionID === turn.sessionId && m.info.role === 'assistant' &&
+    m.info.parentID === turn.messageID && !m.info.summary);
+  let completedTools = 0, replyChars = 0;
+  for (const m of assistants) {
+    for (const part of m.parts ?? []) {
+      if (part?.type === 'tool' && (part.state?.status === 'completed' || part.state?.status === 'error')) completedTools++;
+      if (part?.type === 'text' && !part.synthetic && !part.ignored && typeof part.text === 'string') replyChars += part.text.length;
+    }
+  }
+  return { assistantCount: assistants.length, completedTools, replyChars };
+}
+
 function approvalAllowsLateReadback(job, row, turn) {
   if (!job.scenario_id) return true;
   if (!['permission','permission-deny'].includes(job.scenario_id) ||
@@ -125,7 +166,7 @@ export function pendingAcceptedDesktopSettlement(row) {
   const guard=desktopTransitionGuard(row.turns,row);
   if (!guard || guard.reason==='SUBMISSION_AMBIGUOUS' || row.status==='cancelled') return false;
   const turn=row.turns.find(item=>item.index===guard.turnIndex);
-  if (!turn || turn.stop_requested===true || turn.abortReceipt) return false;
+  if (!turn || turn.question_timeout || turn.stop_requested===true || turn.abortReceipt) return false;
   if (turn.submit_channel==='desktop-loopback-engine') {
     const receipt=turn.submission_receipt;
     return receipt?.status===204 && receipt.workspaceId===row.workspaceId &&
@@ -137,7 +178,7 @@ export function pendingAcceptedDesktopSettlement(row) {
 function desktopReadbackInterrupted(row, turn) {
   return (row.status==='timeout' && turn.status==='timeout') ||
     (['failed','blocked'].includes(row.status) && ['failed','blocked'].includes(turn.status) &&
-      row.error?.code==='CDP_CONNECTION_LOST');
+      ['CDP_CONNECTION_LOST','WORKSPACE_CONNECTION_LOST','DESKTOP_REPLY_ROUTE_CHANGED'].includes(row.error?.code));
 }
 
 export function pendingDesktopReplyRecovery(job, row) {
@@ -147,7 +188,7 @@ export function pendingDesktopReplyRecovery(job, row) {
       !Array.isArray(job.prompts) || !job.prompts.length ||
       !Array.isArray(turns) || turns.length !== job.prompts.length || pendingDesktopNavigation(row)) return null;
   const turn = turns.at(-1);
-  if (!desktopReadbackInterrupted(row,turn) || !Number.isFinite(turn.ended_at) ||
+  if (turn.question_timeout || !desktopReadbackInterrupted(row,turn) || !Number.isFinite(turn.ended_at) ||
       turn.desktop_submit_state === 'not-submitted' || turn.desktop_submit_state === 'settled' ||
       turn.submit_channel === 'desktop-loopback-engine' || turn.submission_correlation === 'ambiguous-http' ||
       turn.stop_requested === true || turn.abortReceipt || !/^ses_[\w-]+$/.test(turn.sessionId ?? '') ||
@@ -168,6 +209,7 @@ export function readLateDesktopReply(route, workspaceId, userId, assistantId, ch
   if (location.hash.split('?')[0] !== route || localStorage.getItem('openwork.react.activeWorkspace') !== workspaceId) return null;
   const visible = el => el.getClientRects().length > 0 && !el.closest('[aria-hidden="true"]');
   if ([...document.querySelectorAll('button[aria-label="停止"]')].some(visible)) return null;
+  if ([...document.querySelectorAll('div[class*="--mw-question-panel-border"]')].some(visible)) return null;
   if (checkApproval && [...document.querySelectorAll('[data-permission-request-id], [data-testid="sandbox-approval-panel"]')]
     .some(el => visible(el) && !el.closest('[data-session-messages]'))) return null;
   const transcript = '[data-session-messages="true"]:not([aria-hidden="true"])';
@@ -188,6 +230,7 @@ export async function recordResultVerification(row, label, verify, signal) {
 }
 
 function successfulDesktopTerminal(messages, turn) {
+  if (hasActiveLaterSessionTurn(messages,turn)) return null;
   const reply = exactDesktopTerminal(messages, turn);
   if (reply?.info.finish !== 'stop' || reply.info.error) return null;
   const text = (reply.parts ?? []).filter(part => part.type === 'text' && !part.synthetic && !part.ignored)
@@ -235,7 +278,8 @@ export async function reconcileDesktopReply(job, row, {firstMessages, readMessag
   delete turn.reason;
   row.flow_recovery = {status:'completed', turnIndex:turn.index, confirmed_at:at,
     elapsed_ms:Math.max(0, at-original_turn.ended_at), original_turn, evidence:{workspaceId:row.workspaceId,
-      sessionId:turn.sessionId, messageID:turn.messageID, assistant_id:confirmed.id, finish:confirmed.finish,
+      sessionId:turn.sessionId, messageID:turn.messageID, submitted_message_id:receipt.messageID,
+      assistant_id:confirmed.id, finish:confirmed.finish,
       engine_completed_at:confirmed.completed, request_id:receipt.request_id, http_status:receipt.http_status,
       operationId:current.receipt.operationId ?? null, visible_chars:visual.text.length}};
   await save();
@@ -341,6 +385,10 @@ export async function observeEngine(messages, turn, save, caseDir) {
   const answers=messages.filter(m=>sameSession(m) && m.info?.role==='assistant' && !m.info.summary && m.info.parentID===turn.messageID);
   const user=messages.find(m=>sameSession(m) && m.info?.role==='user' && m.info.id===turn.messageID);
   if(!user&&!answers.length)return;
+  // The original terminal snapshot may be unchanged when a new user starts.
+  // Check before the snapshot deduplication and before allowing a transition.
+  if(user && hasActiveLaterSessionTurn(messages,turn))turn.later_session_turn_pending=true;
+  else if(user)delete turn.later_session_turn_pending;
   const observedAt=Date.now();
   const receipt={
     sessionId:turn.sessionId,messageID:turn.messageID,
@@ -348,7 +396,9 @@ export async function observeEngine(messages, turn, save, caseDir) {
   };
   const checksum=createHash('sha256').update(JSON.stringify(receipt)).digest('hex');
   if (turn.last_snapshot_sha256===checksum) return;
-  const engineReceipt='turns/'+String(turn.index).padStart(2,'0')+'-engine.json';
+  const suffix=turn.retry_recovery?.first_engine_receipt || turn.submitted_message_id
+    ? '-recovery-engine.json' : '-engine.json';
+  const engineReceipt='turns/'+String(turn.index).padStart(2,'0')+suffix;
   await saveJson(path.join(caseDir,engineReceipt),receipt);
   Object.assign(turn,{engine_receipt:engineReceipt,last_snapshot_sha256:checksum,engine_observed_at:observedAt});
   if(user)turn.engine_user_message_observed_at??=observedAt;
@@ -359,6 +409,10 @@ export async function observeEngine(messages, turn, save, caseDir) {
     if (turn.assistant_message_id!==last.info.id || previous?.time?.completed!==last.info.time.completed ||
         previous?.finish!==last.info.finish) turn.engine_terminal_observed_at=observedAt;
     else turn.engine_terminal_observed_at??=observedAt;
+    if (!last.info.error && ['waiting','tracking'].includes(turn.retry_recovery?.status)) {
+      turn.retry_recovery.status='completed';
+      turn.retry_recovery.completed_at=observedAt;
+    }
   } else {
     delete turn.engine_terminal_observed_at;
   }
@@ -374,12 +428,18 @@ export async function observeEngine(messages, turn, save, caseDir) {
   await save();
 }
 
+export function questionAnswerDigest(answers) {
+  return createHash('sha256').update(JSON.stringify(answers)).digest('hex');
+}
+
 export function createNetworkObserver(onEvent) {
   let active=null;
+  let closedAt;
   const requests=new Map();
   const normalizedHeaders = headers =>
     Object.fromEntries(Object.entries(headers ?? {}).map(([name,value])=>[name.toLowerCase(),value]));
   function observe(method,p){
+    if(method==='Inspector.detached' && p.reason==='target_closed')closedAt=Date.now();
     // The collector extracts only allowed route/frame identifiers; it does not serialize raw CDP payloads.
     onEvent(method,p);
     if (method==='Network.requestWillBeSent') {
@@ -402,6 +462,9 @@ export function createNetworkObserver(onEvent) {
             row.requestedModel={providerID:clip(body.model.providerID,160),modelID:clip(body.model.modelID,160)};
           }
           if(url.pathname.includes('/permission/') && ['once','reject','always'].includes(body.reply))row.permission_reply=body.reply;
+          if(/\/mobilecoder\/question\/que_[\w-]+\/reply$/.test(url.pathname) && Array.isArray(body.answers)){
+            row.question_answers_sha256=questionAnswerDigest(body.answers);
+          }
         }catch{}
       }
       requests.set(p.requestId,{row, timestamp:p.timestamp,requestUrl:url.href});active.rows.push(row);
@@ -429,7 +492,10 @@ export function createNetworkObserver(onEvent) {
           if(validOperationId(header))Object.assign(row,{operationId:header,operation_id_source:'response_header'});
         }
       }
-      if(method==='Network.loadingFailed')row.error=clip(p.errorText,200);
+      if(method==='Network.loadingFailed'){
+        row.error=clip(p.errorText,200);
+        if(p.canceled===true)row.canceled=true;
+      }
       if(method==='Network.loadingFinished'||method==='Network.loadingFailed'){
         row.finished_at=Date.now();row.transferred_bytes=p.encodedDataLength;requests.delete(p.requestId);
       }
@@ -443,5 +509,6 @@ export function createNetworkObserver(onEvent) {
       }
     }
   }
-  return {observe,scope(origin,workspaceIds,rows){reset();active={origin,workspaceIds,rows};},reset};
+  return {observe,scope(origin,workspaceIds,rows){reset();active={origin,workspaceIds,rows};},reset,
+    get closedAt(){return closedAt;},attached(){closedAt=undefined;}};
 }

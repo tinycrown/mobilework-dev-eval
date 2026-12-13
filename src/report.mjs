@@ -2,7 +2,7 @@ import path from 'node:path';
 import { atomicWrite, cleanText, saveJson } from './storage.mjs';
 import { compareValidation, summarizeValidation } from './validation.mjs';
 import { flowStageLabels, renderValidation } from './validation-report.mjs';
-import { passesStrictCase } from './grade.mjs';
+import { hasApprovalAssist, hasAutoApprovalFailure, hasQuestionAssist, hasQuestionFailure, passesStrictCase } from './grade.mjs';
 import { flowStageNames, summarizeFlowMetrics } from './flow-metrics.mjs';
 
 const labels = {
@@ -29,13 +29,43 @@ const desktopStageLabels = {
 };
 
 function cell(value) { return String(value ?? '—').replace(/[|\n\r]/g, ' ').slice(0,500); }
+function routeUnconfirmed(turn) {
+  const settlement=turn.desktop_settlement_readback;
+  return settlement?.renderer_confirmed===false && settlement.reason==='route-changed';
+}
+
+function finalDesktopReadback(turn) {
+  if (routeUnconfirmed(turn)) return '切页后未确认';
+  const readback=turn.desktop_reply_readback;
+  if (readback?.status==='confirmed' && readback.assistant_id && turn.assistant_message_id &&
+      readback.assistant_id!==turn.assistant_message_id) return '回复 ID 不一致';
+  if (readback?.status) return labels[readback.status] ?? readback.status;
+  // 结算时只核对过原轮页面和空闲状态，可能还没有读到最终正文。
+  return turn.desktop_settlement_readback?.renderer_confirmed ? '仅确认页面空闲' : '待核验';
+}
+
 export function present(row) {
   const turns = row.turns || [];
   const tools = Array.isArray(row.special?.toolExecutions) ? row.special.toolExecutions.length :
     turns.reduce((sum, t) => sum + (t.tools?.length || 0), 0);
   const strictPassed=passesStrictCase(row);
+  const flowCompleted=row.status==='completed';
+  const approvalAssisted=hasApprovalAssist(row);
+  const autoApprovalPassed=!hasAutoApprovalFailure(row);
+  const questionAssisted=hasQuestionAssist(row);
+  const questionFailed=hasQuestionFailure(row);
+  const desktopRouteUnconfirmed=turns.some(routeUnconfirmed);
   const business=row.grading?.business ?? 'unverified';
+  const businessPassed=business==='passed';
   const evidence=row.grading?.evidence ?? 'missing';
+  const approvalAssists=turns.flatMap(turn => (turn.approval_assists ?? []).map(item => ({ turn: turn.index, ...item })));
+  const questions=turns.flatMap(t=>(t.question_events??[]).map(e=>({
+    turn:t.index,questionId:e.questionId,callId:e.callID,toolStatus:e.status,
+    ...(e.timed_out_at ? {timeoutSource:t.question_timeout?.source,timeoutSeconds:t.question_timeout?.seconds,
+      cleanup:t.question_cleanup?.status??'unverified'} : {}),
+    selected:e.first_option?.selected, total:e.first_option?.total, status:e.first_option?.status??'observed',
+    httpStatus:e.first_option?.http_status, reason:e.first_option?.reason,
+  })));
   const pendingReview=row.grading?.manualReview?.find(item=>item.status==='pending');
   const checkFailure=row.grading?.checks?.find(check=>check.status==='failed')?.label;
   const firstMissing=row.grading?.missing?.[0];
@@ -50,19 +80,35 @@ export function present(row) {
       (business==='passed' && evidence!=='complete' ? '证据不足' : null);
   }
   const flowDiagnostic=row.error?.message ?? row.blockedReason ?? row.reason ?? null;
+  const settlements=turns.filter(t=>t.desktop_submit_state).map(t=>({
+    turn:t.index,state:t.desktop_submit_state,productFailure:t.product_failure??null,
+    preUiReads:t.pre_ui_engine_reads??0,replyReads:t.engine_reply_reads??0,
+    deferredPolls:t.pre_ui_deferred_polls??0,stalledApproval:t.stalled_approval??null,approvalCleanup:t.approval_cleanup??null,
+    recoveryActions:t.recovery_actions??[],diagnosticTrace:t.diagnostic_trace??null,
+  }));
   const readbacks=turns.filter(turn=>turn.desktop_reply_readback)
     .map(turn=>({turn:turn.index,...turn.desktop_reply_readback,cdpReadTimeouts:turn.cdp_read_timeouts??0}));
   const resends=turns.filter(turn=>turn.desktop_resend).map(turn=>({
     turn:turn.index,originalMessageId:turn.desktop_resend.original_message_id,
+    notDispatched:turn.desktop_submit_state==='not-submitted' && turn.desktop_rejection?.code==='DESKTOP_RESEND_NOT_DISPATCHED',
     messageId:turn.messageID,operationId:turn.operationId,promptVerified:Boolean(turn.desktop_resend.prompt_verified_at),
   }));
+  const retryError=turns.some(t=>t.retry_recovery?.first_error);
   const completedReason=row.status==='completed' && !strictPassed
-    ? checkFailure ?? firstMissing ?? (pendingReview?'待人工复核':null) : null;
+    ? checkFailure ?? firstMissing ?? (pendingReview?'待人工复核':null) ??
+      (retryError ? '首次引擎请求失败，已跟踪恢复轮' : null) ??
+      (approvalAssisted ? '自动审批失败，由审批辅助模式接管点击允许一次' : (!autoApprovalPassed ? '自动审批失败' : null)) ??
+      (questionFailed ? '追问自动应答失败、超时或回执未确认' : null)
+    : null;
   return {
     case_id: row.case_id, run_id: row.run_id, status: row.status, flowStatus: row.status,
+    flowCompleted, autoApprovalPassed, approvalAssisted, questionAssisted, businessPassed, strictPassed,
+    ...(desktopRouteUnconfirmed ? { desktopRouteUnconfirmed } : {}),
     business, evidence, verificationStatus, verificationReason, turns: turns.length, tools,
     elapsedMs: row.started_at && row.ended_at ? row.ended_at - row.started_at : null,
-    strictPassed, started:row.started_at!=null,
+    started:row.started_at!=null,
+    ...(approvalAssists.length ? { approvalAssists } : {}),
+    ...(questions.length ? {questions} : {}),
     reason: flowDiagnostic ?? completedReason,
     flowReason: row.status==='completed' ? null : flowDiagnostic,
     ...(row.flow_recovery ? {flowRecovery:row.flow_recovery} : {}),
@@ -70,6 +116,7 @@ export function present(row) {
     ...(row.error?.connectionPhase ? {connectionPhase:row.error.connectionPhase} : {}),
     ...(row.grading?.engineBusiness ? {engineBusiness:row.grading.engineBusiness} : {}),
     ...(row.grading?.manualReview?.length ? {manualReview:row.grading.manualReview} : {}),
+    ...(row.grading?.observations?.length ? {observations:row.grading.observations} : {}),
     ...(row.renderer_workspace ? {rendererWorkspace:row.renderer_workspace} : {}),
     scope: row.special?.scope ?? null, transport: row.transport ?? null,
     ...(row.grading?.outsideScope?.length ? { outsideScope: row.grading.outsideScope } : {}),
@@ -78,6 +125,7 @@ export function present(row) {
     ...(row.desktop_post_submit_recovery ? { desktopPostSubmitRecovery: row.desktop_post_submit_recovery } : {}),
     ...(row.desktop_transition_guard ? { desktopTransitionGuard: row.desktop_transition_guard } : {}),
     ...(row.desktop_stages?.length ? { desktopStages: row.desktop_stages } : {}),
+    ...(settlements.length ? {desktopSettlements:settlements} : {}),
     ...(readbacks.length ? {desktopReplyReadbacks:readbacks} : {}),
     ...(resends.length ? {desktopResends:resends} : {}),
     modelRequests: Array.isArray(row.special?.modelRequests) ? row.special.modelRequests.length : null,
@@ -95,10 +143,16 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
     verificationFailed: cases.filter(c=>c.verificationStatus==='failed').length,
     verificationUnverified: cases.filter(c=>c.verificationStatus==='unverified').length,
     passed: cases.filter(c => c.status === 'completed' && c.business === 'passed').length,
+    businessPassed: cases.filter(c => c.businessPassed).length,
+    autoApprovalPassed: cases.filter(c => c.autoApprovalPassed).length,
+    autoApprovalFailed: cases.filter(c => !c.autoApprovalPassed).length,
+    approvalAssisted: cases.filter(c => c.approvalAssisted).length,
+    questionAssisted: cases.filter(c => c.questionAssisted).length,
     strictPassed: cases.filter(c=>c.strictPassed).length,
     enginePassed: cases.filter(c=>c.engineBusiness==='passed').length,
     engineFailed: cases.filter(c=>c.engineBusiness==='failed').length,
     desktopReadbackIssues:cases.filter(c=>c.desktopReplyReadbacks?.some(item=>['timeout','unavailable'].includes(item.status))).length,
+    desktopRouteUnconfirmed:cases.filter(c=>c.desktopRouteUnconfirmed).length,
     manualReviewPending: cases.filter(c => c.manualReview?.some(item=>item.status==='pending')).length,
     evidenceComplete: cases.filter(c => c.evidence === 'complete').length,
     businessFailed: cases.filter(c => c.business === 'failed').length,
@@ -116,11 +170,17 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
   if (state.mode==='run' && state.exitGate) {
     lines.push('', state.exitGate==='strict' ? '退出码同时检查流程完成和严格验收。' : '退出码按流程完成状态判断。');
   }
+  if (state.approvalAssist) {
+    lines.push('', '已启用审批辅助模式（--approval-assist）：完全访问模式下若自动审批超时退回手工，脚本在通过安全门禁后仅代点一次「允许一次」以继续采集后续链路；但自动审批失败仍独立记录，且该用例 strictPassed 强制为 false。');
+  }
   if (state.target?.rendererBundle === 'compiled') lines.push('', '使用编译后的客户端前端。');
   if (state.target?.rendererBundle === 'vite-dev') lines.push('', '使用 Vite 开发前端。');
   if (state.error) lines.push('', '运行诊断：' + cleanText(state.error.message));
   if (state.product?.runtimeBindingError) {
     lines.push('', '运行目录诊断：'+cleanText(state.product.runtimeBindingError));
+  }
+  for (const warn of state.preflightWarnings ?? []) {
+    lines.push('', '⚠️ ' + cleanText(warn.message));
   }
   if (state.desktopTransitionGuard) {
     const {blockingCaseId, reason} = state.desktopTransitionGuard;
@@ -136,6 +196,11 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
     const stats=state.capture;
     const events=Object.values(stats.events ?? {}).reduce((a,b)=>a+b,0);
     lines.push('', '已记录 '+events+' 条采集事件，检测到 '+stats.observedErrors+' 次错误。见 [采集统计](capture-stats.json)。');
+    if(stats.requestOutcomes){
+      const {httpFailures,networkFailures,canceled,canceledAfter204}=stats.requestOutcomes;
+      lines.push('', '按用例关联的请求去重后，HTTP 失败 '+httpFailures+' 次，网络失败 '+networkFailures+
+        ' 次。另有取消 '+canceled+' 次，其中 '+canceledAfter204+' 次已收到 204。');
+    }
     if(events) lines.push('', '按 caseId、sessionId 或 requestId 查阅 [事件时间线](events.ndjson)。');
     if(stats.events?.backend) lines.push('', '本题关联的 [后台记录](backend.ndjson)。');
   }
@@ -145,6 +210,11 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
     ' 条，证据齐全 ' + result.counts.evidenceComplete + ' 条（按各用例实际范围）。受阻 ' +
     result.counts.blocked + ' 条，条件未触发 ' + result.counts.preconditionUnmet + ' 条，未启动即中断 ' +
     result.counts.cancelledBeforeStart + ' 条。',
+    '', '独立指标：业务通过 ' + result.counts.businessPassed + ' 条，自动审批正常 ' + result.counts.autoApprovalPassed +
+    ' 条（失败 ' + result.counts.autoApprovalFailed + ' 条，其中审批辅助接管 ' + result.counts.approvalAssisted +
+    ' 条），追问自动首项 ' + result.counts.questionAssisted + ' 条。',
+    '', '桌面读回超时或受阻 ' + result.counts.desktopReadbackIssues + ' 条，切页后桌面未确认 ' +
+    result.counts.desktopRouteUnconfirmed + ' 条。两项按用例分别统计，可能重叠。',
     '', '| 用例 | 流程状态 | 流程原因 | 结果验收 | 验收原因 | 业务 | 引擎独立核验 | 证据 | 轮数 | 工具调用 | 耗时 ms |',
     '| --- | --- | --- | --- | --- | --- | --- | --- | ---: | ---: | ---: |');
   for (const c of cases) {
@@ -153,6 +223,46 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
       c.flowReason ? cleanText(c.flowReason) : null, labels[c.verificationStatus] ?? c.verificationStatus,
       c.verificationReason ? cleanText(c.verificationReason) : null, labels[c.business] ?? c.business,
       labels[c.engineBusiness] ?? c.engineBusiness,labels[c.evidence] ?? c.evidence,c.turns,c.tools,c.elapsedMs].map(cell).join(' | ') + ' |');
+  }
+  const questionCases=cases.filter(c=>c.questions?.length);
+  if (questionCases.length) {
+    const statuses={observed:'仅观测',waiting:'等待操作',manual:'转人工',submitted:'已点提交',confirmed:'已核实首项',
+      unconfirmed:'未确认',ambiguous:'回执冲突',failed:'应答核验失败'};
+    lines.push('', '## 桌面追问', '',
+      '选项序号从 1 开始。自动选择只有在本轮答案匹配、HTTP 200 且原工具完成后才记为已核实。业务结果仍由用例断言判定。', '',
+      '| 用例 | 回合 | 追问 ID 或调用 ID | 各题选项序号 | HTTP | 工具 | 自动应答 | 备注 |',
+      '| --- | ---: | --- | --- | --- | --- | --- | --- |');
+    for (const c of questionCases) for (const q of c.questions) {
+      lines.push('| ['+c.case_id+']('+c.result+') | '+[q.turn,q.questionId??q.callId,q.selected?.join('、')||null,
+        q.httpStatus,labels[q.toolStatus]??q.toolStatus,q.timeoutSource==='case' ? '等待追问时用例到期' :
+          q.timeoutSeconds ? '追问超时 '+q.timeoutSeconds+' 秒' : statuses[q.status]??q.status,
+        q.cleanup ? (q.cleanup==='confirmed'?'原轮已中止并清卡':q.cleanup==='settled-late'?'稍后确认原轮结束并清卡':'未确认清卡，须核对原轮') : q.reason].map(cell).join(' | ')+' |');
+    }
+  }
+  const observedCases=cases.filter(c=>c.observations?.length);
+  if (observedCases.length) {
+    lines.push('', '## 子任务回传与评分路径', '',
+      '以下检查独立记录回传和文件位置。审批决策、流程状态和官方评分按原规则保留。', '',
+      '| 用例 | 观测项 | 结果 | 证据说明 |', '| --- | --- | --- | --- |');
+    for (const c of observedCases) for (const item of c.observations) {
+      lines.push('| ['+c.case_id+']('+c.result+') | '+[item.code,labels[item.status],item.detail].map(cell).join(' | ')+' |');
+    }
+  }
+  const assistedCases=cases.filter(c=>c.approvalAssists?.length);
+  if (assistedCases.length) {
+    lines.push('', '## 审批辅助接管', '',
+      '以下用例在完全访问模式下自动审批失败并由 `--approval-assist` 对每个失败审批仅接管一次；产品自动审批缺陷已保留，对应 strictPassed 为 false。', '',
+      '| 用例 | 回合 | 审批 ID | 工具 / 权限 | 触发原因 | 接管结果 | 流程完成 | 业务结果 | 严格验收 |',
+      '| --- | ---: | --- | --- | --- | --- | --- | --- | --- |');
+    for (const c of assistedCases) {
+      for (const a of c.approvalAssists) {
+        lines.push('| ' + [c.case_id, a.turn, a.requestId,
+          [a.tool, a.permission].filter(Boolean).join(' / ') || null,
+          a.triggerReason, a.clickStatus,
+          c.flowCompleted ? '是' : '否', labels[c.business] ?? c.business,
+          c.strictPassed ? '通过' : '不通过'].map(cell).join(' | ') + ' |');
+      }
+    }
   }
   const lateFlowCases=cases.filter(c=>c.flowRecovery);
   if (lateFlowCases.length) {
@@ -207,6 +317,20 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
       }
     }
   }
+  for(const row of rows.filter(item=>item.approval_grace)){
+    lines.push('',row.case_id+' 在默认时限临近时启动了审批子任务，追加一次 '+row.approval_grace.seconds+' 秒等待窗口。');
+  }
+  const engineRetries=rows.flatMap(row=>(row.turns??[]).filter(t=>t.retry_recovery).map(t=>({id:row.case_id,t})));
+  if(engineRetries.length){
+    lines.push('', '## 引擎恢复轮', '',
+      '| 用例 | 轮次 | 原提交消息 | 原始 HTTP | 恢复消息 | 恢复状态 | 首次错误 |',
+      '| --- | ---: | --- | --- | --- | --- | --- |');
+    for(const {id,t} of engineRetries){
+      const r=t.retry_recovery;
+      lines.push('| '+[id,t.index,r.first_message_id,t.submission_http_status??'待核验',r.recovery_message_id??'—',
+        r.status,r.first_error?.data?.metadata?.code??r.first_error?.name??'—'].map(cell).join(' | ')+' |');
+    }
+  }
   const resendCases=cases.filter(c=>c.desktopResends);
   if(resendCases.length){
     lines.push('', '## 续问重发', '',
@@ -215,7 +339,7 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
     for(const item of resendCases){
       for(const retry of item.desktopResends){
         lines.push('| '+[item.case_id,retry.turn,retry.originalMessageId,retry.messageId,
-          retry.operationId?'已采到':'待核验',retry.promptVerified?'已核对':'待核验'].map(cell).join(' | ')+' |');
+          retry.notDispatched?'重发未派发':retry.operationId?'已采到':'待核验',retry.notDispatched?'不适用':retry.promptVerified?'已核对':'待核验'].map(cell).join(' | ')+' |');
       }
     }
   }
@@ -254,8 +378,8 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
       .map(turn => ({ caseId: row.case_id, turn })));
   if (desktopTurns.length) {
     lines.push('', '## 桌面回合观测', '',
-      '| 用例 | 回合 | HTTP 受理 | 响应操作 ID | 引擎用户消息 | 引擎终态 | 桌面会话路由 | 桌面用户消息 | 桌面正文 | CDP 读取超时 | 请求模型 | 客户端拦截 |',
-      '| --- | ---: | --- | --- | --- | --- | --- | --- | --- | ---: | --- | --- |');
+      '| 用例 | 回合 | HTTP 受理 | 响应操作 ID | 引擎用户消息 | 引擎终态 | 桌面会话路由 | 桌面用户消息 | 桌面正文首帧 | CDP 读取超时 | 请求模型 | 客户端拦截 | 桌面最终正文确认 |',
+      '| --- | ---: | --- | --- | --- | --- | --- | --- | --- | ---: | --- | --- | --- |');
     const observed = at => at ? '已观察' : '待核验';
     for (const { caseId, turn } of desktopTurns) {
       const receipt = turn.submission_http_status === 204 && turn.submission_late_receipt_at ? '204（迟到回填）' : turn.submission_http_status;
@@ -264,16 +388,34 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
       lines.push('| ' + [caseId, turn.index, receipt ?? '待核验',
         turn.operationId && turn.operation_id_source === 'response_header' ? '已采到' : '待核验',
         observed(turn.engine_user_message_verified_at??turn.engine_user_message_observed_at),
-        turn.desktop_settlement_readback ? '已补读确认' : observed(turn.engine_terminal_verified_at??turn.engine_terminal_observed_at),
+        turn.product_failure ? '已确认请求失败' : turn.desktop_settlement_readback ? '已补读终态' : observed(turn.engine_terminal_verified_at??turn.engine_terminal_observed_at),
         desktopOnly(turn.desktop_session_route_observed_at),
         desktopOnly(turn.desktop_user_message_observed_at), desktopOnly(turn.first_visible_observed_at),
         direct ? null : turn.cdp_read_timeouts ?? 0,
         turn.requested_model ? turn.requested_model.providerID + '/' + turn.requested_model.modelID : '待核验',
-        turn.desktop_rejection?.code ?? ''].map(cell).join(' | ') + ' |');
+        turn.desktop_rejection?.code ?? '',
+        direct ? '—（直连引擎）' : finalDesktopReadback(turn)].map(cell).join(' | ') + ' |');
     }
   }
   const firstSendTurns = desktopTurns.filter(({turn})=>turn.desktop_submit_state);
   if (firstSendTurns.length) {
+    lines.push('', '## 原轮结算与恢复', '',
+      '| 用例 | 回合 | 结算 | 引擎读取次数（桌面确认前 / 回复阶段） | 原轮恢复请求与 HTTP 状态 | 产品失败证据 | 诊断追踪 ID |',
+      '| --- | ---: | --- | ---: | --- | --- | --- |');
+    for(const {caseId,turn} of firstSendTurns){
+      const failure=turn.product_failure;
+      const settled=turn.desktop_submit_state==='settled';
+      const outcome=failure?'已结算，产品失败':turn.question_cleanup?.status==='confirmed'?'追问超时，已确认中止':
+        turn.approval_cleanup?.status==='confirmed'?'审批挂起，已确认中止':
+        settled && routeUnconfirmed(turn)?'仅引擎已结算':
+        settled?'已结算':turn.desktop_submit_state==='not-submitted'?'未提交':'待确认';
+      const actions=(turn.recovery_actions??[]).map(x=>x.action+' '+(x.httpStatus??'待回执')).join(' → ');
+      const replies=turn.stalled_approval?.replies?.map(x=>(turn.stalled_approval.kind==='sandbox'?'沙箱审批 '+(x.approvalId??''):'审批 '+(x.decision??''))+' '+(x.httpStatus??(x.canceled?'取消':'无回执'))+
+        (x.elapsedMs==null?'':' '+x.elapsedMs+'ms')).join(' → ');
+      lines.push('| '+[caseId,turn.index,outcome,(turn.pre_ui_engine_reads??0)+' / '+(turn.engine_reply_reads??0),
+        actions||'—',failure?[failure.code,failure.worker.code,failure.worker.operation].filter(Boolean).join(' · '):replies||'—',
+        turn.diagnostic_trace?.traceId??'—'].map(cell).join(' | ')+' |');
+    }
     lines.push('', '## 发送链路计时', '',
       '| 用例 | 回合 | 点击 → 发起建会话 ms | 建会话 HTTP | 建会话耗时 ms | 点击 → 204 ms | 60 秒检查点 |',
       '| --- | ---: | ---: | ---: | ---: | ---: | --- |');
@@ -320,16 +462,44 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
   if (netHealth && netHealth.totalRequests > 0) {
     const mwSummary = Object.entries(netHealth.mwErrorCodes ?? {}).map(([k, v]) => k + '×' + v).join('、') || '无';
     lines.push('', '## 客户端网络健康', '',
+      '以下为整个客户端窗口的全量统计（含历史工作区后台流量），上方「按请求去重后」仅统计归属到本批次用例的请求。', '',
       '| 总请求数 | OPTIONS 预检 | OPTIONS 占比 | 最大并发工作区 SSE | HTTP 409 | ERR_ABORTED | ERR_INSUFFICIENT_RESOURCES | MW 错误码 |',
       '| ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |',
       '| ' + [netHealth.totalRequests, netHealth.optionsRequests, netHealth.optionsRatioPct + '%',
         netHealth.maxConcurrentWorkspaceSSE, netHealth.http409Count, netHealth.errAbortedCount,
         netHealth.errInsufficientResourcesCount, mwSummary].map(cell).join(' | ') + ' |');
+    const after204=netHealth.errAbortedAfterPrompt204Count;
+    if (Number.isInteger(after204)) {
+      lines.push('', '全窗口 '+netHealth.errAbortedCount+' 次 ERR_ABORTED 中，有 '+after204+
+        ' 次发生在同一条 prompt_async 提交收到 HTTP 204 之后。此项只统计已受理后取消，不能据此判定该轮失败或完成。');
+    }
+    const inv = result.workspaceInventory ?? netHealth.existingWorkspaces;
+    if (inv?.qaCount > 10) {
+      lines.push('', '⚠️ 当前开发客户端已累计 ' + inv.qaCount + ' 个历史 QA 测试工作区（总计 ' + inv.total +
+        ' 个工作区），建议清理或重置 dev userDataDir 后再跑回归，避免后台 deliverables-summary 轮询干扰实测结果。');
+    }
+    const bg = netHealth.backgroundTraffic;
+    if (bg?.requests > 0) {
+      lines.push('', '其中历史非本批次工作区背景流量：请求 ' + bg.requests + ' 次，HTTP 409 ' +
+        bg.http409Count + ' 次，ERR_ABORTED ' + bg.errAbortedCount + ' 次。');
+    }
+    const summaries=netHealth.deliverablesSummary;
+    if(summaries?.workspaceCount){
+      lines.push('', '整个客户端窗口对 '+summaries.workspaceCount+' 个工作区发起交付物摘要查询，GET '+
+        summaries.get+' 次，OPTIONS '+summaries.options+' 次。脚本读取原轮消息的次数单列在「原轮结算与恢复」。');
+    }
+    const list=netHealth.workspaceList;
+    if (list?.get) {
+      lines.push('', '窗口发起 GET /workspaces '+list.get+' 次，取得 '+(list.count ?? 0)+' 条响应耗时。'+
+        (list.count ? 'P95 '+(list.sampleCount<list.count?'估计值':'')+'为 '+list.p95Ms+' ms（样本 '+list.sampleCount+' 条），最大 '+list.maxMs+' ms。' : '')+
+        '不含测试进程直接发出的请求。');
+    }
     if (netHealth.slowestRoutes?.length) {
-      lines.push('', '| 慢路由 Top 10 | 次数 | P50 ms | P95 ms | 最大 ms |',
-        '| --- | ---: | ---: | ---: | ---: |');
+      lines.push('', '慢路由按 P50 降序排列。耗时计算到收到响应头为止。超过 500 条时按全程均匀蓄水池样本估算分位数，总数与最大值覆盖全部已计时响应。');
+      lines.push('', '| 慢路由 Top 10 | 已计时响应 | 分位数样本 | P50 ms | P95 ms | 最大 ms |',
+        '| --- | ---: | ---: | ---: | ---: | ---: |');
       for (const r of netHealth.slowestRoutes) {
-        lines.push('| ' + [r.route, r.count, r.p50Ms, r.p95Ms, r.maxMs].map(cell).join(' | ') + ' |');
+        lines.push('| ' + [r.route, r.count, r.sampleCount, r.p50Ms, r.p95Ms, r.maxMs].map(cell).join(' | ') + ' |');
       }
     }
     const backlogCases = rows.filter(r => r.env_load_at_start &&

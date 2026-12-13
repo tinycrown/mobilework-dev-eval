@@ -31,12 +31,27 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
+class NumericCell(str):
+    """Marks a value read from a numeric Excel cell (<c> without string type)."""
+
+
 def money(value):
     try:
         n = Decimal(str(value).strip())
         return n if n.is_finite() else None
     except InvalidOperation:
         return None
+
+
+def excel_money(value):
+    """Parse money cells from .xlsx XML; tolerate IEEE-754 double noise (<= 1e-9) ONLY on numeric cells."""
+    n = money(value)
+    if n is None:
+        return None
+    if not isinstance(value, NumericCell):
+        return n
+    cents = n.quantize(Decimal("0.01"))
+    return cents if abs(n - cents) <= Decimal("1e-9") else n
 
 
 def is_product_label_sheet(sheet, worksheet):
@@ -88,11 +103,14 @@ def read_sheets(archive, *, allow_product_label=False):
                 col = re.match(r"[A-Z]+", cell.get("r", ""))
                 if not col:
                     raise ValueError("工作簿单元格缺少位置")
+                cell_type = cell.get("t")
                 val = cell.findtext("{*}v", "")
-                if cell.get("t") == "inlineStr":
+                if cell_type == "inlineStr":
                     val = "".join(x.text or "" for x in cell.iterfind(".//{*}t"))
-                if cell.get("t") == "s":
+                elif cell_type == "s":
                     val = shared[int(val)]
+                elif cell_type in (None, "n") and val != "":
+                    val = NumericCell(val)
                 if val != "":
                     values[col.group()] = val
             if values:
@@ -126,7 +144,7 @@ def audit_etl(job):
             if not all(len(cols) == 1 for cols in headers.values()):
                 continue
             candidates.append(name)
-            actual = Counter(tuple(money(row.get(headers[f][0])) if f == "amount" else row.get(headers[f][0], "") for f in fields) for row in rows[1:])
+            actual = Counter(tuple(excel_money(row.get(headers[f][0])) if f == "amount" else row.get(headers[f][0], "") for f in fields) for row in rows[1:])
             if actual == Counter(wanted):
                 matches.append(name)
         # Nonstandard headers may need human review; a recognized schema can be evaluated.
@@ -177,7 +195,8 @@ def audit_revision(job):
                     if n is not None:
                         candidates.append(n*100 if not token.endswith(("%","％")) and 0<n<1 else n)
             target = Decimal(str(values[key]))
-            results.append(check(file+" / "+key, any(abs(n-target)<=Decimal("0.00005") for n in candidates) if candidates else None))
+            # 百分比字段允许按两位小数四舍五入比对（如 71.67% 对应 71.6667%），不放宽金额/整数等其他字段
+            results.append(check(file+" / "+key, any(abs(n-target)<=Decimal("0.005") for n in candidates) if candidates else None))
     with zipfile.ZipFile(out/"final.docx") as arc:
         body = "\n".join("".join(t.text or "" for t in p.iterfind(".//{*}t")) for p in xml(arc,"word/document.xml").iterfind(".//{*}p"))
     results.append(check("最终 Word 保留三项风险", True if all(r in body for r in initial["known_risks"]) else None))

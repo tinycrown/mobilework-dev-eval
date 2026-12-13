@@ -4,6 +4,7 @@ import { copyFile, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/pr
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { sha256File } from './hash.mjs';
+import { approvalFixtureName, validateApprovalFixture } from './approval-fixture.mjs';
 import { hasSpecialDriver } from './special-cases.mjs';
 import { recoveryCases, recoveryCaseIds } from './recovery-catalog.mjs';
 import { builtinCases, builtinCaseIds } from './builtin-catalog.mjs';
@@ -99,6 +100,9 @@ export async function prepareCases(config, runDir) {
     job.prompts = promptsFor(c,job);
     // Give ordinary multi-turn dialogues a budget for each required turn.
     const rounds = conversation.has(id) ? Math.max(1, job.prompts.length) : 1;
+    // A late, verified delegation can receive one bounded approval window.
+    // Never extend an explicit dataset or user deadline.
+    if(job.timeout_s==null && ['INT-02','INT-03'].includes(id))job.approval_grace_s=60;
     job.timeout_s ??= hasSpecialDriver(id) ? 600 : 180 * rounds;
     if (!Number.isSafeInteger(job.timeout_s) || job.timeout_s <= 0 || job.timeout_s * 1000 > 2147483647) throw new Error('题目超时配置无效 '+id);
     if (conversation.has(id) && !job.prompts.some(p=>typeof p==='string' && p.trim())) job.blockedReason = '对话用例缺少题面。';
@@ -135,7 +139,7 @@ export async function prepareCases(config, runDir) {
       const controllerOnly = !conversation.has(id) && !['INT-02','INT-03','BND-OPS-02'].includes(id);
       const parent = job.permission_mode === 'default' ? path.join(folder,'approval-fixture') :
         controllerOnly ? path.join(folder,'fixtures') : job.input_dir;
-      const target = path.join(parent,relative);
+      const target = path.join(parent,job.permission_mode === 'default' ? approvalFixtureName : relative);
       if (inputNames.has(target.toLowerCase())) throw new Error('素材路径冲突 '+rel);
       inputNames.add(target.toLowerCase());
       await mkdir(path.dirname(target),{recursive:true});
@@ -145,6 +149,10 @@ export async function prepareCases(config, runDir) {
       job.inputs.push({source:rel,path:target,sha256:digest});
       if (fileTasks.has(id)) job.attachments.push(target);
       if (job.permission_mode === 'default') job.approval_file = target;
+    }
+    if (job.permission_mode === 'default') {
+      job.approval_tool = 'read_document';
+      await validateApprovalFixture(job);
     }
     const reference = c.expected?.reference ?? c.base_reference;
     if (reference && c.source !== 'workbuddy-official') {

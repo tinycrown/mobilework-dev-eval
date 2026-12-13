@@ -26,7 +26,7 @@ test('renderer readiness confirms the bound local directory and service without 
 });
 
 async function desktopFixture(t,{posts=[],followupPosts=posts,stopBeforeUser=false,engineTimeouts=0,userVisible,rejectFollowup=false,
-  terminalOnFirstRead=false,jobTimeoutSec=3,visualReply,engineReply,readinessTimeout=false,submitError,caseSignal,
+  terminalOnFirstRead=false,jobTimeoutSec=3,visualReply,engineReply,readinessTimeout=false,submitError,caseSignal,workerFailure,
   prompt="请回复收到\n并保留编号。",followupPrompt,insertedText=text=>text,sidebarRowAfter=1,preparationAlerts,resendFollowup}={}){
   const folder=await mkdtemp(path.join(tmpdir(),"mw-reply-observation-"));
   t.after(()=>rm(folder,{recursive:true,force:true}));
@@ -72,12 +72,13 @@ async function desktopFixture(t,{posts=[],followupPosts=posts,stopBeforeUser=fal
     throw Error("Unexpected fixture selector: "+selector);
   },querySelectorAll(selector){
     assert.equal(selector,'[data-mw-unsubmitted-prompt]');
-    if(!resendFollowup || submits!==2)return [];
+    if(!resendFollowup || (submits!==2 && !(submits===3 && ["twice","late-retry"].includes(resendFollowup))))return [];
     const button={getClientRects:()=>[{}],closest:()=>null,click(){
       submits++;
+      if(resendFollowup==="twice" || resendFollowup==="late-retry")return;
       recordPost({operationId:"op_"+"e".repeat(64),operation_id_source:"response_header"});
     }};
-    return [{getClientRects:()=>[{}],closest:()=>null,getAttribute:()=>"msg_followup",
+    return [{getClientRects:()=>[{}],closest:()=>null,getAttribute:()=>messageIdForTurn(submits),
       querySelectorAll:()=>[button]}];
   }};
   const dom={document,location:{hash:"#/workspace/ws_qa/session"}};
@@ -145,12 +146,16 @@ async function desktopFixture(t,{posts=[],followupPosts=posts,stopBeforeUser=fal
         value={text:"收到",stopped:true};
       }
     }
+    if(workerFailure && expression.includes('function failureSurface(')){
+      value={stopped:true,failure:{code:'MW103050001',identity:'sessionFailed',resend:true}};
+    }
     return {result:{value}};
   }};
   const save=async()=>{};
   const run=()=>exerciseDesktopJob({
     job:{prompts,attachments:[],permission_mode:"full",output_dir:folder,timeout_s:jobTimeoutSec},
     row,ws,client,signal:caseSignal??AbortSignal.timeout(5000),save,network,
+    readFailure:workerFailure,
     registerSubmissionObserver:reconcile=>{reconcileSubmission=reconcile;},
     onCheckpoint:async stage=>checkpoints.push(stage),
     readEngine:async (route,signal)=>{
@@ -167,11 +172,15 @@ async function desktopFixture(t,{posts=[],followupPosts=posts,stopBeforeUser=fal
       const messageId=messageIdForTurn(submits);
       const assistant={info:{role:"assistant",sessionID:sid,parentID:messageId,id:current.index===1?"msg_answer":"msg_answer_followup",
         time:{completed:complete?42:null},finish:complete?"stop":null},parts:complete?[{type:"text",text:"收到"}]:[]};
-      const data=submits===2 && resendFollowup && !["persisted","http-in-flight"].includes(resendFollowup)
+      if(submits===3 && resendFollowup==="late-retry" && !network.some(n=>n.messageID===messageId) && current.messageID)
+        recordPost({operationId:"op_"+"e".repeat(64),operation_id_source:"response_header"});
+      const data=(submits===2 && resendFollowup && !["persisted","http-in-flight"].includes(resendFollowup)) ||
+          (submits===3 && (resendFollowup==="twice" || (resendFollowup==="late-retry" && !current.messageID)))
         ? [{info:{role:"user",sessionID:sid,id:"msg_qa"},parts:[]}]
         : [{info:{role:"user",sessionID:sid,id:messageId},parts:resendFollowup
           ? [{type:"text",text:submits===3 && resendFollowup==="wrong-text"?prompt:prompts[current.index-1]}] : []},
           engineReply?.(engineReads,assistant)??assistant];
+      if(workerFailure)data.splice(1);
       await observeEngine(data,current,save,folder);
       return data;
     },
@@ -182,6 +191,21 @@ async function desktopFixture(t,{posts=[],followupPosts=posts,stopBeforeUser=fal
     get sidebarReads(){return sidebarReads;},
     get visualReads(){return visualReads;}};
 }
+
+test("已受理且未生成助手时按原请求的产品失败结算，不点击重新发送",async t=>{
+  const fixture=await desktopFixture(t,{posts:[{operationId:"op_"+"a".repeat(64),operation_id_source:"response_header"}],
+    jobTimeoutSec:10,caseSignal:AbortSignal.timeout(12000),workerFailure:async(turn,start)=>({
+      worker:{code:"EPERM",operation:"session-storage-rename",source:"session.worker-runner",requestId:"w1",startedAt:start+1,endedAt:start+2},
+      snapshot:{session:{id:turn.sessionId},status:{type:"idle"},messages:[{info:{role:"user",id:turn.messageID,sessionID:turn.sessionId}}]},
+    })});
+  await assert.rejects(fixture.run(),{code:"ENGINE_PROMPT_FAILED"});
+  const turn=fixture.row.turns[0];
+  assert.equal(turn.product_failure.worker.code,"EPERM");
+  assert.equal(turn.desktop_submit_state,"settled");
+  assert.equal(desktopTransitionGuard([turn]),null);
+  assert.equal(fixture.submits,1);
+  assert.equal(turn.assistant_message_id,undefined);
+});
 
 test("续问断连恢复后，点击派发前失败的原题重发一次并核对新的请求和正文",async t=>{
   const fixture=await desktopFixture(t,{followupPrompt:"只回编号。",resendFollowup:"disconnect",
@@ -208,6 +232,33 @@ test("引擎已有原续问或看到原提交时，重发卡片不触发第二�
     assert.equal(fixture.submits,2);
     assert.equal(fixture.row.turns[1].desktop_resend,undefined);
   }
+});
+
+test("同一续问两次派发前失败，核对卡片和持久化消息后收口，迟到请求重新封锁切题",async t=>{
+  const f=await desktopFixture(t,{followupPrompt:"只回编号。",resendFollowup:"twice",jobTimeoutSec:20,
+    caseSignal:AbortSignal.timeout(12000),posts:[{operationId:"op_"+"d".repeat(64),operation_id_source:"response_header"}]});
+  await assert.rejects(f.run(),{code:"DESKTOP_RESEND_NOT_DISPATCHED"});
+  const turn=f.row.turns[1];
+  assert.equal(f.submits,3);
+  assert.equal(turn.desktop_submit_state,"not-submitted");
+  assert.equal(turn.desktop_rejection.last_persisted_user_id,"msg_qa");
+  assert.ok(turn.desktop_rejection.observed_at-turn.desktop_rejection.first_observed_at>=2000);
+  assert.equal(turn.desktop_resend.original_message_id,"msg_followup");
+  assert.equal(turn.messageID,"msg_followup_resend");
+  assert.equal(desktopTransitionGuard(f.row.turns),null);
+  f.recordPost({operationId:"op_"+"e".repeat(64),operation_id_source:"response_header"});
+  f.reconcileSubmission();
+  assert.equal(desktopTransitionGuard(f.row.turns).reason,"SUBMISSION_AMBIGUOUS");
+});
+
+test("重发后卡片仍在但静默期内收到 204，不能提前判未派发",async t=>{
+  const f=await desktopFixture(t,{followupPrompt:"只回编号。",resendFollowup:"late-retry",
+    posts:[{operationId:"op_"+"d".repeat(64),operation_id_source:"response_header"}]});
+  await f.run();
+  assert.equal(f.submits,3);
+  assert.equal(f.row.turns[1].desktop_rejection,undefined);
+  assert.equal(f.row.turns[1].desktop_submit_state,"settled");
+  assert.equal(f.row.turns[1].operationId,"op_"+"e".repeat(64));
 });
 
 test("重发回执对应上一轮的题面时，判定重发失败",async t=>{

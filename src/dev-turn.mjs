@@ -1,16 +1,20 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { lstat, readdir, realpath, stat } from "node:fs/promises";
+import { readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { evaluate, evaluateReadOnly } from "./lib-cdp.mjs";
 import { isEngineObservationTimeout, measureDesktopStage, readEngineForPoll,
   recordDesktopPromptRequest as recordSubmission, recordResultVerification, submissionObservationMs } from "./dev-observation.mjs";
-import { maybeApprove, verifyApproval } from "./unified-approval.mjs";
+import { maybeApprove, maybeAssistStalledApproval, verifyApproval } from "./unified-approval.mjs";
+import { approvalPrompt, validateApprovalFixture } from "./approval-fixture.mjs";
+import { observeQuestions } from "./question-assist.mjs";
+import { questionDeadline } from "./question-timeout.mjs";
 import { switchWhileRunning } from "./unified-workspace-active.mjs";
 import { errorDetail } from "./storage.mjs";
-import { findPromptReceipt, samePromptOperation } from "./submission-receipt.mjs";
+import { findPromptReceipt, samePromptOperation, submittedMessageId } from "./submission-receipt.mjs";
+import { failureSurface, nextObservationDelay, observeFailedAttempt, permissionAttempts, productFailureError, rendererReadingSession, syncRecoveryActions } from "./desktop-settlement.mjs";
 
 const input='[contenteditable="true"][data-lexical-editor="true"]';
 const fileInput='div:has(> div [data-composer-toolbar-items]) > input[type="file"][multiple]';
@@ -71,9 +75,9 @@ function readPage(client,signal,fn,...args){
 function readInRoute(client,signal,route,fn,...args){
   return evaluateReadOnly(client,routeExpression(route,fn,args),{timeoutMs:5000,signal});
 }
-async function until(signal,fn,label,budget=30000){
+async function until(signal,fn,label,budget=30000,delay=()=>300){
   const end=Date.now()+budget;
-  do{signal.throwIfAborted();const value=await fn();if(value)return value;await sleep(300,undefined,{signal});}while(Date.now()<end);
+  do{signal.throwIfAborted();const value=await fn();if(value)return value;await sleep(Math.max(0,Math.min(delay(),end-Date.now())),undefined,{signal});}while(Date.now()<end);
   throw Object.assign(Error(label+"，等待超时"),{name:"TimeoutError"});
 }
 export function draftAttachments(sel,record,operation){
@@ -126,11 +130,15 @@ async function openWorkspaceDraft(client, workspaceId, route, signal, network) {
   const safeDraft=(selector,attachments)=>{
     const visible=el=>el.getClientRects().length>0&&!el.closest('[aria-hidden="true"]');
     const editor=[...document.querySelectorAll(selector)].find(visible);
-    return !editor?.innerText.trim() && !editor?.querySelector('[contenteditable=false]') &&
-      !attachments.length && ![...document.querySelectorAll('button[aria-label="停止"]')].some(visible);
+    const reasons=[];
+    if(editor?.innerText.trim())reasons.push("输入框非空");
+    if(editor?.querySelector('[contenteditable=false]'))reasons.push("输入框含附件标签");
+    if(attachments.length)reasons.push("存在待发附件");
+    if([...document.querySelectorAll('button[aria-label="停止"]')].some(visible))reasons.push("停止按钮可见");
+    return reasons;
   };
   const safeDraftExpression="("+safeDraft.toString()+")("+JSON.stringify(input)+","+pageExpression(draftAttachments,[fileInput])+")";
-  const safeInCurrentRoute="location.hash.split('?')[0]==="+JSON.stringify(before)+"&&"+safeDraftExpression;
+  const safeInCurrentRoute="location.hash.split('?')[0]==="+JSON.stringify(before)+"&&("+safeDraftExpression+").length===0";
   await until(signal,()=>readPage(client,signal,()=>!!document.querySelector('[data-testid="workspace-section-header"]')),
     "等待工作区列表就绪");
   async function expandList() {
@@ -164,10 +172,14 @@ async function openWorkspaceDraft(client, workspaceId, route, signal, network) {
   };
   await until(signal,()=>readInRoute(client,signal,before,workspaceAction,workspaceId,false),"未找到本题工作区行的新建任务入口");
   // Evaluate the last safety check in the same command as the UI action.
-  const action=`(()=>{if(location.hash.split("?")[0]!==${JSON.stringify(before)})return false;
-    return ${safeDraftExpression}&&${pageExpression(workspaceAction,[workspaceId,true])};})()`;
+  const action=`(()=>{const reasons=[];if(location.hash.split("?")[0]!==${JSON.stringify(before)})reasons.push("路由已变化");
+    reasons.push(...(${safeDraftExpression}));
+    if(reasons.length)return {ok:false,reasons};
+    const clicked=${pageExpression(workspaceAction,[workspaceId,true])};
+    return clicked ? {ok:true} : {ok:false,reasons:["工作区新建按钮不可用"]};})()`;
   const navigation={networkIndex:network.length,startedAt:Date.now()};
-  assert(await evaluate(client,action,{signal}),"桌面状态已变化，未打开本题草稿");
+  const draftResult=await evaluate(client,action,{signal});
+  assert(draftResult && draftResult?.ok!==false,"桌面状态已变化，未打开本题草稿"+(draftResult?.reasons?.length ? "（"+draftResult.reasons.join("、")+"）" : ""));
   await until(signal,()=>readPage(client,signal,(id,h,s)=>{
     const editor=document.querySelector(s);
     return location.hash.split("?")[0]===h && localStorage.getItem("openwork.react.newTaskDraftWorkspace")===id &&
@@ -361,12 +373,59 @@ function draftPermissionControl(label,action,confirmFull){
   return action==="confirm" && confirmFull && trigger.innerText.trim()===label;
 }
 
-export async function setDraftPermission(client,mode,signal,route){
+// Only the product's onboarding dialog in the new QA workspace can be dismissed.
+// Leave the account-level "do not show again" setting off.
+export function qaWelcomeStep(steps=[]){
+  const visible=node=>node.getClientRects().length && !node.closest('[aria-hidden="true"],[data-closed]');
+  const dialogs=[...document.querySelectorAll('[role="dialog"]')].filter(visible);
+  const welcome=dialogs.find(d=>/^欢迎来到 Mobile\s*Work$/.test(d.querySelector("h2")?.innerText.trim()??""));
+  if(!welcome)return "absent";
+  const confirm=dialogs.find(d=>d.getAttribute("aria-labelledby")==="home-welcome-skip-title");
+  if(dialogs.some(d=>d!==welcome && d!==confirm))return "blocked";
+  const button=(root,title)=>{
+    const choices=[...root.querySelectorAll("button")].filter(b=>visible(b)&&!b.disabled&&b.innerText.trim()===title);
+    return choices.length===1?choices[0]:null;
+  };
+  if(!confirm){
+    if(steps.includes("skip") || steps.includes("closed"))return "waiting";
+    const skip=button(welcome,"跳过");
+    if(!skip || !button(welcome,"开始体验"))return "blocked";
+    skip.click();
+    return "skip";
+  }
+  if(confirm.querySelector("#home-welcome-skip-title")?.innerText.trim()!=="确认跳过指引，直接开始？")return "blocked";
+  const mute=confirm.querySelector('input[type="checkbox"]');
+  const exit=button(confirm,"直接退出");
+  if(!mute || mute.disabled || !exit)return "blocked";
+  if(steps.includes("closed"))return "waiting";
+  if(mute.checked){
+    if(steps.includes("unmute"))return "waiting";
+    mute.click();return "unmute";
+  }
+  exit.click();
+  return "closed";
+}
+
+export async function setDraftPermission(client,mode,signal,route,qaEvidence){
   const label=mode==="full"?"完全访问权限":"默认权限";
   const full=mode==="full";
   const read=()=>readInRoute(client,signal,route,draftPermissionControl,label,"read",full);
   if(await read())return;
-  const opened=await inRoute(client,route,draftPermissionControl,label,"open",full);
+  let opened=await inRoute(client,route,draftPermissionControl,label,"open",full);
+  if(!opened && qaEvidence){
+    const steps=new Set();
+    opened=await until(signal,async()=>{
+      const step=await inRoute(client,route,qaWelcomeStep,[...steps]);
+      if(step==="blocked")throw Object.assign(Error("其他弹窗已打开，保留现场"),{code:"DRAFT_DIALOG_BLOCKED"});
+      if(step==="waiting")return false;
+      if(step!=="absent"){
+        steps.add(step);
+        qaEvidence.welcome_steps=[...steps];
+        return false;
+      }
+      return inRoute(client,route,draftPermissionControl,label,"open",full);
+    },"新任务权限选择器未就绪，检查欢迎指引或其他弹窗",6000);
+  }
   assert(opened,"新任务的权限选择器尚未就绪或其他弹窗已打开");
   if(opened==="already-selected")return;
   await until(signal,()=>inRoute(client,route,draftPermissionControl,label,"select",full),"未发现本题权限选项");
@@ -597,10 +656,10 @@ function workAwaitingAcceptance({creation,ambiguousCreation,prompts}){
   return (creation.http_status>=200 && creation.http_status<300) || (!creation.http_status && !creation.finished_at);
 }
 
-function reconcileSubmission(turn,candidates){
+export function reconcileSubmission(turn,candidates){
   const submit=candidates[0];
   if(candidates.length>1 || turn.submission_correlation==="ambiguous-http" ||
-    (submit && turn.messageID && (submit.sessionId!==turn.sessionId || submit.messageID!==turn.messageID))){
+    (submit && turn.messageID && (submit.sessionId!==turn.sessionId || submit.messageID!==submittedMessageId(turn)))){
     turn.submission_correlation="ambiguous-http";
   }else if(submit){
     recordSubmission(turn,submit);
@@ -630,6 +689,82 @@ function updateHttpAcceptance(stage,turn){
     stage.elapsed_ms=Math.round(responseAt-turn.submitted_at);
 }
 
+export function isRetryableEngineError(error){
+  if(!error || typeof error!=="object")return false;
+  if(typeof error.data?.isRetryable==="boolean")return error.data.isRetryable;
+  return /ECONNRESET|ETIMEDOUT|ECONNREFUSED|Connection reset by server|socket connection was closed/i.test(JSON.stringify(error));
+}
+
+export function findRetryRecoveryUser(messages, sessionId, originalMessageId, prompt, afterTime, windowMs=15_000){
+  if(!Array.isArray(messages) || !sessionId || !originalMessageId || !Number.isFinite(afterTime) ||
+      !Number.isFinite(windowMs) || windowMs<=0)return null;
+  const normalize=text=>String(text??"").replace(/\r\n/g,"\n").trim();
+  const expected=normalize(prompt);
+  if(!expected)return null;
+  const users=messages.filter(m=>m?.info?.role==="user" && m.info.sessionID===sessionId);
+  const original=users.findIndex(m=>m.info.id===originalMessageId);
+  // Never skip a competing user turn or choose the last of multiple matching prompts.
+  if(original<0 || original!==users.length-2)return null;
+  const candidate=users[original+1], created=candidate.info.time?.created;
+  if(!/^msg_[\w-]+$/.test(candidate.info.id??"") || candidate.info.id===originalMessageId ||
+      !Number.isFinite(created) || created<afterTime || created>afterTime+windowMs)return null;
+  const body=user=>normalize((user.parts??[]).filter(part=>part.type==="text" && !part.synthetic && !part.ignored)
+    .map(part=>part.text).join("\n"));
+  return body(users[original])===expected && body(candidate)===expected ? candidate : null;
+}
+
+// Only follow one engine retry per submitted prompt. The first error and engine
+// snapshot remain available even after a successful replacement reply.
+export function advanceRetryRecovery(turn,messages,reply,windowMs=15_000,now=Date.now()){
+  const info=reply.info;
+  if(turn.retry_recovery?.recovery_message_id){
+    Object.assign(turn.retry_recovery,{status:"failed",failed_at:now});
+    return "failed";
+  }
+  if(!isRetryableEngineError(info.error))return "failed";
+  const retry=turn.retry_recovery??={
+    first_message_id:turn.messageID,first_assistant_id:info.id??null,
+    first_error:turn.engine_error??info.error,first_engine_receipt:turn.engine_receipt,
+    first_error_at:Number.isFinite(info.time?.completed)?info.time.completed:now,
+    first_observed_at:now,status:"waiting",
+  };
+  if(retry.status!=="waiting")return "failed";
+  const user=findRetryRecoveryUser(messages,turn.sessionId,retry.first_message_id,turn.prompt,retry.first_error_at,windowMs);
+  if(!user || turn.submission_correlation==="ambiguous-http"){
+    if(now<Math.min(retry.first_observed_at,retry.first_error_at)+windowMs)return "waiting";
+    retry.status="unrecovered";
+    return "failed";
+  }
+  Object.assign(retry,{recovery_message_id:user.info.id,created_at:user.info.time.created,detected_at:now,status:"tracking"});
+  turn.submitted_message_id=retry.first_message_id;
+  turn.messageID=user.info.id;
+  turn.desktop_submit_state="attempted";
+  // Do not let the old terminal or its UI text stand in for the new turn.
+  for(const key of ["engine_receipt","last_snapshot_sha256","engine_observed_at","engine_terminal_observed_at",
+      "engine_user_message_observed_at","assistant_message_id","engine_error","text","steps","tools","visible_text",
+      "first_visible_observed_at","later_session_turn_pending"])delete turn[key];
+  turn.first_visible_ms=null;
+  return "tracking";
+}
+
+export function sandboxAttempts(network, workspaceId, turn, approvalId=null, sessionId=turn.sessionId){
+  if(!workspaceId || !sessionId || !Number.isFinite(turn.submitted_at))return [];
+  if(sessionId!==turn.sessionId && !turn.tools?.some(tool=>tool.childSessionId===sessionId))return [];
+  const prefix="/workspace/"+encodeURIComponent(workspaceId)+"/mobilecoder/sandbox/session/"+encodeURIComponent(sessionId)+"/approval/";
+  const result=[];
+  for(const req of network??[]){
+    if(req.method!=="POST" || !req.path?.startsWith(prefix) || (req.workspaceId && req.workspaceId!==workspaceId) ||
+       (req.sessionId && req.sessionId!==sessionId) || !Number.isFinite(req.started_at) || req.started_at<turn.submitted_at)continue;
+    const id=req.path.slice(prefix.length);
+    if(!id || id.includes("/") || (approvalId && id!==encodeURIComponent(approvalId)))continue;
+    const end=req.response_at??req.finished_at??req.ended_at;
+    result.push({approvalId:id,sessionId,requestId:req.request_id??null,path:req.path,httpStatus:req.http_status??null,
+      canceled:req.canceled===true || req.error==="net::ERR_ABORTED",error:req.error??null,
+      elapsedMs:Number.isFinite(end) && end>=req.started_at ? Math.round(end-req.started_at) : null});
+  }
+  return result;
+}
+
 function boundReply(messages,turn){
   assert(Array.isArray(messages),"引擎消息列表格式不符");
   const sameSession=({info})=>info?.sessionID==null || info.sessionID===turn.sessionId;
@@ -647,13 +782,14 @@ function replyText(reply){
   return (reply.parts??[]).filter(part=>part.type==="text"&&!part.synthetic&&!part.ignored).map(part=>part.text).join("");
 }
 
-async function observeSubmittedUser({client,signal,readEngine,save},turn,activity,before,prompt,draftRoute,priorSession,checkResend){
+async function observeSubmittedUser({client,signal,readEngine,save,ws,network=[]},turn,activity,before,prompt,draftRoute,priorSession,checkResend,sampleSubmission){
   const acceptanceDeadline=turn.submitted_at+submissionObservationMs;
   const stop=new AbortController();
   const observerSignal=AbortSignal.any([signal,stop.signal]);
   let lastObservedRoute=priorSession ? draftRoute+'/'+encodeURIComponent(priorSession) : draftRoute;
   let receiptObservedAt=null;
   const background=(async()=>{
+    let interval=300,deferredSince;
     while(!observerSignal.aborted){
       const candidates=submittedRequests(activity());
       if(candidates.length>1){
@@ -663,12 +799,22 @@ async function observeSubmittedUser({client,signal,readEngine,save},turn,activit
       const request=candidates[0];
       if(request){
         if(!turn.messageID){
-          recordSubmission(turn,request);
-          turn.submission_correlation="http";
+          sampleSubmission();
           await save();
         }
+        const now=Date.now();
+        if(rendererReadingSession(network,ws.id,turn,now) && now-(deferredSince??now)<4000){
+          deferredSince??=now;
+          turn.pre_ui_deferred_polls=(turn.pre_ui_deferred_polls??0)+1;
+          await sleep(300,undefined,{signal:observerSignal});
+          continue;
+        }
+        deferredSince=undefined;
         try{
+          const before=turn.last_snapshot_sha256;
+          turn.pre_ui_engine_reads=(turn.pre_ui_engine_reads??0)+1;
           await readEngine("/session/"+encodeURIComponent(request.sessionId)+"/message",observerSignal);
+          interval=nextObservationDelay(interval,before!==turn.last_snapshot_sha256);
           if(turn.engine_user_message_observed_at && turn.engine_terminal_observed_at)return;
         }catch(error){
           if(observerSignal.aborted)return;
@@ -676,7 +822,7 @@ async function observeSubmittedUser({client,signal,readEngine,save},turn,activit
           if(!isEngineObservationTimeout(error))return;
         }
       }
-      await sleep(turn.desktop_confirmation_deferred_at?1000:300,undefined,{signal:observerSignal});
+      await sleep(turn.desktop_confirmation_deferred_at?Math.max(interval,1000):interval,undefined,{signal:observerSignal});
     }
   })().catch(error=>{
     if(!observerSignal.aborted)turn.pre_ui_engine_read_error=errorDetail(error);
@@ -804,19 +950,13 @@ export async function exerciseDesktopJob(context){
   row.workspaceId=ws.id;row.scenario_evidence={};
   await onCheckpoint?.("workspace-ready",{workspaceId:ws.id});
   const approval=["permission","permission-deny"].includes(job.scenario_id);
-  if(approval){
-    assert(job.permission_mode==="default" && !job.attachments.length && path.isAbsolute(job.approval_file),"审批专项需要默认权限及独立目录下的单个真实夹具");
-    const target=await realpath(job.approval_file),relative=path.relative(await realpath(job.workspace),target);
-    assert(relative===".."||relative.startsWith(".."+path.sep)||path.isAbsolute(relative),"审批样本必须位于工作区外");
-    assert(["approval-read.txt","approval-only.txt"].includes(path.basename(target)) && (await lstat(target)).isFile() &&
-      (await readdir(path.dirname(target))).length===1,"审批样本目录或文件不符");
-  }
+  if(approval)await validateApprovalFixture(job);
   await measureDesktopStage(row,"attachments",()=>addFiles(client,job,signal,row.scenario_evidence,draftRoute,ws.id));
   if(job.attachments.length)await onCheckpoint?.("attachments-staged",{workspaceId:ws.id,files:row.scenario_evidence.in_draft});
-  await measureDesktopStage(row,"permission",()=>setDraftPermission(client,job.permission_mode,signal,draftRoute));
+  await measureDesktopStage(row,"permission",()=>setDraftPermission(client,job.permission_mode,signal,draftRoute,context.workspaceServiceOrigin ? row.scenario_evidence : null));
   let priorSession;
   let prompts=job.prompts;
-  if(approval)prompts=[(prompts[0]??"请委派子任务读取审批测试文件。")+"\n用内置 general 子任务，仅使用 read 读取此夹具 "+job.approval_file+"。审批被拒绝时返回失败原因，禁止另走其他路径。"];
+  if(approval)prompts=[approvalPrompt(job)];
   assert(prompts.length,"缺少本题提示词");
   const executeTurn=async(i,resend=null)=>{
     const prompt=prompts[i],started=Date.now();
@@ -848,10 +988,18 @@ export async function exerciseDesktopJob(context){
         turn.desktop_submit_state="attempted";
         turn.desktop_rejection.contradictory_http_observed_at??=Date.now();
       }
+      if(turn.desktop_rejection?.code==="DESKTOP_RESEND_NOT_DISPATCHED" &&
+        (current.prompts.length || resend?.activity().prompts.length)){
+        // Never release the transition guard on contradictory late HTTP evidence.
+        turn.desktop_submit_state="attempted";
+        turn.desktop_rejection.contradictory_http_observed_at??=Date.now();
+        turn.submission_correlation="ambiguous-http";
+      }
       const candidates=submittedRequests(current);
       updateSessionCreation(turn,current.creation);
       markSubmissionCheckpoint(turn,candidates);
       reconcileSubmission(turn,candidates);
+      syncRecoveryActions(turn,ws.id,network);
       if(resend && resend.activity().prompts.some(request=>request.messageID===resend.messageID || request.started_at<turn.submitted_at)){
         turn.submission_correlation="ambiguous-http";
       }
@@ -892,12 +1040,21 @@ export async function exerciseDesktopJob(context){
     if(turn.desktop_submit_action_returned_at)await onCheckpoint?.("send-clicked",{workspaceId:ws.id,index:turn.index});
     acceptance={name:"http-acceptance",status:"unverified",elapsed_ms:null};
     row.desktop_stages.push(acceptance);
+    let retryFailure;
     const checkResend=async()=>{
-      if(resend || !previousSession || !Number.isFinite(turn.desktop_submit_action_returned_at) ||
+      if(!previousSession || !Number.isFinite(turn.desktop_submit_action_returned_at) ||
         turn.submission_correlation==="ambiguous-http" || turn.operationId || activity().prompts.length)return;
       const messageID=await readSubmittedTurnDom(client,signal,turn,(route,id,findResend)=>
         location.hash.split("?")[0]===route ? findResend(id) : null,activeRoute,turn.messageID??null,unsubmittedResendButton);
-      if(typeof messageID!=="string" || messageID===before.existingResend || before.users.includes(messageID))return;
+      if(typeof messageID!=="string" || messageID===before.existingResend || before.users.includes(messageID)){
+        retryFailure=undefined;
+        return;
+      }
+      // A retry must have its own failure card. Never click it again. Allow time
+      // for late HTTP events and verify the previous committed turn twice.
+      if(resend && (messageID===resend.messageID || resend.activity().prompts.length ||
+          turn.desktop_resend.prompt_verified_at || turn.engine_user_message_observed_at))return;
+      if(resend && retryFailure?.id===messageID && Date.now()-retryFailure.at<2000)return;
       let messages;
       try{
         messages=await readEngine("/session/"+encodeURIComponent(previousSession)+"/message",signal);
@@ -907,13 +1064,43 @@ export async function exerciseDesktopJob(context){
         throw error;
       }
       if(!Array.isArray(messages) || messages.some(message=>message.info?.id===messageID) || activity().prompts.length)return;
+      if(resend){
+        const previous=row.turns[i-1];
+        const lastUser=messages.findLast(m=>m.info?.role==="user")?.info;
+        if(!previous?.messageID || previous.status!=="completed" || lastUser?.sessionID!==previousSession ||
+            lastUser.id!==previous.messageID || messages.some(m=>m.info?.id===resend.messageID) ||
+            turn.operationId || resend.activity().prompts.length || turn.submission_correlation==="ambiguous-http"){
+          retryFailure=undefined;
+          return;
+        }
+        if(retryFailure?.id!==messageID){
+          retryFailure={id:messageID,at:Date.now()};
+          return;
+        }
+        const confirmed=await readSubmittedTurnDom(client,signal,turn,(route,id,findResend)=>
+          location.hash.split("?")[0]===route ? findResend(id) : null,activeRoute,messageID,unsubmittedResendButton);
+        if(confirmed!==messageID || activity().prompts.length || resend.activity().prompts.length ||
+            turn.operationId || turn.submission_correlation==="ambiguous-http"){
+          retryFailure=undefined;
+          return;
+        }
+        turn.sessionId=previousSession;
+        turn.messageID=messageID;
+        turn.desktop_submit_state="not-submitted";
+        turn.desktop_rejection={code:"DESKTOP_RESEND_NOT_DISPATCHED",stage:"before-http",
+          first_observed_at:retryFailure.at,observed_at:Date.now(),last_persisted_user_id:lastUser.id};
+        Object.assign(acceptance,{status:"failed",elapsed_ms:Date.now()-turn.submitted_at});
+        await save();
+        throw Object.assign(Error("续问重发后仍未派发，已核对原会话、未提交卡片和两次发送记录，停止重发"),
+          {code:turn.desktop_rejection.code});
+      }
       throw Object.assign(Error("本轮在派发前结束，重新发送原草稿"),{
         code:"DESKTOP_RESEND_CONFIRMED",resend:{messageID,activity,submittedAt:turn.submitted_at},
       });
     };
     const sid=await measureDesktopStage(row,"desktop-user-message",async()=>{
       try{
-        return await observeSubmittedUser(context,turn,activity,before,prompt,draftRoute,previousSession,checkResend);
+        return await observeSubmittedUser(context,turn,activity,before,prompt,draftRoute,previousSession,checkResend,sampleSubmission);
       }finally{
         sampleSubmission();
       }
@@ -932,19 +1119,40 @@ export async function exerciseDesktopJob(context){
     const checkStalledApproval=async pending=>{
       if(approval || terminal)return;
       if(!pending){stalledApprovalSince=null;stalledApprovalId=null;return;}
+      const kind=pending.kind==="sandbox" ? "sandbox" : "permission";
+      const key=kind+":"+(pending.sessionId??sid)+":"+(pending.requestId??"");
       const now=Date.now();
-      if(!stalledApprovalSince){stalledApprovalSince=now;stalledApprovalId=pending.requestId??null;}
+      if(!stalledApprovalSince || stalledApprovalId!==key){
+        stalledApprovalSince=now;stalledApprovalId=key;
+      }
       const elapsed=now-stalledApprovalSince;
+      if(context.approvalAssist && job.permission_mode==="full" && kind==="permission" && pending.requestId){
+        const attempts=permissionAttempts(network,ws.id,turn,pending.requestId);
+        const assist=await maybeAssistStalledApproval(context,sid,turn,{...pending,elapsedMs:elapsed},attempts);
+        if(assist?.assisted){
+          stalledApprovalSince=Date.now();
+          await save();
+          return;
+        }
+      }
       if(elapsed>=stalledApprovalBudgetMs){
-        turn.stalled_approval={requestId:pending.requestId??stalledApprovalId,permission_mode:job.permission_mode??null,
+        const reqId=pending.requestId??null;
+        turn.stalled_approval={kind,requestId:reqId,sessionId:pending.sessionId??sid,permission_mode:job.permission_mode??null,
           detected_at:stalledApprovalSince,elapsed_ms:elapsed};
+        const attempts=kind==="sandbox"
+          ? sandboxAttempts(network,ws.id,turn,reqId,pending.sessionId??sid)
+          : permissionAttempts(network,ws.id,turn,reqId);
+        turn.stalled_approval.replies=attempts;
         await save();
-        const label=job.permission_mode==="full"
-          ? "完全访问模式下审批卡片持续挂起未自动放行"
-          : "非审批用例出现审批卡片持续挂起未处理";
+        const cardName=kind==="sandbox" ? "沙箱审批卡片" : "审批卡片";
+        const label=attempts.length && attempts.every(a=>a.canceled && !a.httpStatus)
+          ? (kind==="sandbox" ? "沙箱审批回执请求被取消，原审批仍挂起" : "审批回执请求被取消，原审批仍挂起")
+          : job.permission_mode==="full"
+          ? "完全访问模式下"+cardName+"持续挂起未自动放行"
+          : "非审批用例出现"+cardName+"持续挂起未处理";
         throw Object.assign(Error(label+"（等待 "+Math.round(elapsed/1000)+"s"+
-          (turn.stalled_approval.requestId?"，"+turn.stalled_approval.requestId:"")+"）"),
-          {code:"PERMISSION_AUTO_RESOLVE_STALLED"});
+          (reqId?"，"+reqId:"")+"）"),
+          {code:kind==="sandbox" ? "SANDBOX_APPROVAL_STALLED" : "PERMISSION_AUTO_RESOLVE_STALLED"});
       }
     };
     const readbackExpired=()=>Boolean(readbackLimit && (readbackLimit.aborted ||
@@ -958,10 +1166,14 @@ export async function exerciseDesktopJob(context){
         await save();
       }
     };
-    const readReply=async(scope=signal)=>{
+    let pollDelay=300,lastFailureProbeAt=0;
+    const questions=questionDeadline(turn,signal,context.questionTimeoutSeconds);
+    const readReply=async(scope=questions.signal)=>{
       if(!terminal && !turn.operationId)await checkResend();
       turn.engine_reply_reads=(turn.engine_reply_reads??0)+1;
+      const before=turn.last_snapshot_sha256;
       const observed=await readEngineForPoll(readEngine,"/session/"+encodeURIComponent(sid)+"/message",scope,turn,save);
+      pollDelay=nextObservationDelay(pollDelay,before!==turn.last_snapshot_sha256);
       if(!observed)return;
       const {data:messages}=observed;
       if(resend && !turn.desktop_resend.prompt_verified_at){
@@ -976,11 +1188,39 @@ export async function exerciseDesktopJob(context){
         turn.desktop_resend.prompt_verified_at=Date.now();
       }
       const reply=boundReply(messages,turn);
-      if(reply?.info.error)throw Error("引擎返回错误 "+JSON.stringify(reply.info.error).slice(0,800));
+      if(reply)delete turn.failure_candidate;
+      await observeQuestions(context,turn,messages,scope,questions);
+      if(!reply && context.readFailure && turn.engine_user_message_observed_at && Date.now()-lastFailureProbeAt>=2000){
+        lastFailureProbeAt=Date.now();
+        sampleSubmission();
+        const surface=await readSubmittedTurnDom(client,scope,turn,failureSurface,draftRoute+"/"+encodeURIComponent(sid),turn.messageID);
+        await checkStalledApproval(surface?.pending);
+        if(await observeFailedAttempt({turn,workspaceId:ws.id,requests:network,surface,readFailure:context.readFailure,
+            save,signal:scope}))throw productFailureError(turn);
+      }
+      if(reply?.info.error){
+        if(turn.retry_recovery || isRetryableEngineError(reply.info.error)){
+          sampleSubmission();
+          // A second renderer POST is a competing submission, not an internal retry.
+          if(turn.submission_correlation==="ambiguous-http" || activity().prompts.some(request=>
+              request.messageID && request.messageID!==submittedMessageId(turn))){
+            turn.submission_correlation="ambiguous-http";
+            throw Object.assign(Error("恢复期间出现其他提交，不能归入原轮"),{code:"SUBMISSION_AMBIGUOUS"});
+          }
+          const windowMs=Number.isFinite(job.retry_recovery_window_ms) && job.retry_recovery_window_ms>=0
+            ? job.retry_recovery_window_ms : 15_000;
+          const previous=turn.retry_recovery?.status;
+          const state=advanceRetryRecovery(turn,messages,reply,windowMs);
+          if(previous!==turn.retry_recovery.status)await save();
+          if(state==="tracking"){visibleRunningId=null;pollDelay=300;}
+          if(state!=="failed")return null;
+        }
+        throw Error("引擎返回错误 "+JSON.stringify(reply.info.error).slice(0,800));
+      }
       if(approval && !terminalReply(reply) && !row.scenario_evidence.approval)await maybeApprove(context,sid,turn,messages);
       return reply;
     };
-    const final=await measureDesktopStage(row,"engine-and-desktop-reply",()=>until(signal,async()=>{
+    const final=await measureDesktopStage(row,"engine-and-desktop-reply",()=>until(questions.signal,async()=>{
       const last=terminal??await readReply();
       if(!last)return;
       if(terminalReply(last)){
@@ -1023,32 +1263,22 @@ export async function exerciseDesktopJob(context){
       if(!terminal && last.info.id===visibleRunningId){
         if(!approval && Date.now()-lastApprovalProbeAt>=3000){
           lastApprovalProbeAt=Date.now();
-          const pending=await readSubmittedTurnDom(client,signal,turn,route=>{
-            if(location.hash.split("?")[0]!==route)return null;
-            const visible=el=>el.getClientRects().length && !el.closest('[aria-hidden="true"]');
-            const el=[...document.querySelectorAll('[data-permission-request-id], [data-testid="sandbox-approval-panel"]')].find(visible);
-            return el ? {requestId:el.getAttribute("data-permission-request-id")||null} : null;
-          },draftRoute+"/"+encodeURIComponent(sid));
-          await checkStalledApproval(pending);
+          const surface=await readSubmittedTurnDom(client,questions.signal,turn,failureSurface,draftRoute+"/"+encodeURIComponent(sid),turn.messageID);
+          await checkStalledApproval(surface?.pending);
         }
         return;
       }
       const beforeTimeouts=turn.cdp_read_timeouts;
-      const visual=await readSubmittedTurnDom(client,readbackSignal??signal,turn,(id,route,panel,userId,watchApproval)=>{
+      const visual=await readSubmittedTurnDom(client,readbackSignal??questions.signal,turn,(id,route,panel,userId,watchApproval,readSurface)=>{
         if(location.hash.split("?")[0]!==route)return {differentRoute:true};
         const users=[...document.querySelectorAll(panel+' [data-message-role="user"][data-message-id]')]
           .filter(n=>n.getClientRects().length && !n.closest('[aria-hidden="true"]'));
         if(users.at(-1)?.dataset.messageId!==userId)return null;
         const selector=panel+' [data-message-role="assistant"][data-message-id="'+CSS.escape(id)+'"] .markdown-content.prose';
         const prose=[...document.querySelectorAll(selector)].filter(n=>n.getClientRects().length && !n.closest('[aria-hidden="true"]')).map(n=>n.innerText).join("\n");
-        let pendingApproval=null;
-        if(watchApproval){
-          const el=[...document.querySelectorAll('[data-permission-request-id], [data-testid="sandbox-approval-panel"]')]
-            .find(n=>n.getClientRects().length && !n.closest('[aria-hidden="true"]'));
-          if(el)pendingApproval={requestId:el.getAttribute("data-permission-request-id")||null};
-        }
+        const pendingApproval=watchApproval ? readSurface(route,userId)?.pending : null;
         return {text:prose,stopped:![...document.querySelectorAll('button[aria-label="停止"]')].some(b=>b.getClientRects().length),pendingApproval};
-      },last.info.id,draftRoute+"/"+encodeURIComponent(sid),activeTranscript,turn.messageID,!approval);
+      },last.info.id,draftRoute+"/"+encodeURIComponent(sid),activeTranscript,turn.messageID,!approval,failureSurface);
       if(visual?.differentRoute)throw Object.assign(Error("已离开原测试会话，停止读取本轮桌面正文"),
         {blocked:true,code:"DESKTOP_REPLY_ROUTE_CHANGED"});
       if(!terminal){lastApprovalProbeAt=Date.now();await checkStalledApproval(visual?.pendingApproval??null);}
@@ -1077,7 +1307,8 @@ export async function exerciseDesktopJob(context){
       if(!terminal || confirmed.info.id!==last.info.id || confirmed.info.finish!==last.info.finish ||
         confirmed.info.time.completed!==last.info.time.completed || replyText(confirmed)!==replyText(last))return;
       return {last:confirmed,visual};
-    },"未取得本轮引擎终态与界面正文",job.timeout_s*1000).catch(async error=>{
+    },"未取得本轮引擎终态与界面正文",(job.timeout_s+(job.approval_grace_s??0))*1000,()=>terminal?300:pollDelay).catch(async error=>{
+      if(questions.signal.reason?.code==="QUESTION_INPUT_TIMEOUT")throw questions.signal.reason;
       const readback=turn.desktop_reply_readback;
       if(!readback)throw error;
       const timeout=!signal.aborted && readbackExpired();
@@ -1090,7 +1321,7 @@ export async function exerciseDesktopJob(context){
       Object.assign(readback,{status,reason,ended_at:Date.now()});
       await save();
       throw error;
-    })).finally(sampleSubmission);
+    })).finally(()=>{questions.dispose();sampleSubmission();});
     assert(turn.submission_correlation!=="ambiguous-http","本轮请求回执与桌面用户消息无法唯一关联");
     turn.text=replyText(final.last);
     Object.assign(turn.desktop_reply_readback,{status:"confirmed",ended_at:Date.now()});

@@ -2,7 +2,7 @@ import { lstatSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 const fields = ["sessionId","messageId","operationId","callId","modelCallId","traceId","spanId",
-  "httpRequestId","cdpRequestId","permissionId","partId","upstreamTraceId","apiTraceId"];
+  "httpRequestId","cdpRequestId","permissionId","questionId","partId","upstreamTraceId","apiTraceId"];
 const safeCase = value => typeof value === "string" && /^[A-Za-z0-9][\w-]{0,119}$/.test(value)
   && !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i.test(value);
 const safeId = value => typeof value === "string" && /^[\w.:-]{1,160}$/.test(value);

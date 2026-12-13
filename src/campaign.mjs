@@ -1,5 +1,6 @@
 import path from 'node:path';
-import { mkdir, mkdtemp } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile } from 'node:fs/promises';
+import net from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { prepareCases, gradeCase } from './cases.mjs';
@@ -17,6 +18,34 @@ const flowErrorStatuses = new Set(['failed','timeout','blocked','precondition-un
 
 const usesDesktop = job => !job.special_driver || job.transport === 'desktop' ||
   (job.transport == null && !['BND-SES-03','BND-OPS-02','MEM-01','MEM-03','MOD-07'].includes(job.case_id));
+
+export function approvalGrace(job,row,now) {
+  if(!job.approval_grace_s || !['INT-02','INT-03'].includes(job.case_id) || row.approval_grace)return null;
+  const turn=row.turns.at(-1);
+  if(!turn?.messageID || !turn.sessionId || turn.status!=='running' || turn.submission_http_status!==204 ||
+     turn.submission_correlation==='ambiguous-http' || !turn.engine_user_message_observed_at ||
+     turn.engine_terminal_observed_at || turn.stop_requested || turn.later_session_turn_pending)return null;
+  const children=(turn.tools??[]).filter(t=>['subagent','task'].includes(t.name) && t.callId &&
+    t.owner_sessionId===turn.sessionId && t.owner_messageID===turn.messageID && t.status==='running');
+  if(children.length!==1)return null;
+  const task=children[0],age=now-task.time?.start;
+  const seconds=Math.min(60,job.approval_grace_s);
+  if(!Number.isFinite(age) || age<0 || age>seconds*1000 || task.time.start<turn.submitted_at)return null;
+  return {started_at:now,seconds,task_call_id:task.callId,task_started_at:task.time.start};
+}
+
+function caseDeadline(job,row) {
+  if(!job.approval_grace_s)return {signal:AbortSignal.timeout(job.timeout_s*1000)};
+  const controller=new AbortController();
+  const expire=()=>controller.abort(new DOMException('用例审批等待达到上限','TimeoutError'));
+  let timer=setTimeout(()=>{
+    const grace=approvalGrace(job,row,Date.now());
+    if(!grace)return expire();
+    row.approval_grace=grace;
+    timer=setTimeout(expire,grace.seconds*1000);
+  },job.timeout_s*1000);
+  return {signal:controller.signal,dispose:()=>clearTimeout(timer)};
+}
 
 function initialRow(job) {
   return { case_id:job.case_id, title:job.title, run_id:job.run_id, status:job.blockedReason ? 'blocked' : 'planned',
@@ -55,8 +84,27 @@ function desktopFlowConfirmed(job,row) {
     !pendingDesktopNavigation(row);
 }
 
+export const modelProxyRequiredCases = new Set(['BND-OPS-02', 'MOD-07']);
+
+function isLocalPortOpen(port, timeoutMs = 1000) {
+  return new Promise(resolve => {
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    let done = false;
+    const finish = ok => {
+      if (done) return;
+      done = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs, () => finish(false));
+    socket.once('connect', () => finish(true));
+    socket.once('error', () => finish(false));
+  });
+}
+
 export async function runCampaign(config, {mode='run', signal=new AbortController().signal, log=console.log,
-  connect, baseline, strict=false, maxFlowErrors, lateRecoveryTimeoutMs=180_000, lateRecoveryPollMs=2_000}={}) {
+  connect, baseline, strict=false, approvalAssist=Boolean(config.approvalAssist), maxFlowErrors,
+  lateRecoveryTimeoutMs=180_000, lateRecoveryMaxMs, lateRecoveryPollMs=2_000}={}) {
   if (maxFlowErrors !== undefined && (!Number.isSafeInteger(maxFlowErrors) || maxFlowErrors < 1)) {
     throw Error('流程错误上限须为正整数');
   }
@@ -66,7 +114,8 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
   log('本次记录 ' + runDir);
   const state = { runId:path.basename(runDir), mode, status:'checking', started_at:Date.now(), endpoint:config.cdpUrl,
     dataset:config.datasetRoot, selected:config.caseIds, output:runDir, platform:process.platform+'-'+process.arch,
-    exitGate:strict?'strict':'workflow' };
+    exitGate:strict?'strict':'workflow', approvalAssist:Boolean(approvalAssist), questionMode:config.questionMode ?? 'first',
+    questionTimeoutSeconds:config.questionTimeoutSeconds ?? 60 };
   const rows = [];
   const persistReport = () => writeReport(runDir,state,rows,{plan:config.validationPlan,baseline});
   let jobs = [], client, collector, release, finalReport;
@@ -88,6 +137,21 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
         rows.push(row);
         if (row.blockedReason) await grade(job,row);
         await saveJson(job.result_path,row);
+      }
+      const proxyCases = jobs.filter(job => !job.blockedReason && modelProxyRequiredCases.has(job.case_id)).map(job => job.case_id);
+      if (proxyCases.length) {
+        const portFile = state.product?.modelProxyPortFile;
+        const portText = portFile ? await readFile(portFile, 'utf8').catch(() => null) : null;
+        const portNum = portText ? Number(portText.trim()) : NaN;
+        if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+          const warning = '前置提示：' + proxyCases.join('、') + ' 依赖客户端本地模型代理端口（当前未检测到有效 model-proxy-port，直连模式下这些用例将受阻）。';
+          (state.preflightWarnings ??= []).push({ code: 'MODEL_PROXY_PREFLIGHT_MISSING', cases: proxyCases, message: warning });
+          log(warning);
+        } else if (!await isLocalPortOpen(portNum)) {
+          const warning = '前置提示：' + proxyCases.join('、') + ' 检测到残留代理端口 ' + portNum + ' 但本机拒绝连接，直连模式下这些用例将受阻。';
+          (state.preflightWarnings ??= []).push({ code: 'MODEL_PROXY_PREFLIGHT_UNREACHABLE', cases: proxyCases, port: portNum, message: warning });
+          log(warning);
+        }
       }
       await persistReport();
     }
@@ -113,7 +177,18 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
           attachSignal.throwIfAborted();
           const connectDev=connect ?? (await import('./dev-client.mjs')).connectDev;
           log('正在连接现有 dev 客户端 ' + config.cdpUrl);
-          client=await connectDev({...config,runDir}, {signal,attachSignal,onEvent:(method,params)=>collector.onEvent(method,params)});
+          client=await connectDev({...config,runDir,product:state.product,approvalAssist:Boolean(approvalAssist)}, {
+            signal,attachSignal,onEvent:(method,params)=>collector.onEvent(method,params),
+            onWorkspacesObserved: inv => {
+              collector.noteExistingWorkspaces?.(inv);
+              if (!state.workspaceInventory) {
+                state.workspaceInventory = { total: inv.total, qaCount: inv.qaCount };
+                if (inv.qaCount > 10) {
+                  log('警告：开发客户端已累计 ' + inv.qaCount + ' 个历史 QA 测试工作区（总计 ' + inv.total + ' 个），建议清理或重置 dev userDataDir。');
+                }
+              }
+            },
+          });
           attachSignal.throwIfAborted();
           if (client.healthy === false) throw Object.assign(Error('CDP 连接已断开'), {code:'CDP_CONNECTION_LOST'});
           const target = client.targetInfo;
@@ -190,6 +265,13 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
                 await updateDesktopEvidenceChecks(job,row);
               }
             }
+          } else {
+            const settledTurn = row.turns?.at(-1);
+            if (settledTurn?.desktop_settlement_readback?.reason === 'route-changed' &&
+                Number.isFinite(settledTurn.ended_at) && (!Number.isFinite(row.ended_at) || settledTurn.ended_at > row.ended_at)) {
+              row.interrupted_at ??= row.ended_at;
+              row.ended_at = settledTurn.ended_at;
+            }
           }
           await grade(job,row);
           await save();
@@ -210,6 +292,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
       async function checkDesktopBeforeTransition({reconnect=true}={}) {
         if (!pendingDesktop) return;
         const { job, row }=pendingDesktop;
+        if (row.error?.code==='DESKTOP_TARGET_CLOSED') return;
         const pendingAccepted=()=>pendingDesktopReplyRecovery(job,row) || pendingAcceptedDesktopSettlement(row);
         if (!pendingAccepted()) {
           await recheckDesktop(AbortSignal.any([signal,AbortSignal.timeout(reconnect?6000:4000)]),{reconnect});
@@ -217,15 +300,36 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
         }
         if (pendingDesktop.lateRecoveryAttempted || permanentDesktopError || lateRecoveryTimeoutMs<=0) return;
         pendingDesktop.lateRecoveryAttempted=true;
-        const deadline=AbortSignal.timeout(lateRecoveryTimeoutMs);
-        const recovery=AbortSignal.any([signal,deadline]);
+        const maxBudgetMs=Number.isFinite(lateRecoveryMaxMs) && lateRecoveryMaxMs>=lateRecoveryTimeoutMs
+          ? lateRecoveryMaxMs
+          : Math.max(lateRecoveryTimeoutMs, Math.min(600_000, Math.ceil((job.timeout_s ?? 180) * 1000 / 3)));
+        const startedAt=Date.now();
+        const hardDeadline=startedAt+maxBudgetMs;
+        let idleDeadline=Math.min(hardDeadline, startedAt+lateRecoveryTimeoutMs);
+        let lastProgress=null;
+        const progressScore=p=>p ? [p.assistantCount??0, p.completedTools??0, p.replyChars??0] : null;
+        const advanced=(prev,next)=>Boolean(next && (!prev || next[0]>prev[0] || next[1]>prev[1] || next[2]>prev[2]));
         log('['+job.case_id+'] 已受理的原轮观测中断，正在只读核对原请求');
-        while (!recovery.aborted) {
-          await recheckDesktop(AbortSignal.any([recovery,AbortSignal.timeout(6000)]));
-          signal.throwIfAborted();
-          if (!pendingDesktop || permanentDesktopError || recovery.aborted) break;
-          try { await sleep(lateRecoveryPollMs,undefined,{signal:recovery}); }
-          catch (error) { signal.throwIfAborted(); if (!deadline.aborted) throw error; }
+        const recoveryController=new AbortController();
+        const recovery=AbortSignal.any([signal, recoveryController.signal]);
+        try {
+          while (!recovery.aborted && Date.now()<idleDeadline && Date.now()<hardDeadline) {
+            const remaining=Math.max(1, Math.min(idleDeadline, hardDeadline)-Date.now());
+            await recheckDesktop(AbortSignal.any([recovery, AbortSignal.timeout(Math.min(6000, remaining))]));
+            signal.throwIfAborted();
+            if (!pendingDesktop || permanentDesktopError) break;
+            const nextProgress=progressScore(row.desktop_transition_guard?.last_progress);
+            if (advanced(lastProgress, nextProgress)) {
+              if (lastProgress) idleDeadline=Math.min(hardDeadline, Date.now()+lateRecoveryTimeoutMs);
+              lastProgress=nextProgress;
+            }
+            const sleepMs=Math.min(lateRecoveryPollMs, Math.max(0, Math.min(idleDeadline, hardDeadline)-Date.now()));
+            if (sleepMs<=0) break;
+            try { await sleep(sleepMs,undefined,{signal:recovery}); }
+            catch (error) { signal.throwIfAborted(); if (!recoveryController.signal.aborted) throw error; }
+          }
+        } finally {
+          recoveryController.abort();
         }
       }
       state.status=mode==='probe'?'ready':'running';
@@ -282,7 +386,8 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
           await save();
           await persistReport();
           log('['+job.case_id+'] '+job.title);
-          const timeout = AbortSignal.timeout(Math.ceil(job.timeout_s*1000));
+          const deadline=caseDeadline(job,row);
+          const timeout=deadline.signal;
           const scope=AbortSignal.any([signal,timeout]);
           try {
             if (job.special_driver) {
@@ -307,14 +412,22 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
               error.status==='precondition-unmet'?'precondition-unmet':
                 error.blocked||error.status==='blocked'?'blocked':error.name==='TimeoutError'?'timeout':'failed';
             row.error=errorDetail(error);
-            if (timeout.aborted && !signal.aborted && /The operation was aborted due to timeout/i.test(row.error.message ?? '')) {
-              const activeStage = (row.desktop_stages ?? []).findLast?.(s => s.status === 'timeout' || s.status === 'running')?.name;
-              row.error.message = '用例达到 ' + job.timeout_s + 's 时限超时' + (activeStage ? '（阶段：' + activeStage + '）' : '');
+            if (timeout.aborted && !signal.aborted) {
+              const lastStage=(row.desktop_stages ?? []).at(-1);
+              if (lastStage && (lastStage.status==='cancelled' || lastStage.status==='running')) lastStage.status='timeout';
+              if (row.approval_grace || error.name==='AbortError' || /The operation was aborted/i.test(row.error.message ?? '')) {
+                const activeStage = (row.desktop_stages ?? []).findLast?.(s => s.status === 'timeout' || s.status === 'running')?.name;
+                const waitingQuestion = Boolean(row.turns.at(-1)?.pending_question);
+                row.error.message = '用例达到 ' + (job.timeout_s+(row.approval_grace?.seconds??0)) + 's 时限超时' +
+                  (activeStage ? '（阶段：' + activeStage + '）' : '') +
+                  (waitingQuestion ? '（等待追问输入）' : '');
+              }
             }
             row.reason=row.error.message;
             const turn=row.turns.at(-1);
             if(turn?.status==='running'){turn.status=row.status;turn.ended_at=Date.now();turn.reason=row.reason;}
           } finally {
+            deadline.dispose?.();
             const pendingReply=pendingDesktopReplyRecovery(job,row);
             const guard=row.desktop_transition_guard ?? (usesDesktop(job) ? desktopTransitionGuard(row.turns,row) : null)
               ?? (pendingReply ? {status:'unresolved',reason:'DESKTOP_REPLY_READBACK_UNCONFIRMED',
@@ -339,7 +452,8 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
           log('['+job.case_id+'] '+row.status+' / '+row.grading.business+' / '+row.grading.evidence);
         }
         signal.throwIfAborted();
-        if (pendingDesktop && pendingDesktopReplyRecovery(pendingDesktop.job, pendingDesktop.row)) {
+        if (pendingDesktop && (pendingDesktopReplyRecovery(pendingDesktop.job, pendingDesktop.row) ||
+            pendingAcceptedDesktopSettlement(pendingDesktop.row))) {
           await checkDesktopBeforeTransition();
         }
         state.status=state.flowErrorStop ? 'stopped' :

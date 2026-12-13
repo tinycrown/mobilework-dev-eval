@@ -23,6 +23,43 @@ test('fault tool reads a single query against an in-memory read-only database',(
   } finally { db.close(); }
 });
 
+test('BND-OPS-02 keeps SQLite statements alive during GC and enforces the 4000-row limit',()=>{
+  const entry=fileURLToPath(new URL('../src/fault-fixtures/order-etl.cjs',import.meta.url));
+  // Only the isolated child instruments next(). No test reference pins the statement under test.
+  const script=`
+    const assert=require('node:assert/strict');
+    const {DatabaseSync, StatementSync}=require('node:sqlite');
+    const {select}=require(process.argv[1]);
+    const db=new DatabaseSync(':memory:');
+    try {
+      db.exec('CREATE TABLE orders(id INTEGER PRIMARY KEY);');
+      const add=db.prepare('INSERT INTO orders VALUES (?)');
+      for(let i=1;i<=4001;i++) add.run(i);
+      db.exec('PRAGMA query_only=ON');
+      let seen=0;
+      const iterate=StatementSync.prototype.iterate;
+      StatementSync.prototype.iterate=function(...args){
+        const it=iterate.apply(this,args);
+        const next=it.next;
+        it.next=function() {
+          const row=next.call(this);
+          if (!row.done && ++seen===1) global.gc();
+          return row;
+        };
+        return it;
+      };
+      const rows=select(db,'SELECT id FROM orders ORDER BY id LIMIT 4000');
+      assert.equal(seen,4000);
+      assert.equal(rows.length,4000);
+      assert.equal(rows[0].id,1);
+      assert.equal(rows.at(-1).id,4000);
+      assert.throws(()=>select(db,'SELECT id FROM orders'),/查询输出行数超过本题上限/);
+    } finally { db.close(); }
+  `;
+  execFileSync(process.execPath,['--expose-gc','--input-type=commonjs','-e',script,entry],
+    {windowsHide:true,timeout:15000});
+});
+
 test('fallback fixture executes model-format SQL against unseen rows and serializes quantities and an XLSX',async t=>{
   let xlsx,entry;
   try {

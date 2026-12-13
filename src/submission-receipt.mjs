@@ -8,12 +8,22 @@ export function samePromptOperation(first, second) {
   return id !== null && id === responseOperationId(second);
 }
 
+// Engine-side retry creates a new user message without a second renderer POST.
+// Only a recorded handoff can bind the active reply to an earlier submission.
+export function submittedMessageId(turn) {
+  if (!turn?.submitted_message_id) return turn?.messageID;
+  const retry = turn.retry_recovery;
+  return retry?.first_message_id === turn.submitted_message_id &&
+    retry.recovery_message_id === turn.messageID ? turn.submitted_message_id : null;
+}
+
 function acceptedPromptRequests(requests, workspaceId, turn) {
-  if (!workspaceId || !turn?.sessionId || !turn.messageID || !Number.isFinite(turn.submitted_at)) return [];
+  const messageId = submittedMessageId(turn);
+  if (!workspaceId || !turn?.sessionId || !messageId || !Number.isFinite(turn.submitted_at)) return [];
   const path = '/workspace/' + encodeURIComponent(workspaceId) + '/mobilecoder/session/' +
     encodeURIComponent(turn.sessionId) + '/prompt_async';
   return requests.filter(request => request.workspaceId === workspaceId &&
-    request.sessionId === turn.sessionId && request.messageID === turn.messageID &&
+    request.sessionId === turn.sessionId && request.messageID === messageId &&
     request.method === 'POST' && request.path === path && request.started_at >= turn.submitted_at &&
     request.http_status === 204 && request.request_id);
 }

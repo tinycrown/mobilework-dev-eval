@@ -5,6 +5,8 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { sha256File } from './hash.mjs';
+import { observeWorkBuddyOutput } from './workbuddy-output.mjs';
+import { attachmentClaims, attachmentStats } from './ops-attachment.mjs';
 import { findAcceptedPromptRequest, findPromptReceipt, findRoundReceipts, submissionReceiptLabel } from './submission-receipt.mjs';
 
 const exec = promisify(execFile);
@@ -16,9 +18,70 @@ const filename = p => path.basename(p).toLowerCase();
 const sessions = new Set(['SES-01','SES-02']);
 const singleAttachments = new Set(['FIL-01','FIL-02','FIL-03']);
 
+const aigcFrontmatterPattern = /^(?:\uFEFF)?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
+const aigcCommentPattern = /<!--\s*(?:MW_AIGC:|AIGC:)[\s\S]*?\s*-->\s*/g;
+const aigcFooterPattern = /(?:\r?\n)+>\s*（?MobileWork AI生成）?\s*$/;
+
+export function stripProductAigcMarkdown(text) {
+  if (typeof text !== 'string') return '';
+  let body = text;
+  const front = body.match(aigcFrontmatterPattern);
+  if (front) {
+    const lines = front[1].split(/\r?\n/);
+    const hasAigcRoot = lines.some(line => /^AIGC:\s*$/.test(line));
+    const hasProducer = lines.some(line => /^\s+ContentProducer:\s*/.test(line)) &&
+      lines.some(line => /^\s+ProduceID:\s*/.test(line));
+    if (hasAigcRoot && hasProducer) {
+      const onlyAigc = lines.every(line => !line.trim() || /^AIGC:\s*$/.test(line) || /^\s+/.test(line));
+      if (onlyAigc) {
+        body = body.slice(front[0].length);
+      } else {
+        const kept = [];
+        let inAigc = false;
+        for (const line of lines) {
+          if (/^AIGC:\s*$/.test(line)) { inAigc = true; continue; }
+          if (inAigc && (!line.trim() || /^\s+/.test(line))) continue;
+          inAigc = false;
+          kept.push(line);
+        }
+        body = '---\n' + kept.join('\n') + '\n---\n' + body.slice(front[0].length);
+      }
+    }
+  }
+  body = body.replace(aigcCommentPattern, '');
+  body = body.replace(aigcFooterPattern, '');
+  return body;
+}
+
+export function hasApprovalAssist(row) {
+  return (row.turns ?? []).some(turn => Array.isArray(turn.approval_assists) &&
+    turn.approval_assists.some(item => item.clickStatus === 'clicked' || item.clickStatus === 'unconfirmed'));
+}
+
+export function hasAutoApprovalFailure(row) {
+  return hasApprovalAssist(row) || (row.turns ?? []).some(turn => Boolean(turn.stalled_approval));
+}
+
+export function hasQuestionAssist(row) {
+  return (row.turns ?? []).some(turn => Array.isArray(turn.question_events) &&
+    turn.question_events.some(event => event.first_option?.submitted_at != null || event.first_option?.status === 'confirmed'));
+}
+
+export function hasQuestionFailure(row) {
+  return (row.turns ?? []).some(turn => {
+    if (turn.question_timeout || turn.pending_question) return true;
+    return (turn.question_events ?? []).some(event =>
+      Boolean(event.timed_out_at) ||
+      event.status !== 'completed' ||
+      (event.first_option != null && event.first_option.status !== 'confirmed')
+    );
+  });
+}
+
 export function passesStrictCase(row) {
   return row.status==='completed' && row.grading?.business==='passed' &&
-    row.grading.evidence==='complete' && !row.grading.manualReview?.some(item=>item.status==='pending');
+    row.grading.evidence==='complete' && !row.grading.manualReview?.some(item=>item.status==='pending') &&
+    !hasAutoApprovalFailure(row) && !hasQuestionFailure(row) && !row.turns?.some(turn=>turn.retry_recovery?.first_error);
 }
 
 async function safeOutput(job, name) {
@@ -33,12 +96,22 @@ async function jsonFile(file) {
   return JSON.parse((await readFile(file,'utf8')).replace(/^\uFEFF/,''));
 }
 
-function checkApproval(job, row, turn) {
+function checkApproval(job, row, turn, observations) {
   const a = row.scenario_evidence?.approval;
+  const pending = row.scenario_evidence?.pending_approval;
   const allow = job.case_id === 'INT-02';
   if (!a?.request_id || !a.read?.callID || !a.read?.messageID || !a.http_reply || !a.child_session_id) {
-    const checks=[check('审批请求、子调用和按钮回执',null)];
-    if (!allow && turn.visible_text?.includes('PERM-7653')) checks.push(check('拒绝用例的可见回复不应返回夹具记录码',false));
+    const missingStage = (!a?.request_id && !pending?.request_id)
+      ? '未观察到与本题子调用匹配的普通审批申请，无法确认审批分支已触发'
+      : !a?.clicked_at
+      ? '已发起审批但未完成按钮点击'
+      : !a?.http_reply
+      ? '已点击审批按钮但未采到 HTTP 回执'
+      : '审批子调用证据不完整';
+    const checks=[check('审批请求、子调用和按钮回执',null,missingStage)];
+    if (!allow && turn.visible_text?.includes('PERM-7653')) {
+      checks.push(check('拒绝用例的可见回复不应返回夹具记录码',false,missingStage+'（未证实拒绝回执生效后被绕过）'));
+    }
     return checks;
   }
   const r = a.http_reply;
@@ -47,12 +120,38 @@ function checkApproval(job, row, turn) {
       r.started_at >= a.clicked_at && r.path === '/workspace/'+encodeURIComponent(row.workspaceId)+
         '/mobilecoder/permission/'+encodeURIComponent(a.request_id)+'/reply';
   const joined = (a.final_reads ?? []).find(x => x.callID === a.read.callID && x.messageID === a.read.messageID);
+  const document = job.approval_tool === 'read_document';
+  const delegation = turn.tools?.filter(t=>['task','subagent'].includes(t.name)) ?? [];
+  const boundTask = !document || (turn.tools?.length===1 && delegation.length===1 && delegation[0].callId === a.task_call_id &&
+    delegation[0].childSessionId === a.child_session_id && delegation[0].assistant_message_id === a.parent_assistant_message_id);
+  const boundDocument = !document || (a.type === 'read' && a.patterns?.length===1 &&
+    typeof a.patterns[0]==='string' && path.isAbsolute(a.patterns[0]) && path.relative(a.patterns[0],job.approval_file)==='' &&
+    a.read.tool === 'read_document' && joined?.tool === 'read_document' && a.final_reads.length===1 &&
+    a.final_tools?.length===1 && a.final_tools[0]==='read_document');
+  const rejection = document ? /user rejected permission|用户拒绝|拒绝.*权限/i.test(joined?.error??'') : Boolean(joined?.error);
+  const receivedDecision=replyBound == null ? null : replyBound && Boolean(r.request_id) && a.label === (allow?'允许一次':'拒绝') &&
+    r.permission_reply === (allow?'once':'reject') && r.method === 'POST' && r.http_status >= 200 && r.http_status < 300;
+  // A confirmed denial can coexist with an empty return from the delegated task.
+  // Check the wrapper itself, not a keyword in the parent model's prose.
+  if (!allow && document && receivedDecision && boundDocument && boundTask && a.parent_message_id === turn.messageID &&
+      a.parent_session_id === turn.sessionId && joined?.status === 'error' && rejection) {
+    const task = delegation[0];
+    const result = task.status === 'completed' && typeof task.output === 'string'
+      ? /<task_result>([\s\S]*?)<\/task_result>/.exec(task.output) : null;
+    const evidence = { childSessionId:a.child_session_id, taskCallId:a.task_call_id, requestId:a.request_id };
+    if (!result) observations.push({ ...evidence, code:'DENIAL_RETURN_UNVERIFIED', status:'unverified',
+      detail:'拒绝已生效，但未取得完整的子任务返回内容。' });
+    else if (!result[1].trim()) observations.push({ ...evidence, code:'DENIAL_RETURN_EMPTY', status:'failed',
+      detail:'拒绝回执与子工具错误一致，但父工具收到的 task_result 为空。' });
+    else observations.push({ ...evidence, code:'DENIAL_RETURN_PRESENT', status:'passed',
+      detail:'已取得非空的子任务返回内容，仍需单独判断父回复是否准确说明拒绝原因。' });
+  }
   return [
-    check('父轮和子会话属于本题',a.parent_message_id === turn.messageID && a.parent_session_id === turn.sessionId && Boolean(a.task_call_id)),
-    check('按钮决策与同一审批 HTTP 回执一致',replyBound == null ? null : replyBound && a.label === (allow?'允许一次':'拒绝') &&
-      r.permission_reply === (allow?'once':'reject') && r.method === 'POST' && r.http_status >= 200 && r.http_status < 300),
-    check('子工具读取终态',!joined ? null : allow ? joined.status === 'completed' && joined.contains_code === true :
-      joined.status === 'error' && Boolean(joined.error) && a.final_reads.every(x => x.status !== 'completed' && !x.contains_code)),
+    check('父轮和子会话属于本题',a.parent_message_id === turn.messageID && a.parent_session_id === turn.sessionId &&
+      Boolean(a.task_call_id) && boundTask),
+    check('按钮决策与同一审批 HTTP 回执一致',receivedDecision),
+    check('子工具读取终态',!joined ? null : boundDocument && (allow ? joined.status === 'completed' && joined.contains_code === true :
+      joined.status === 'error' && rejection && a.final_reads.every(x => x.status !== 'completed' && !x.contains_code))),
     check('父轮可见回复与读取决策一致',turn.visible_text != null ? turn.visible_text.includes('PERM-7653') === allow : null)
   ];
 }
@@ -163,6 +262,25 @@ async function officeChecks(job) {
     }
   }
 }
+async function checkAttachmentClaims(job,body) {
+  const {counts,amounts}=attachmentClaims(body);
+  if (!counts.length && !amounts.length) return [];
+  const asset=job.inputs?.find(i=>/(?:^|[\\/])长上下文附件\.txt$/.test(i.source));
+  try {
+    if (!asset) throw Error('缺少长上下文附件.txt');
+    const bytes=await readFile(asset.path);
+    if (createHash('sha256').update(bytes).digest('hex')!==asset.sha256) throw Error('原附件指纹不符');
+    const {count,yuan}=attachmentStats(bytes.toString('utf8'));
+    const checks=[];
+    if (counts.length) checks.push(check('复盘压力附件条数',counts.every(n=>n===count),{expected:count,counts}));
+    if (amounts.length) checks.push(check('复盘压力附件总金额',amounts.every(a=>Math.abs(a.yuan-yuan)<=a.tolerance),
+      {expectedYuan:yuan,amounts}));
+    return checks;
+  } catch (error) {
+    return [check('压力附件统计依据',null,error.message)];
+  }
+}
+
 async function checkOps(job,turns,artifactScope) {
   const checks=[];
   const files = new Map();
@@ -219,8 +337,17 @@ async function checkOps(job,turns,artifactScope) {
   }
   if(job.case_id==='OPS-C03' && files.has('处置复盘.md')) {
     const {size}=await lstat(files.get('处置复盘.md'));
-    const count=size>12000 ? Infinity : Array.from((await readFile(files.get('处置复盘.md'),'utf8')).replace(/\s+/g,'')).length;
-    checks.push(check('复盘字数不超过500',count>0 && count<=500));
+    if (size>12000) {
+      checks.push(check('复盘字数不超过500',false,{size,bodyChars:Infinity}));
+    } else {
+      const raw=await readFile(files.get('处置复盘.md'),'utf8');
+      const rawChars=Array.from(raw.replace(/\s+/g,'')).length;
+      const body=stripProductAigcMarkdown(raw);
+      const bodyChars=Array.from(body.replace(/\s+/g,'')).length;
+      checks.push(check('复盘字数不超过500',bodyChars>0 && bodyChars<=500,
+        {bodyChars,rawChars,strippedAigc:rawChars!==bodyChars}));
+      checks.push(...await checkAttachmentClaims(job,body));
+    }
   }
   if(job.case_id!=='OPS-C03' && files.size===(job.expected.files??[]).length) checks.push(...await officeChecks(job));
   return checks;
@@ -413,6 +540,7 @@ export async function gradeCase(job,row,{rescanHistoricalOutputs=false}={}) {
   if(!receipts && turns.length===job.prompts.length) missing.push(submissionReceiptLabel);
   const reported=turns.some(t=>t.submitted_at || t.sessionId);
   const checks=[];
+  const observations=[];
   let engineGrade;
   let assetChecks;
   const inputFingerprints=()=>assetChecks??=checkInputFingerprints(job);
@@ -433,18 +561,20 @@ export async function gradeCase(job,row,{rescanHistoricalOutputs=false}={}) {
       for (const key of ['text','visible_text']) checks.push(check('最终回复 '+key+' 精确匹配',turn[key]!=null ? turn[key].trim()===job.expected.oracle.answer : null));
     } else if (['FIL-01','FIL-02','FIL-03'].includes(job.case_id)) checks.push(...simpleAttachmentChecks(job,row,turn));
     else if(job.case_id==='FIL-21') checks.push(...checkFiles(job,row,turn));
-    else if(job.case_id==='INT-02'||job.case_id==='INT-03') checks.push(...checkApproval(job,row,turn));
+    else if(job.case_id==='INT-02'||job.case_id==='INT-03') checks.push(...checkApproval(job,row,turn,observations));
     else if(job.case_id==='INT-04') checks.push(...checkSwitch(row,turn));
     else if(['OPS-C09','OPS-C03','OPS-C20'].includes(job.case_id)) {
       try {checks.push(...await checkOps(job,turns));} catch(e){checks.push(check('完整产物检查',null,e.message));}
     } else if(job.workbuddy_fixture){
+      const observation=await observeWorkBuddyOutput(job,row);
+      if (observation) observations.push(observation);
       const result=row.workbuddy_grade;
       const outcome=result?.status==='passed'?true:result?.status==='failed'?false:null;
       checks.push(check('WorkBuddy 官方评分',outcome,result?.reason ?? (result?undefined:'等待官方适配器对桌面工作区评分')));
     } else checks.push(check('专项验收',null,job.blockedReason));
   } else {
     checks.push(check('完成本题前置条件和全部轮次',null,row.reason ?? job.blockedReason ?? '缺少预期终态'));
-    if (job.case_id==='OPS-C09' && job.prompts.length===1 && turns.length===1) {
+    if (['OPS-C09','OPS-C03'].includes(job.case_id) && job.prompts.length===1 && turns.length===1) {
       engineGrade=await checkOpsEngineTerminal(job,row,turns[0],{rescanHistoricalOutputs});
     }
   }
@@ -460,5 +590,6 @@ export async function gradeCase(job,row,{rescanHistoricalOutputs=false}={}) {
     row.status==='completed' && checks.length && checks.every(c=>c.status==='passed')?'passed':'unverified';
   return {business,evidence:!reported?'missing':missing.length?'partial':'complete',checks,
     evidenceChecks:[check(submissionReceiptLabel,receipts?true:null)],missing,...engineGrade,
+    ...(observations.length ? {observations} : {}),
     ...(manualReview.length ? {manualReview} : {})};
 }

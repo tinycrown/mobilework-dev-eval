@@ -152,6 +152,7 @@ function turnMetrics(row, turn, index) {
   const operationId = operationReceipt?.operation_id_source === 'response_header' && validOperationId(operationReceipt.operationId)
     ? operationReceipt.operationId : null;
   const ids = {sessionId:turn.sessionId ?? null, messageId:turn.messageID ?? null,
+    ...(turn.submitted_message_id ? {submittedMessageId:turn.submitted_message_id} : {}),
     assistantId:turn.assistant_message_id ?? turn.assistantId ?? null, requestId:request?.request_id ?? null, operationId};
   const bound = hasId(ids.sessionId) && hasId(ids.messageId) && hasId(ids.assistantId);
   const missing = turn.status === 'running' ? 'pending' : 'missing';
@@ -164,19 +165,32 @@ function turnMetrics(row, turn, index) {
   const turnStart = timestamp(turn.submitted_at) ? turn.submitted_at : (channel === 'isolated-engine' ? turn.started_at : null);
   const timeoutAborted = turn.status === 'timeout' &&
     (Boolean(turn.stop_requested) || turn.desktop_settlement_readback?.engine_error === true || /MessageAbortedError/i.test(turn.reason ?? ''));
+  const stalledAborted = turn.status === 'failed' && Boolean(turn.stalled_approval);
+  const notDispatched=turn.desktop_submit_state==='not-submitted' && turn.desktop_rejection?.code==='DESKTOP_RESEND_NOT_DISPATCHED';
+  const noRequest=absent('not-applicable','resend-not-dispatched');
+  const failedRequest = request && !bound && turn.desktop_submit_state==='settled' && turn.product_failure?.worker;
   return {
     index:turn.index ?? index+1, status:turn.status, channel, ids,
     stages:{
       submitToAccepted:acceptance(turn,channel,request,directReceipt,missing),
-      submitToFirstVisible:channel !== 'desktop' ? desktopUnavailable : bound && timestamp(turn.first_visible_observed_at)
+      submitToFirstVisible:notDispatched ? noRequest : channel !== 'desktop' ? desktopUnavailable : bound && timestamp(turn.first_visible_observed_at)
         ? interval(turn.submitted_at,turn.first_visible_observed_at,'desktop-dom-first-visible')
         : absent(missing,'bound-visible-reply-unavailable','desktop-dom-first-visible'),
-      submitToEngineTerminal:timeoutAborted
+      submitToEngineTerminal:notDispatched ? noRequest : failedRequest
+        ? interval(turnStart,failedRequest.endedAt,'session.worker-runner',{status:'failed',reason:'engine-prompt-failed'})
+        : stalledAborted
+        ? interval(turnStart,turn.stalled_approval.detected_at ?? turn.ended_at,'stalled-approval-abort',{status:'failed',reason:turn.stalled_approval.kind==='sandbox'?'sandbox-approval-stalled':'permission-auto-resolve-stalled'})
+        : turn.question_timeout
+        ? interval(turnStart,turn.question_timeout.at,'question-wait-timeout',{status:'failed',reason:'question-input-timeout'})
+        : timeoutAborted
         ? interval(turnStart,turn.ended_at,'turn-timeout-abort',{status:'failed',reason:'turn-timeout-aborted'})
         : bound && timestamp(terminal.at)
           ? interval(turnStart,terminal.at,terminal.source,turn.engine_error ? {status:'failed',reason:'engine-terminal-error'} : {})
           : absent(missing,'bound-engine-terminal-unavailable',terminal.source),
-      engineTerminalToDesktopReadback:channel !== 'desktop' ? desktopUnavailable : bound
+      engineTerminalToDesktopReadback:notDispatched ? noRequest : failedRequest ? absent('not-applicable','request-failed-before-assistant') :
+        stalledAborted ? absent('not-applicable','aborted-on-stalled-approval') :
+        turn.question_timeout ? absent('not-applicable','question-input-timeout') :
+        channel !== 'desktop' ? desktopUnavailable : bound
         ? desktopReadback(turn,terminal,missing) : absent(missing,'bound-assistant-unavailable','engine-poll-and-desktop-dom'),
     },
     cdp:{observedReadTimeouts:timeouts ?? (channel==='desktop' && turn.desktop_reply_readback ? 0 : null),

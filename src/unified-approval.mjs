@@ -4,6 +4,7 @@ import path from "node:path";
 import { readEngineForPoll } from "./dev-observation.mjs";
 import { evaluate, isCdpUnavailable } from "./lib-cdp.mjs";
 import { errorDetail } from "./storage.mjs";
+import { validateApprovalFixture } from "./approval-fixture.mjs";
 
 function normalized(value, cwd) {
   if (typeof value !== "string" || !value) return null;
@@ -31,12 +32,35 @@ async function ownedApprovalDirectory(workspace, directory) {
 }
 
 function childReads(messages, job, sessionId, directory) {
+  const document = job.approval_tool === "read_document";
   return messages.filter(message => message.info?.sessionID === sessionId).flatMap(message => (message.parts ?? [])
-    .filter(part => part.type === "tool" && part.tool === "read" &&
-      normalized(part.state?.input?.filePath, directory) === normalized(job.approval_file, job.workspace))
-    .map(part => ({messageID:message.info?.id, callID:part.callID, partID:part.id, status:part.state?.status,
+    .filter(part => part.type === "tool" && (document
+      ? part.tool === "read_document" && typeof part.state?.input?.file_path === "string" &&
+        path.isAbsolute(part.state.input.file_path) &&
+        normalized(part.state.input.file_path,directory) === normalized(job.approval_file,job.workspace)
+      : part.tool === "read" && normalized(part.state?.input?.filePath, directory) === normalized(job.approval_file, job.workspace)))
+    .map(part => ({tool:part.tool, messageID:message.info?.id, callID:part.callID, partID:part.id, status:part.state?.status,
       error:part.state?.status === "error" ? String(part.state.error).slice(0,600) : undefined,
       contains_code:String(part.state?.output ?? "").includes("PERM-7653")})));
+}
+
+function matchesFixtureRequest(request, job, directory) {
+  if (!Array.isArray(request.patterns) || !request.patterns.length) return false;
+  if (job.approval_tool === "read_document") {
+    const pattern=request.patterns[0];
+    return request.permission === "read" && request.patterns.length === 1 &&
+      typeof pattern==="string" && path.isAbsolute(pattern) &&
+      normalized(pattern,directory)===normalized(job.approval_file,job.workspace) &&
+      request.tool?.messageID && request.tool.callID;
+  }
+  const patterns = allowedPatterns(job);
+  return ["read", "external_directory"].includes(request.permission) &&
+    request.patterns.every(value => patterns.includes(normalized(value, directory)));
+}
+
+function childTools(messages, sessionId) {
+  return messages.filter(message=>message.info?.sessionID===sessionId)
+    .flatMap(message=>message.parts??[]).filter(part=>part.type==="tool").map(part=>part.tool);
 }
 
 function clickMatchingPanel(route, requestId, label, patterns) {
@@ -62,7 +86,7 @@ function clickMatchingPanel(route, requestId, label, patterns) {
 export async function maybeApprove(context, sid, turn, messages) {
   const {job, row, readEngine, client, save, signal, ws} = context;
   const evidence = row.scenario_evidence;
-  if (evidence.approval_attempt?.status === "unconfirmed") return;
+  if (evidence.approval || evidence.approval_attempt?.status === "unconfirmed") return;
   // The original turn and delegation identify the child directory whose instance owns the pending request.
   const tasks = messages.filter(message => message.info?.sessionID === sid && message.info.parentID === turn.messageID)
     .flatMap(message => message.parts.filter(part => part.type === "tool" && (part.tool === "task" || part.tool === "subagent"))
@@ -72,7 +96,6 @@ export async function maybeApprove(context, sid, turn, messages) {
   const read = route => readEngineForPoll(readEngine,route,signal,turn,save);
   const children = (await read("/session/" + encodeURIComponent(sid) + "/children"))?.data;
   if (!Array.isArray(children)) return;
-  const patterns = allowedPatterns(job);
   const lists = new Map(), owned = [];
   for (const child of children) {
     if (child.id === sid || child.parentID !== sid || !/^ses_[\w-]+$/.test(child.id)) continue;
@@ -93,8 +116,7 @@ export async function maybeApprove(context, sid, turn, messages) {
     }
     for (const request of lists.get(directory)) {
       if (/^(?:per|prm)_[\w-]+$/.test(request.id) && request.sessionID === child.id &&
-        ["read", "external_directory"].includes(request.permission) && Array.isArray(request.patterns) && request.patterns.length &&
-        request.patterns.every(value => patterns.includes(normalized(value, directory)))) {
+        matchesFixtureRequest(request,job,directory)) {
         owned.push({request,task:matchingTasks[0],directory,childPath});
       }
     }
@@ -106,6 +128,8 @@ export async function maybeApprove(context, sid, turn, messages) {
   const reads = childReads(observed.data,job,request.sessionID,directory);
   const joined = reads.filter(item => !request.tool || (item.callID === request.tool.callID && item.messageID === request.tool.messageID));
   if (joined.length !== 1) return;
+  if (job.approval_tool === "read_document" && (!["running","pending"].includes(joined[0].status) ||
+    childTools(observed.data,request.sessionID).length !== 1)) return;
   const trace = {request_id:request.id, type:request.permission, patterns:request.patterns,
     child_session_id:request.sessionID, parent_session_id:sid, parent_message_id:turn.messageID,
     task_call_id:task.callId, parent_assistant_message_id:task.stepId, child_directory:directory, read:joined[0]};
@@ -117,6 +141,8 @@ export async function maybeApprove(context, sid, turn, messages) {
   const targets = [...new Set([...request.patterns, request.patterns.join(", ")])];
   const route = "#/workspace/" + encodeURIComponent(ws.id) + "/session/" + encodeURIComponent(sid);
   const expression = "(" + clickMatchingPanel.toString() + ")(" + [route, request.id, label, targets].map(arg => JSON.stringify(arg)).join(",") + ")";
+  // Recheck immediately before the decision, not only before sending the prompt.
+  if (job.approval_tool === "read_document") await validateApprovalFixture(job);
   const attempt = {request_id:request.id,started_at:Date.now()};
   let result;
   try { result = await evaluate(client, expression, {timeoutMs:5000,signal}); }
@@ -145,21 +171,27 @@ export async function maybeApprove(context, sid, turn, messages) {
 export async function verifyApproval(context) {
   const {job, row, network, readEngine, save, ws} = context;
   const approval = row.scenario_evidence.approval;
-  assert(approval, "该轮未同时取得匹配的子会话审批申请与真实按钮点击");
+  assert(approval, row.scenario_evidence.pending_approval
+    ? "已匹配子会话审批申请，未确认原卡片按钮点击"
+    : "未观察到匹配的子会话普通审批申请，不能判定允许或拒绝生效");
   const expected = job.scenario_id === "permission" ? "once" : "reject";
   const path = "/workspace/" + encodeURIComponent(ws.id) + "/mobilecoder/permission/" + encodeURIComponent(approval.request_id) + "/reply";
   const attempts = network.filter(n => n.method === "POST" && n.workspaceId === ws.id && n.path === path &&
-    n.permission_reply === expected && n.started_at >= approval.clicked_at);
+    n.started_at >= approval.clicked_at);
   const replies = attempts.filter(n => n.request_id && n.http_status >= 200 && n.http_status < 300);
-  const reply = replies.length === 1 ? replies[0] : null;
+  const reply = replies.length === 1 && replies[0].permission_reply === expected ? replies[0] : null;
   approval.http_reply = reply ? {...reply} : null;
   if (!reply) approval.http_attempts = attempts.map(n => ({request_id:n.request_id,http_status:n.http_status}));
   const childPath = "/session/" + encodeURIComponent(approval.child_session_id) + "/message";
   const messages = await readEngine(approval.child_directory ? inDirectory(childPath,approval.child_directory) : childPath);
   const reads = childReads(messages,job,approval.child_session_id,approval.child_directory??job.workspace);
   approval.final_reads = reads;
+  approval.final_tools = childTools(messages,approval.child_session_id);
   await save();
   assert(reply?.http_status >= 200 && reply.http_status < 300, "缺少本次匹配审批 ID 和选项的成功 HTTP 回执");
+  if (job.approval_tool === "read_document") {
+    assert(approval.final_tools.length===1 && reads.length===1, "审批子任务必须只通过 read_document 读取一次指定的 QA 文档");
+  }
   const finalRead = reads.find(item => item.callID === approval.read.callID && item.messageID === approval.read.messageID);
   const answer = row.turns.at(-1).text;
   if (expected === "once") {
@@ -170,4 +202,108 @@ export async function verifyApproval(context) {
       reads.every(read => read.status !== "completed" && !read.contains_code) && !answer.includes("PERM-7653"),
       "拒绝后未发现匹配调用的错误，或仍读取成功");
   }
+}
+
+const fileScopePermissions = new Set(["read", "edit", "write", "external_directory", "glob", "grep", "list"]);
+const unsafeShellPattern = /(?:^|[;&|]\s*)(?:rm\s+-[a-z]*r[a-z]*f?\s+\/(?:\s|$)|format\s+[a-z]:|shutdown\b|del\s+\/[sqf].*[a-z]:\\)/i;
+
+function pathWithinRoots(candidate, cwd, roots) {
+  const target = normalized(candidate, cwd);
+  if (!target) return false;
+  return roots.some(root => target === root || target.startsWith(root + "/"));
+}
+
+function isPreauthorizedPattern(permission, pattern, cwd, roots) {
+  if (typeof pattern !== "string" || !pattern.trim()) return false;
+  if (fileScopePermissions.has(permission)) return pathWithinRoots(pattern, cwd, roots);
+  if (permission === "bash" || permission === "shell") return !unsafeShellPattern.test(pattern);
+  return permission === "skill" || permission === "todowrite" || permission === "webfetch";
+}
+
+export async function maybeAssistStalledApproval(context, sid, turn, pending, autoReplyAttempts = []) {
+  const { job, ws, client, readEngine, save, signal, approvalAssist } = context;
+  if (!approvalAssist || job.permission_mode !== "full" || ["permission", "permission-deny"].includes(job.scenario_id)) {
+    return null;
+  }
+  const requestId = pending?.requestId;
+  if (!requestId || !/^(?:per|prm)_[\w-]+$/.test(requestId)) return null;
+  const existing = (turn.approval_assists ?? []).find(item => item.requestId === requestId);
+  if (existing) return null;
+
+  const autoFailed = autoReplyAttempts.some(a => a.canceled || (a.httpStatus && a.httpStatus >= 400) || a.error);
+  const delayMs = Number.isFinite(job.approval_assist_delay_ms) && job.approval_assist_delay_ms >= 0
+    ? job.approval_assist_delay_ms : 10_000;
+  if (!autoFailed && !(Number.isFinite(pending.elapsedMs) && pending.elapsedMs >= delayMs)) return null;
+
+  const read = route => readEngineForPoll(readEngine, route, signal, turn, save);
+  const sessionInfo = (await read("/session/" + encodeURIComponent(sid)))?.data;
+  const sessionDir = await ownedApprovalDirectory(ws.path ?? job.workspace, sessionInfo?.directory ?? ws.path ?? job.workspace);
+  const listRoute = sessionDir ? inDirectory("/permission", sessionDir) : "/permission";
+  const pendingList = (await read(listRoute))?.data;
+  if (!Array.isArray(pendingList)) return null;
+  const request = pendingList.find(item => item?.id === requestId && item.sessionID === sid);
+  if (!request) return null;
+
+  const messages = (await read("/session/" + encodeURIComponent(sid) + "/message"))?.data;
+  if (!Array.isArray(messages)) return null;
+  const assistantParts = messages
+    .filter(m => m.info?.role === "assistant" && m.info.sessionID === sid && m.info.parentID === turn.messageID)
+    .flatMap(m => (m.parts ?? []).filter(p => p.type === "tool").map(p => ({ messageID: m.info.id, part: p })));
+  let matchedTool = null;
+  if (request.tool?.callID) {
+    const matched = assistantParts.find(({ messageID, part }) =>
+      part.callID === request.tool.callID && (!request.tool.messageID || messageID === request.tool.messageID));
+    if (!matched || matched.part.state?.status === "error" || matched.part.state?.status === "completed") return null;
+    matchedTool = matched.part.tool ?? null;
+  }
+
+  const allowedRoots = [ws.path, job.workspace, job.input_dir, job.output_dir]
+    .map(root => normalized(root, job.workspace))
+    .filter(Boolean);
+  const cwd = sessionDir ?? ws.path ?? job.workspace;
+  const patterns = Array.isArray(request.patterns) ? request.patterns : [];
+  if (patterns.length && !patterns.every(p => isPreauthorizedPattern(request.permission, p, cwd, allowedRoots))) {
+    return null;
+  }
+
+  const route = "#/workspace/" + encodeURIComponent(ws.id) + "/session/" + encodeURIComponent(sid);
+  const targets = [...new Set([...patterns, patterns.join(", ")])];
+  const expression = "(" + clickMatchingPanel.toString() + ")(" +
+    [route, request.id, "允许一次", targets].map(arg => JSON.stringify(arg)).join(",") + ")";
+  const record = {
+    requestId: request.id,
+    permission: request.permission ?? null,
+    tool: matchedTool,
+    patterns,
+    sessionId: sid,
+    toolCallId: request.tool?.callID ?? null,
+    triggerReason: autoFailed ? "自动审批请求失败/取消" : "审批卡片挂起超时",
+    autoReplyAttempts,
+    autoFailedObserved: autoFailed,
+    elapsedBeforeAssistMs: pending.elapsedMs ?? null,
+    startedAt: Date.now(),
+    clickStatus: "pending",
+  };
+  (turn.approval_assists ??= []).push(record);
+  await save();
+
+  let result;
+  try {
+    result = await evaluate(client, expression, { timeoutMs: 5000, signal });
+  } catch (error) {
+    if (!isCdpUnavailable(error) && !signal.aborted) throw error;
+    record.clickStatus = "unconfirmed";
+    record.error = errorDetail(error);
+    await save();
+    signal.throwIfAborted();
+    return { assisted: false, requestId: request.id, clickStatus: "unconfirmed" };
+  }
+  record.clickStatus = result?.status ?? "request-id-unavailable";
+  if (result?.status === "clicked") {
+    record.clickedAt = result.clicked_at;
+    record.label = result.label;
+    record.visibleTarget = result.visible_target ?? null;
+  }
+  await save();
+  return { assisted: result?.status === "clicked", requestId: request.id, clickStatus: record.clickStatus };
 }

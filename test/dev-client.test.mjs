@@ -243,6 +243,54 @@ test('an in-flight engine error and long tool result survive in the scoped redac
   const receipt=await readFile(path.join(dir,turn.engine_receipt),'utf8');
   assert.match(receipt,/_final_marker/);assert.doesNotMatch(receipt,/unrelated turn contents|reasoning to omit|test-secret/);
 });
+// This runs inside the hidden renderer. Single-choice pages advance immediately
+// and only the final choice sends the complete set of answers to the engine.
+async function showQuestionFixture(session) {
+  const base=session.slice(0,session.indexOf('/session/'));
+  const {directory}=await (await fetch(session)).json();
+  const query='?'+new URLSearchParams({directory});
+  const [request]=await (await fetch(base+'/question'+query)).json();
+  const panel=document.createElement('div');
+  panel.className='border-[var(--mw-question-panel-border)]';
+  document.body.appendChild(panel);
+  const answers=[];
+  for(const [index,page] of request.questions.entries()){
+    panel.innerHTML='<div><div><span></span></div><div><button aria-label="上一题">‹</button>'+
+      '<span></span><button aria-label="下一题">›</button><button aria-label="关闭">×</button></div></div>'+
+      '<div><button aria-label="停止本次任务">停止</button></div>';
+    const [header,body]=panel.children;
+    header.querySelector('span').textContent=page.question;
+    const [prev,next]=header.querySelectorAll('button');
+    prev.disabled=index===0;
+    next.disabled=index===request.questions.length-1;
+    prev.nextElementSibling.textContent=(index+1)+'/'+request.questions.length;
+    const answer=await new Promise(resolve=>{
+      const stop=body.querySelector('button[aria-label="停止本次任务"]');
+      stop.onclick=async()=>{
+        const response=await fetch(session+'/abort'+query,{method:'POST'});
+        if(!response.ok)throw Error('Question abort rejected');
+        panel.remove();
+        resolve(null);
+      };
+      for(const [i,option] of page.options.entries()){
+        const button=document.createElement('button');
+        button.innerHTML='<span></span><span></span>';
+        button.firstElementChild.textContent=String(i+1);
+        button.lastElementChild.textContent=option.label;
+        button.onclick=()=>resolve(option.label);
+        body.insertBefore(button,body.lastElementChild);
+      }
+    });
+    if(answer===null)return false;
+    answers.push([answer]);
+  }
+  const reply=await fetch(base+'/question/'+request.id+'/reply'+query,{
+    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({answers})});
+  if(!reply.ok)throw Error('Question reply rejected');
+  panel.remove();
+  return true;
+}
+
 const fixtureHtml = `<!doctype html><meta charset=utf-8><title>MobileWork test fixture</title>
 <div data-testid="workspace-section-header">Synthetic workspace</div>
 <div data-testid="workspace-scroll"><div id="ws_test"><div data-workspace-row-header><div data-workspace-actions>
@@ -254,6 +302,7 @@ const fixtureHtml = `<!doctype html><meta charset=utf-8><title>MobileWork test f
 <div data-session-messages="true" id="messages"></div>
 <div data-session-messages="true" aria-hidden="true" id="hidden-messages"></div>
 <script>
+${showQuestionFixture}
 const editor=document.querySelector('#prompt');let index=0;
 editor.addEventListener('beforeinput',event=>{
  // Preserve embedded newlines in a text node, as Lexical's controlled text insertion does.
@@ -264,6 +313,7 @@ editor.addEventListener('beforeinput',event=>{
 });
 document.querySelector('#new-task').onclick=()=>{
  localStorage.setItem('openwork.react.newTaskDraftWorkspace','ws_test');
+ localStorage.setItem('openwork.react.activeWorkspace','ws_test');
  location.hash='#/workspace/ws_test/session';
  void fetch('/workspace/ws_test/sessions');
 };
@@ -287,22 +337,39 @@ document.querySelector('[aria-label=运行任务]').onclick=async()=>{
  const response=await fetch(session+'/prompt_async',{
    method:'POST',body:JSON.stringify({messageID:'msg_'+n,prompt,model:{providerID:'fixture',modelID:'chat'}})});
  if(response.status!==204)throw Error('Prompt not accepted');
- const history=await (await fetch(session+'/message')).json();
- const answer=history.find(entry=>entry.info.parentID==='msg_'+n);
+ const readHistory=async()=>await (await fetch(session+'/message')).json();
+ let history=await readHistory();
+ if(history.some(entry=>entry.info.parentID==='msg_'+n && entry.parts.some(p=>p.tool==='question' && p.state.status==='running'))){
+   if(!await showQuestionFixture(session))return;
+   history=await readHistory();
+ }
+ const answer=history.findLast(entry=>entry.info.parentID==='msg_'+n);
  const view=document.createElement('div');view.dataset.messageRole='assistant';view.dataset.messageId='asst_'+n;
  const text=document.createElement('div');text.className='markdown-content prose';text.innerText=answer.parts.find(p=>p.type==='text').text;
  view.appendChild(text);messages.appendChild(view);
 };
 </script>`;
 
-test('existing hidden Electron target: register a test workspace, send two UI turns, join tool/network/visible evidence and detach', {
+for(const [scenario,title] of [
+  ['plain','existing hidden Electron target: register a test workspace, send two UI turns, join tool/network/visible evidence and detach'],
+  ['first','hidden Electron target: answer two question pages in one POST, settle and continue the same session'],
+  ['manual','hidden Electron target: independent question timeout stops only the owned turn and confirms cleanup'],
+])test(title, {
   skip: !binary && 'Set MOBILEWORK_EVAL_TEST_ELECTRON to an installed Electron executable',timeout:40000
 }, async t=>{
+  const withQuestions=scenario!=='plain';
   const root=await mkdtemp(path.join(os.tmpdir(),'mobilework-dev-eval-test-'));
   const sessions=[],workspaces=[],calls=[];
+  const questions=[
+    {header:'格式',question:'请选择文件格式',options:[{label:'表格',description:'分列显示'},{label:'文本',description:'逐行显示'}]},
+    {header:'排序',question:'请选择排序方式',options:[{label:'升序',description:'小到大'},{label:'降序',description:'大到小'}]}
+  ];
+  const request={id:'que_fixture',sessionID:'ses_fixture',tool:{messageID:'asst_question',callID:'call_question'},questions};
+  const replies=[],aborts=[];
+  let pending;
   let quit=false;
   const api=createServer(async(req,res)=>{
-    const route=new URL(req.url,'http://localhost').pathname;
+    const url=new URL(req.url,'http://localhost'), route=url.pathname;
     if(route==='/fixture-lifecycle'){res.end(quit?'quit':'alive');return;}
     const body=[];for await(const x of req)body.push(x);
     const data=body.length?JSON.parse(Buffer.concat(body)):null;
@@ -313,15 +380,62 @@ test('existing hidden Electron target: register a test workspace, send two UI tu
       workspaces.push({id:'ws_test',path:data.folderPath,workspaceType:'local'});res.end('{}');return;
     }
     if(route==='/workspace/ws_test/sessions'){res.end('[]');return;}
+    if(withQuestions && route==='/workspace/ws_test/mobilecoder/session/ses_fixture' && req.method==='GET'){
+      res.end(JSON.stringify({id:request.sessionID,directory:workspaces[0].path}));return;
+    }
+    if(withQuestions && route==='/workspace/ws_test/mobilecoder/session/ses_fixture/abort' && req.method==='POST'){
+      aborts.push(req.headers.origin);
+      if(!pending || aborts.length!==1){res.writeHead(409);res.end('false');return;}
+      const {step}=pending;
+      // The stop click alone is not evidence of engine termination or a dismissed panel.
+      await new Promise(resolve=>setTimeout(resolve,200));
+      const completed=Date.now(), state=step.parts[0].state;
+      state.status='error';
+      state.error='Question aborted';
+      state.time.end=completed;
+      step.info.error={name:'MessageAbortedError',data:{message:'Message aborted'}};
+      step.info.time.completed=completed;
+      pending=null;
+      res.end('true');return;
+    }
+    if(withQuestions && route.startsWith('/workspace/ws_test/mobilecoder/question')){
+      if(url.searchParams.get('directory')!==workspaces[0].path){res.writeHead(400);res.end('{}');return;}
+      if(route.endsWith('/question') && req.method==='GET'){
+        res.end(JSON.stringify(pending?[request]:[]));return;
+      }
+      if(route.endsWith('/question/que_fixture/reply') && req.method==='POST'){
+        replies.push(data);
+        if(!pending){res.writeHead(409);res.end('{}');return;}
+        const {step,answer}=pending;
+        const completed=Date.now(), state=step.parts[0].state;
+        state.status='completed';
+        state.output=JSON.stringify(data.answers);
+        state.time.end=completed;
+        step.info.finish='tool-calls';
+        step.info.time.completed=completed;
+        answer.info.time.completed=completed;
+        sessions.push(answer);
+        pending=null;
+        res.end('true');return;
+      }
+    }
     if(route.endsWith('/prompt_async')){
       calls.push(data);
       const n=calls.length, text=n===1?'收到':'BOX-281';
       if(n===2)await new Promise(resolve=>setTimeout(resolve,700));
-      sessions.push({info:{role:'user',id:data.messageID,sessionID:'ses_fixture'},parts:[{type:'text',text:data.prompt}]},
-        {info:{role:'assistant',id:'asst_'+n,parentID:data.messageID,sessionID:'ses_fixture',finish:'stop',modelID:'fixture',
+      sessions.push({info:{role:'user',id:data.messageID,sessionID:'ses_fixture'},parts:[{type:'text',text:data.prompt}]});
+      const answer={info:{role:'assistant',id:'asst_'+n,parentID:data.messageID,sessionID:'ses_fixture',finish:'stop',modelID:'fixture',
           tokens:{input:10,output:3},time:{completed:Date.now()}},
         parts:[{type:'tool',tool:'read',id:'part_'+n,callID:'call_'+n,state:{status:'completed',input:{filePath:'fixture.txt'},output:'scoped fixture output'}},
-          {type:'reasoning',text:'excluded-private-part'},{type:'text',text}]});
+          {type:'reasoning',text:'excluded-private-part'},{type:'text',text}]};
+      if(withQuestions && n===1){
+        const start=Date.now();
+        const step={info:{role:'assistant',id:request.tool.messageID,sessionID:request.sessionID,parentID:data.messageID,
+          modelID:'fixture',time:{created:start}},parts:[{type:'tool',id:'part_question',callID:request.tool.callID,tool:'question',
+          state:{status:'running',input:{questions},time:{start}}}]};
+        pending={step,answer};
+        sessions.push(step);
+      }else sessions.push(answer);
       res.writeHead(204,{'X-MW-Operation-Id':'op_'+String(n).repeat(64)});res.end();return;
     }
     if(route.endsWith('/message')){res.end(JSON.stringify(sessions));return;}
@@ -345,17 +459,53 @@ test('existing hidden Electron target: register a test workspace, send two UI tu
   const c={case_id:'SES-02',title:'Synthetic two-turn fixture',source:'mobilework-v1.1',group:'mobilework-basic-15',driver:'conversation',
     asset_root:'mobilework/',input:{files:[],prompt:'读取编号：\n第一行\n\n再读两行\n第四行\n测试柜编号是什么？只回编号。'},expected:{oracle:{answer:'BOX-281'}}};
   await writeFile(path.join(source,'catalog.jsonl'),JSON.stringify(c)+'\n');
-  const keep=process.env.MW_DEV_EVAL_KEEP_DEMO==='1';
+  const keep=!withQuestions && process.env.MW_DEV_EVAL_KEEP_DEMO==='1';
   const outputDir=keep?fileURLToPath(new URL('../runs/demo-synthetic-electron',import.meta.url)):path.join(root,'out');
   const config={cdpUrl:'http://127.0.0.1:'+debugPort,connectTimeoutMs:10000,loginTimeoutMs:3000,
     clientRoot:root,outputDir,datasetRoot:source,caseIds:['SES-02'],logFiles:[]};
+  if(scenario==='manual')Object.assign(config,{questionTimeoutSeconds:1,questionMode:'manual'});
   const logs=[];
   const result=await runCampaign(config,{signal:AbortSignal.timeout(19000),log:text=>{logs.push(text);if(process.env.MW_FIXTURE_DEBUG)console.log(text);}});
   const row=JSON.parse(await readFile(path.join(result.dir,'cases/SES-02/result.json'),'utf8'));
+  if(scenario==='manual'){
+    assert.equal(row.status,'timeout',JSON.stringify({logs,error:row.error}));
+    assert.equal(row.error?.code,'QUESTION_INPUT_TIMEOUT');
+    assert.equal(calls.length,1);
+    assert.deepEqual(row.turns.map(turn=>turn.messageID),['msg_1']);
+    const [first]=row.turns;
+    assert.equal(first.question_timeout?.source,'question');
+    assert.equal(first.question_timeout?.seconds,1);
+    assert.equal(first.question_cleanup?.status,'confirmed',JSON.stringify(first.question_cleanup));
+    const report=await readFile(path.join(result.dir,'报告.md'),'utf8');
+    assert.match(report,/追问超时 1 秒.*原轮已中止并清卡/);
+    assert.equal(row.desktop_transition_guard,undefined);
+    assert.deepEqual(replies,[]);
+    assert.deepEqual(aborts,[origin]);
+    assert.equal(pending,null);
+    assert.equal(sessions.at(-1).info.error?.name,'MessageAbortedError');
+    assert.ok(sessions.at(-1).info.time.completed);
+    return;
+  }
+  assert.deepEqual(aborts,[]);
   assert.equal(row.status,'completed',JSON.stringify({logs,reason:row.reason,target:result.state.target}));
   assert.equal(row.renderer_workspace.ready,true);
   assert.equal(result.state.target.build.version,'fixture');
   assert.equal(calls.length,2);
+  if(withQuestions){
+    assert.deepEqual(replies,[{answers:[['表格'],['升序']]}]);
+    assert.equal(pending,null);
+    const [first,second]=row.turns;
+    assert.equal(first.question_events.length,1);
+    const [event]=first.question_events;
+    assert.equal(event.questionId,request.id);
+    assert.equal(event.status,'completed');
+    assert.deepEqual(event.first_option.selected,[1,1]);
+    assert.equal(event.first_option.status,'confirmed');
+    assert.equal(first.pending_question,undefined);
+    assert.equal(first.tools.find(tool=>tool.callId===request.tool.callID)?.status,'completed');
+    assert.equal(first.visible_text,'收到');
+    assert.equal(second.question_events?.length??0,0);
+  }
   assert.deepEqual(row.turns.map(turn=>turn.messageID),['msg_1','msg_2']);
   assert.equal(row.turns[1].draft_check.observed_line_breaks,5);
   assert.equal(row.turns[1].draft_check.matches,true);

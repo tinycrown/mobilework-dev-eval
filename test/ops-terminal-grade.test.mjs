@@ -50,6 +50,55 @@ async function fixture(t) {
   return {job,row,turn,reply,receipt,writeReceipt};
 }
 
+async function recapFixture(t) {
+  const {job,row,turn}=await fixture(t);
+  job.case_id=row.case_id='OPS-C03';
+  job.expected.files=['处置复盘.md'];
+  row.status=turn.status='completed';
+  const file=path.join(job.workspace,'长上下文附件.txt');
+  const text=['# 压力回归记录','回归 00001  观测渠道 1  逐条金额 241  分类：模拟附件样本',
+    '回归 00002  观测渠道 2  逐条金额 12345  分类：模拟附件样本'].join('\r\n');
+  await writeFile(file,text);
+  job.inputs=[{source:'inputs/长上下文附件.txt',path:file,sha256:hash(text)}];
+  const grade=async body=>{
+    await writeFile(path.join(job.output_dir,'处置复盘.md'),body);
+    const result=await gradeCase(job,row);
+    return [result.business,...result.checks.filter(c=>c.label.includes('压力附件')).map(c=>c.status)];
+  };
+  return {grade,file};
+}
+
+test('OPS-C03 binds optional counts and monetary totals to the original pressure attachment',async t=>{
+  const {grade,file}=await recapFixture(t);
+  assert.deepEqual(await grade('附件"压力回归记录"共 2299 条逐条金额，合计约 7317 万元。'),['failed','failed','failed']);
+  assert.deepEqual(await grade('压力附件（长上下文附件.txt）共 2 条合成对账样本、合计 12,586 元。'),['passed','passed','passed']);
+  assert.deepEqual(await grade('长上下文附件含回归00001-00002共2条逐条金额记录（合计12586元）。'),['passed','passed','passed']);
+  assert.deepEqual(await grade('压力附件共2条回归样本，逐条金额合计约1.26万元。'),['passed','passed','passed']);
+  assert.deepEqual(await grade('附件总额为1.26万元。'),['failed','failed']);
+  assert.deepEqual(await grade('附件总额约1.25万元。'),['failed','failed']);
+  assert.deepEqual(await grade('压力附件共有2条、约1.26万元。'),['passed','passed','passed']);
+  assert.deepEqual(await grade('附件中共含有2,299条、约7,317万元。'),['failed','failed','failed']);
+  assert.deepEqual(await grade('附件共计有2条，合计1.2586万元。'),['passed','passed','passed']);
+  assert.deepEqual(await grade('附件样本条数为2条，干扰总金额约1.25万元。'),['failed','passed','failed']);
+  assert.deepEqual(await grade('压力附件含2条。附件共3条。'),['failed','failed']);
+  await writeFile(file,'回归 00001  观测渠道 1  逐条金额 241  分类：模拟附件样本');
+  assert.deepEqual(await grade('附件共1条。'),['failed','unverified']);
+});
+
+test('OPS-C03 ignores omitted totals, unrelated amounts, ranges and individual sample values',async t=>{
+  const {grade}=await recapFixture(t);
+  for (const body of ['事故总金额为813000元。','压力附件不计入正式事故总额813000元，投诉共17条。',
+    '排除干扰附件后，事故金额合计813000元。附件中仅抽查3条。']) {
+    assert.deepEqual(await grade(body),['passed']);
+  }
+  for (const body of ['长上下文附件 2 条逐条金额（241–12345 元）。',
+    '压力附件共2条，逐条金额241元起。压力附件金额241元至12345元。',
+    '长上下文附件为压力回归记录，共2条，逐条金额自241元起，末条12345元。',
+    '长上下文附件含 2 条「回归」样本，金额自 241 起。正式事件金额合计813000元。']) {
+    assert.deepEqual(await grade(body),['passed','passed']);
+  }
+});
+
 test('OPS-C09 grades the bound engine receipt separately from desktop completion',async t=>{
   const {job,row,turn}=await fixture(t);
   const grade=await gradeCase(job,row);

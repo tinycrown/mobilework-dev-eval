@@ -1,13 +1,19 @@
 import io
+import json
 from pathlib import Path
 import runpy
+import tempfile
 import unittest
 import zipfile
 
 
-read_sheets = runpy.run_path(
+office_audit_mod = runpy.run_path(
     str(Path(__file__).resolve().parents[1] / "src" / "office_audit.py")
-)["read_sheets"]
+)
+read_sheets = office_audit_mod["read_sheets"]
+audit_revision = office_audit_mod["audit_revision"]
+excel_money = office_audit_mod["excel_money"]
+NumericCell = office_audit_mod["NumericCell"]
 NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 DATA_SHEET = '<worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>'
@@ -60,6 +66,46 @@ class ExcelLabelTests(unittest.TestCase):
         for sheets in examples:
             with self.subTest(sheets=sheets):
                 self.assertEqual(len(sheet_names(sheets)), len(sheets))
+
+    def test_ops_c20_percentage_accepts_two_decimal_rounding_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            ref_path = root / "ref.json"
+            init_path = root / "init.json"
+            ref_path.write_text(json.dumps({
+                "expected": {
+                    "baseline_percent": {"active_users": 75.0, "budget_used": 71.6667},
+                    "revised_percent": {"active_users": 80.0, "budget_used": 75.0},
+                }
+            }), encoding="utf-8")
+            init_path.write_text(json.dumps({"known_risks": ["风险A"]}), encoding="utf-8")
+            (out / "revised.json").write_text(json.dumps({"active_users_rate": "80%", "budget_used_rate": "75%"}), encoding="utf-8")
+            with zipfile.ZipFile(out / "final.docx", "w") as doc:
+                doc.writestr("word/document.xml",
+                    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+                    '<w:p><w:r><w:t>风险A 活跃用户 80% 预算 75%</w:t></w:r></w:p></w:body></w:document>')
+
+            job = {"output_dir": str(out), "reference_path": str(ref_path), "inputs": [{"path": str(init_path)}]}
+            (out / "baseline.json").write_text(json.dumps({"active_users_rate": "75%", "budget_used_rate": "71.67%"}), encoding="utf-8")
+            ok_checks = {c["label"]: c["status"] for c in audit_revision(job)}
+            self.assertEqual(ok_checks["baseline.json / budget_used"], "passed")
+
+            (out / "baseline.json").write_text(json.dumps({"active_users_rate": "75%", "budget_used_rate": "71.70%"}), encoding="utf-8")
+            bad_checks = {c["label"]: c["status"] for c in audit_revision(job)}
+            self.assertEqual(bad_checks["baseline.json / budget_used"], "failed")
+
+    def test_excel_money_snaps_ieee754_noise_without_masking_real_differences(self):
+        from decimal import Decimal
+        self.assertEqual(excel_money(NumericCell("294.83999999999997")), Decimal("294.84"))
+        self.assertEqual(excel_money(NumericCell("100.00000000000001")), Decimal("100.00"))
+        # Plain text cells (inlineStr / shared string) must NOT be snapped.
+        self.assertNotEqual(excel_money("1.369999999999999"), Decimal("1.37"))
+        self.assertNotEqual(excel_money("1.370000001"), Decimal("1.37"))
+        self.assertNotEqual(excel_money(NumericCell("294.83")), Decimal("294.84"))
+        self.assertNotEqual(excel_money(NumericCell("294.845")), Decimal("294.84"))
+        self.assertNotEqual(excel_money(NumericCell("294.84001")), Decimal("294.84"))
 
 
 if __name__ == "__main__":
