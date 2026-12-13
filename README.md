@@ -1,6 +1,37 @@
 # MobileWork dev 客户端自动化测试
 
-在 Windows 上双击 [一键测试.cmd](一键测试.cmd)，项目会连接已经打开的 MobileWork dev 客户端，按配置顺序执行测试，在指定目录生成报告。默认使用公众版产品目录和本机精选数据集。项目自带 UI 驱动和采集代码，运行需要 Node.js 22.15+。
+在 Windows / macOS / Linux 上连接已经打开的 MobileWork dev 客户端，按配置顺序执行自动化测试、资源采集与性能基线对比，并在指定目录生成报告。默认使用公众版产品目录和本机精选数据集。项目自带 UI 驱动、性能采样与采集代码，运行需要 Node.js 22.15+。
+
+## 环境准备（Windows / macOS / Linux）
+
+### 依赖清单
+- **Node.js `>= 22.15.0`**（客户端推荐 **Node 24 LTS**）。
+- **pnpm `11.4.0`**（客户端强制使用 pnpm）。
+- **Bun `>= 1.3.14`**（客户端内嵌引擎与服务端运行依赖；Linux 下低于 1.3.14 存在 `fs.watch` 缺陷；Windows 也可自动复用客户端 `sidecars/bun.exe`）。
+- **Python 3 + `openpyxl`**（供 `office_audit.py` 产物核验与 WorkBuddy 适配器使用；Windows 也可自动复用客户端 `sidecars/python/python.exe`）。
+- **系统网络探测工具**：Windows 自带 `netstat.exe`；macOS 自带 `lsof`/`ps`；Linux 需 `ss`（`iproute2`）或 `lsof`、`ps`（`procps`）。
+- **无需安装外部 `opencode` CLI**：`MW-V1.0.1` 使用内嵌 `vendor/mobile-coder-runtime`（`@mobile-coder/engine` + Bun），不依赖 PATH 中的外部 `opencode`。
+
+### 一键先查后装脚本
+所有三端脚本均**先检查基础工具/版本/目录是否已满足，满足即跳过**；加 `--check-only`（Windows 为 `-CheckOnly`）可仅做环境体检不执行安装：
+
+```bash
+# Linux（支持 apt / pacman / dnf）
+bash scripts/setup-linux.sh --check-only
+bash scripts/setup-linux.sh --client-root /path/to/MW-V1.0.1 --dataset-root /path/to/MobileWork-联合基线-v1.0-24题
+
+# macOS
+bash scripts/setup-mac.sh --check-only
+bash scripts/setup-mac.sh --client-root /path/to/MW-V1.0.1 --dataset-root /path/to/MobileWork-联合基线-v1.0-24题
+```
+
+```powershell
+# Windows（PowerShell 5.1+）
+powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1 -CheckOnly
+powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1 -ClientRoot "D:\path\MW-V1.0.1" -DatasetRoot "D:\path\MobileWork-联合基线-v1.0-24题"
+```
+
+> 跨平台说明：常规 22 题联合集（`npm run joint`）、性能/资源采样（`--perf`）与 `--compare` 均支持 Windows / macOS / Linux（Linux 直接读 `/proc`，macOS 用 `ps`/`lsof`，Windows 用常驻 PowerShell）；仅 `FILE-DESKTOP-E2E` 专项操控 Windows 原生「另存为」弹窗，在 macOS/Linux 上可跳过。
 
 ## 第一次使用
 
