@@ -134,7 +134,36 @@ node scripts/network-matrix.mjs $lab
 
 每档保留一个默认工作区，历史数只统计起跑前的 QA。新增历史目录初始为空。每题结束后的 46 秒配对读比较渲染层与独立 Node 连接的 `GET /workspaces`。可选的 `burst` 只读实验固定最后一档的已注册工作区，交替改变同时发出的摘要查询数，报告 `valid` 标记受并发干扰或采样偏移过大的轮次。配对探测只用于定位，不能替代真实审批。
 
-专用启动脚本从进程输出提取服务计时并自动配置 `networkServerLog`。仅以工作区、审批 ID 和唯一时间窗关联审批。独立跟踪每 30 秒轮换一次，只对无丢失、路由与标识一致、连接 ID 一致且发送时间相差不超过 2 ms 的唯一记录合并。连接池等待区间从申请到绑定，可能含建连。只有 Chromium 的 `SOCKET_POOL_STALLED_MAX_SOCKETS_PER_GROUP` 事件算作命中同组连接数上限。`summary.json` 中的 `matched` 给出有效分母，缺测和跨窗未配对请求不能按零等待解释。
+专用启动脚本从进程输出提取服务计时并自动配置 `networkServerLog`。仅以工作区、审批 ID 和唯一时间窗关联审批。当前采集器从启动到收到停止文件只录制一段 Chromium 轨迹，停止后统一导出。只对无丢失、路由与标识一致、连接 ID 一致且发送时间相差不超过 2 ms 的唯一记录合并。连接池等待区间从申请到绑定，可能含建连。只有 Chromium 的 `SOCKET_POOL_STALLED_MAX_SOCKETS_PER_GROUP` 事件算作命中同组连接数上限。`summary.json` 中的 `matched` 给出有效分母，缺测和未配对请求不能按零等待解释。
+
+### 单题审批预检前耗时定位
+
+只在独立 QA 环境中启动。联合采集和单独的 Socket 或主线程采集共用 Chromium 的录制通道，同一实例只开一个采集器。先按上例启动一个空目录的 QA 实例，再运行下列命令，替代上例中的终端二和终端三。需要 Electron 主进程采样时，启动命令和采集命令都追加 `--profile-main`。该选项仅用于专用开发进程，额外开启随机的本机回环调试端口，采集结束后关闭专用实例。默认不开启。
+
+```powershell
+# 终端二，先确认 60 个历史 QA 工作区就绪
+$lab='runs/network-lab'
+node scripts/network-ladder.mjs $lab seed 60
+if ($LASTEXITCODE) { throw '工作区准备失败' }
+node scripts/observe-sockets.mjs $lab --include-mainthread --profile-renderer --timeline "$lab/approval-input.ndjson"
+
+# 终端三，等到 trace-ready.json 出现再发题
+$lab='runs/network-lab'
+if (!(Test-Path "$lab/trace-ready.json")) { throw '采集器尚未就绪' }
+try {
+  node src/main.mjs --config "$lab/runtime.json" --case OPS-C03 --approval-assist --output "$lab/qa60"
+} finally {
+  try {
+    $files=@(Get-ChildItem "$lab/qa60/*/network-timeline.ndjson" -File)
+    if ($files.Count -ne 1) { throw '需要唯一的本题时间线' }
+    Copy-Item -LiteralPath $files[0].FullName -Destination "$lab/approval-input.ndjson"
+  } finally { New-Item -ItemType File "$lab/stop-tracing" }
+}
+```
+
+- 等终端二导出完成后再关窗口。`trace-session.json` 报告事件数、缓冲区峰值和丢失状态。默认容量 512 MiB，`--trace-buffer-mb` 可取 32–1024。满载、提前结束、首尾标记不匹配或导出超时均降级，不用相邻时段补齐。建议每道长任务单独录制，预先检查磁盘与可用内存。
+- 核对 `mainthread-analysis.json` 中的 `timelineStatus`、`coverage.approvals` 和实际审批数。只将唯一配对的 POST → OPTIONS 区间与目标线程关联，窗内保留微秒级短任务，分线程独立计时。没有配对预检时不能报告该请求已覆盖。不同线程可并行，不能将忙碌时间相加。
+- 可选的 `approval-profile.json`（渲染进程）和 `main-profile.json`（Electron 主进程）只保存对齐后的脱敏栈统计。核对 `clockAligned` 和各窗 `status`。占比按有效采样数计算，不能当作精确耗时。性能探针有额外开销，跨组比较需记录启用的选项。
 
 ## 会话与交付恢复
 

@@ -1,6 +1,8 @@
 import { createWriteStream, mkdirSync } from "node:fs";
 import { finished } from "node:stream/promises";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
+import { createEventLoopLagMonitor } from "./mainthread-trace.mjs";
 
 const safeId = value => typeof value === "string" && /^[\w.:-]{1,160}$/.test(value) ? value : undefined;
 const numeric = value => Number.isFinite(value) ? value : undefined;
@@ -120,6 +122,8 @@ export function createNetworkTimeline({ dir, readMessageConflict }) {
   const stats = { file, rows: 0, requests: 0, options: 0, responses: 0, finished: 0, failed: 0,
     dropped: 0, evicted: 0, observerErrors: 0, writeErrors: 0, openAtClose: 0 };
   const active = new Map(), origins = new Map(), extra = new Map();
+  const elLag = createEventLoopLagMonitor({ resolutionMs: 20 });
+  elLag.start();
   let conflictBudget = 3, readingConflict = false;
   async function sampleConflict(entry) {
     if (!entry.conflict || closed || readingConflict || !conflictBudget || !readMessageConflict) return;
@@ -141,14 +145,39 @@ export function createNetworkTimeline({ dir, readMessageConflict }) {
     output.on("error", () => { stats.writeErrors++; });
   } catch { stats.writeErrors++; }
 
-  function write(kind, fields = {}) {
+  function write(kind, fields = {}, counters = stats) {
     if (!output || output.destroyed || output.writableLength > 4 * 1024 * 1024) {
-      stats.dropped++;
+      counters.dropped++;
       return;
     }
     output.write(JSON.stringify({ seq: ++stats.rows, observedAt: new Date().toISOString(), kind, ...fields }) + "\n");
   }
   write("start", { version: 1, wallTime: Date.now() / 1000 });
+
+  // Record only the overdue portion of a collector heartbeat. It bounds timer lateness,
+  // not a renderer task or proof that Node was blocked for the entire interval.
+  const observerDelay = stats.observerDelay = {
+    intervalMs: 20, thresholdMs: 15, samples: 0, count: 0, maxDelayMs: null, dropped: 0,
+  };
+  let previousTick = performance.now();
+  const heartbeat = setInterval(() => {
+    if (closed) return;
+    const now = performance.now();
+    const late = Math.max(0, now - previousTick - observerDelay.intervalMs);
+    previousTick = now; // Reset on actual delivery so one stall produces one interval.
+    observerDelay.samples++;
+    const delayMs = Math.round(late * 1000) / 1000;
+    observerDelay.maxDelayMs = Math.max(observerDelay.maxDelayMs ?? 0, delayMs);
+    if (late < observerDelay.thresholdMs) return;
+    observerDelay.count++;
+    // Anchor at delivery, not at a fixed process epoch. Only the elapsed duration
+    // uses the monotonic clock. No request ID, network timestamp or role is inferred.
+    const endWallMs = Date.now();
+    try {
+      write("observer-delay", { startWallMs: endWallMs - delayMs, endWallMs, delayMs }, observerDelay);
+    } catch { observerDelay.dropped++; }
+  }, observerDelay.intervalMs);
+  heartbeat.unref();
 
   function emit(entry, kind, timestamp, fields) {
     const time = numeric(timestamp);
@@ -249,10 +278,13 @@ export function createNetworkTimeline({ dir, readMessageConflict }) {
   }
   async function finish() {
     closed = true;
+    clearInterval(heartbeat);
     stats.openAtClose = active.size;
+    stats.nodeEventLoopLag = elLag.stop();
     try {
       if (output) {
-        write("end", { wallTime: Date.now() / 1000, openAtClose: stats.openAtClose, dropped: stats.dropped });
+        write("end", { wallTime: Date.now() / 1000, openAtClose: stats.openAtClose, dropped: stats.dropped,
+          nodeEventLoopLag: stats.nodeEventLoopLag, observerDelay });
         output.end();
         await finished(output);
       }
@@ -260,5 +292,5 @@ export function createNetworkTimeline({ dir, readMessageConflict }) {
     active.clear(); extra.clear(); origins.clear();
     return stats;
   }
-  return { observe, close: () => (closing ??= finish()) };
+  return { observe, lagSnapshot: () => elLag.snapshot(), close: () => (closing ??= finish()) };
 }

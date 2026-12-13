@@ -48,7 +48,11 @@ const env={...process.env,...settings,MOBILEWORK_DEV_MODE:'1',MOBILEWORK_ENV:mod
  MOBILEWORK_ELECTRON_USERDATA:profile,MOBILEWORK_ELECTRON_START_URL:renderer.origin,MOBILEWORK_LOG_FORMAT:'json',
  MOBILEWORK_LOG_REQUESTS:'1',MOBILEWORK_PRESETS_DIR:prepareDevPresets(profile)};
 delete env.ELECTRON_RUN_AS_NODE;
-const child=spawn(req('electron'),['./electron/main.mjs'],{cwd:desktop,windowsHide:true,env,stdio:['ignore','pipe','pipe']});
+// The optional main-process profiler uses a random loopback port for this
+// isolated QA process only. Never persist an inspector URL or socket token.
+const profileMain=process.argv.slice(6).includes('--profile-main');
+const args=profileMain ? ['--inspect=127.0.0.1:0','./electron/main.mjs'] : ['./electron/main.mjs'];
+const child=spawn(req('electron'),args,{cwd:desktop,windowsHide:true,env,stdio:['ignore','pipe','pipe']});
 fs.writeFileSync(proof,JSON.stringify({pid:child.pid,cdpUrl:'http://127.0.0.1:'+port,rendererOrigin:renderer.origin,
  rendererBundle:entry,clientRoot:config.clientRoot,mode:mode.env,commit,electronUserData:profile,started:new Date()},null,2));
 fs.closeSync(proof);
@@ -56,10 +60,17 @@ const log=fs.createWriteStream(path.join(out,'server-timing.ndjson'),{flags:'wx'
 log.once('error',e=>console.error('Service timing unavailable',e.code));
 child.once('error',e=>console.error('Dedicated client launch failed',e.code));
 const sources=[child.stdout,child.stderr];
-let total=0,seen=0;
+let total=0,seen=0,inspectorSeen=false;
 for(const src of sources)createInterface({input:src}).on('line',line=>{
   total++;
   if(line.length>16384)return;
+  if(profileMain && !inspectorSeen && src===child.stderr){
+    const found=line.match(/^Debugger listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
+    if(found){
+      inspectorSeen=true;
+      fs.writeFileSync(path.join(out,'main-profile-port.json'),JSON.stringify({pid:child.pid,port:Number(found[1])}),{flag:'wx'});
+    }
+  }
   let attrs,time;
   try{const parsed=JSON.parse(line);attrs=parsed?.attributes;time=Number(parsed?.timeUnixNano)/1e6;}catch{}
   if(!attrs?.method){
