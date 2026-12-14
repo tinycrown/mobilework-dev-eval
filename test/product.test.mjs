@@ -28,7 +28,7 @@ async function fixture(t) {
   const clientRoot=path.join(temp,'checkout'),active=path.join(temp,'actual QA profile'),fallback=path.join(temp,'default profile');
   const app=path.join(clientRoot,'apps','desktop','electron');
   const packageDir=path.join(clientRoot,'packages','mobilework-paths');
-  const exe=path.join(clientRoot,'electron.exe');
+  const exe=path.join(clientRoot,process.platform==='win32'?'electron.exe':'electron');
   await Promise.all([app,packageDir,active,fallback].map(directory=>mkdir(directory,{recursive:true})));
   await Promise.all([
     writeFile(exe,'fixture executable path only'),
