@@ -111,6 +111,8 @@ async function resolveRuntimeProfile(config,lookup,signal,{platform=process.plat
   return {pid:instance.pid, userDataDir, ...(creationId ? {creationId} : {})};
 }
 
+export const resolveBoundDesktop=(config,signal)=>resolveRuntimeProfile(config,lookupDesktop,signal);
+
 export async function inspectProduct(config,{live=true,signal,lookupDesktop:lookup=lookupDesktop,platform=process.platform}={}) {
   const root = config.clientRoot;
   const meta = { checkout: root, traceFiles: [], warnings: [] };

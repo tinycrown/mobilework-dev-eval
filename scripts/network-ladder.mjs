@@ -15,7 +15,9 @@ if(!['seed','observe','burst'].includes(mode)||![0,10,30,60].includes(size)||mod
   throw Error('seed|observe 0|10|30|60, burst 60');
 const dir=await fs.realpath(folder);
 const q=JSON.parse(await fs.readFile(path.join(dir,'instance.json'),'utf8'));
-const signal=AbortSignal.timeout(360000);
+// Real registrations are serial and independently bounded by the service deadline.
+// A slow large tier must not expire halfway through a valid sequence of 201s.
+const signal=AbortSignal.timeout(mode==='seed'?Math.max(360000,60000+size*18000):360000);
 const root=await fs.realpath(q.electronUserData);
 const product=await inspectProduct(q,{signal});
 if(!product.desktopRuntime||product.desktopRuntime.pid!==q.pid||

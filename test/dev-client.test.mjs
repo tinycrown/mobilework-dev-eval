@@ -334,9 +334,15 @@ document.querySelector('[aria-label=运行任务]').onclick=async()=>{
  document.querySelector('#hidden-messages').appendChild(msg.cloneNode(true));
  location.hash=root+'/'+sid;
  const session='/workspace/ws_test/mobilecoder/session/'+sid;
+ const progress=document.createElement('div');
+ progress.setAttribute('role','status');
+ progress.innerHTML='<div role="progressbar" aria-valuetext="第 1 步，共 5 步"></div>';
+ document.body.appendChild(progress);
+ if(window.simulateFirstSend&&n===1)await window.simulateFirstSend();
  const response=await fetch(session+'/prompt_async',{
    method:'POST',body:JSON.stringify({messageID:'msg_'+n,prompt,model:{providerID:'fixture',modelID:'chat'}})});
  if(response.status!==204)throw Error('Prompt not accepted');
+ progress.remove();
  const readHistory=async()=>await (await fetch(session+'/message')).json();
  let history=await readHistory();
  if(history.some(m=>m.info.parentID==='msg_'+n && m.parts.some(p=>p.callID==='call_late'))){
@@ -392,7 +398,24 @@ for(const [scenario,title] of [
     const body=[];for await(const x of req)body.push(x);
     const data=body.length?JSON.parse(Buffer.concat(body)):null;
     res.setHeader('Content-Type','application/json');
-    if(route==='/'){res.setHeader('Content-Type','text/html;charset=utf-8');res.end(fixtureHtml);return;}
+    if(route==='/'){
+      res.setHeader('Content-Type','text/html;charset=utf-8');
+      res.end(fixtureHtml+(scenario==='plain'?'<script type="module" src="/assets/app-fixture.js"></script>':''));
+      return;
+    }
+    if(route==='/assets/app-fixture.js'){
+      res.setHeader('Content-Type','text/javascript');
+      res.end(`window.simulateFirstSend=async()=>{
+        const c={onPhase(){}},s=async()=>{},b=()=>{},j=()=>{},z=()=>{},f=()=>{};
+        c.onPhase("preparing-workspace");
+        c.onPhase("creating-session");
+        c.onPhase("initializing-session");
+        c.onPhase("sending-message");
+        try{f({firstSend:!0,a:1})}finally{await s(),b()}
+        j(p=>p&&{...p,phase:"finalizing-session"}),z(null),f()
+      }`);
+      return;
+    }
     if(route==='/workspaces'){assert.equal(req.headers.authorization,'Bearer fixture-local');res.end(JSON.stringify({items:workspaces,registryEpoch:'test:2'}));return;}
     if(route==='/workspaces/local'){
       workspaces.push({id:'ws_test',path:data.folderPath,workspaceType:'local'});res.end('{}');return;
@@ -506,6 +529,13 @@ for(const [scenario,title] of [
   const result=await runCampaign(config,{signal:AbortSignal.timeout(late?29000:19000),lateRecoveryPollMs:400,lateRecoveryTimeoutMs:12000,
     log:text=>{logs.push(text);if(late && text.includes('正在核对原请求'))settling=true;if(process.env.MW_FIXTURE_DEBUG)console.log(text);}});
   const row=JSON.parse(await readFile(path.join(result.dir,'cases/SES-02/result.json'),'utf8'));
+  if(scenario==='plain'){
+    assert.equal(row.first_send?.status,'observed',JSON.stringify(row.first_send_probe));
+    assert.equal(row.first_send.metrics.messageID,'msg_1');
+    assert.equal(row.first_send.metrics.steps.length,1);
+    assert.equal(result.state.diagnostics.groups[0].observed,1);
+    assert.equal(result.state.diagnostics.groups[0].phases,1,JSON.stringify(row.first_send_probe));
+  }
   if(scenario==='manual'){
     assert.equal(row.status,'timeout',JSON.stringify({logs,error:row.error}));
     assert.equal(row.error?.code,'QUESTION_INPUT_TIMEOUT');

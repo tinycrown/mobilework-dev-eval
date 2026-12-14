@@ -2,6 +2,19 @@
 
 在 Windows / macOS / Linux 上连接已经打开的 MobileWork dev 客户端，按配置顺序执行自动化测试、资源采集与性能基线对比，并在指定目录生成报告。默认使用公众版产品目录和本机精选数据集。项目自带 UI 驱动、性能采样与采集代码，运行需要 Node.js 22.15+。
 
+## 首发与启动专项
+
+一键测试、`npm run joint` 和模块、链路入口的普通桌面首发会自动记录进度、提交、首次快照与可关联的 Coder 实例。运行 `npm run perf:all` 可预览四个专项。带参数时在 Windows PowerShell 中使用 `npm.cmd`。
+
+| 入口 | 执行范围 |
+| --- | --- |
+| `npm.cmd run joint -- --perf` | 联合业务用例和资源采样，保留常规首发指标 |
+| `npm.cmd run perf:send -- --qa-dir "$q"` | 专用窗口 0、10、30、60 档首发与独立 Coder 路径对照 |
+| `npm.cmd run perf:boot -- --resources "$resources"` | Windows 组件冷解压、复用、标记和文件写入对照 |
+| `npm.cmd run perf:all -- --qa-dir "$q" --resources "$resources"` | 串行执行上述四个性能专项 |
+
+实机首发专项默认发出 20 次真实请求，仅限隔离的 QA 窗口。普通跑批不会额外发题或重解组件。[环境准备、离线回放、对比与验收口径](docs/发送与解压专项.md)
+
 ## 环境准备（Windows / macOS / Linux）
 
 ### 依赖清单
@@ -56,7 +69,7 @@ $env:MOBILEWORK_ENV = 'prod'
 
 ### 基础 13 题与 WorkBuddy 9 题
 
-运行 `npm run joint -- --plan` 先检查联合清单和输入准备情况，运行 `npm run joint` 启动实际测试。专用入口读取 [config.joint-22.json](config.joint-22.json)，保留压缩题 `MOD-07`，排除个人记忆专项 `MEM-01`、`MEM-03`。原一键入口仍读取 [config.json](config.json)。联合测试只需使用专用入口，不用加 `--all`。
+运行 `node src/main.mjs --config config.joint-22.json --plan` 先检查联合清单和输入准备情况，运行 `npm run joint` 启动实际测试。专用入口读取 [config.joint-22.json](config.joint-22.json)，保留压缩题 `MOD-07`，排除个人记忆专项 `MEM-01`、`MEM-03`。原一键入口仍读取 [config.json](config.json)。联合测试只需使用专用入口，不用加 `--all`。
 
 请按本机布局核对联合配置里的客户端目录和联合基线数据集目录。数据集应含 `catalog.jsonl` 及 `workbuddy/adapter.py`。客户端、数据集和官方评分环境需单独准备。计划成功仅表示题目准备就绪。联合配置开启普通审批辅助接管，每个符合条件的失败审批最多接管一次，保留自动审批失败证据。脚本不代点沙箱审批。
 

@@ -12,12 +12,13 @@ async function records(file,limit,live=false){
   const source=live?body.slice(0,body.lastIndexOf('\n')+1):body;
   return source.trim().split(/\r?\n/).filter(Boolean).map(line=>JSON.parse(line));
 }
-export async function networkReport(dir,stats,{serverLog,limit=48*1024*1024}={}){
+export async function networkReport(dir,stats,{serverLog,limit=48*1024*1024,onRecords}={}){
   if(!stats || (!stats.requests&&!stats.writeErrors&&!stats.observerErrors))return null;
   try{
     const events=await records(path.join(dir,'network-timeline.ndjson'),limit);
     let serverEvents,serverLogUnavailable=false;
     if(serverLog)try{serverEvents=await records(serverLog,limit,true);}catch{serverLogUnavailable=true;}
+    onRecords?.(events,serverEvents);
     const a=analyzeNetworkTimeline(events,{serverEvents});
     const incomplete=!!(stats.dropped||stats.evicted||stats.writeErrors||stats.observerErrors||
        a.overall.requests!==stats.requests||events.at(-1)?.kind!=='end'||serverLogUnavailable);

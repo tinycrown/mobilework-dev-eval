@@ -1,4 +1,5 @@
 import { appendFile } from 'node:fs/promises';
+import { compactDiagnostics } from './perf-diagnostics.mjs';
 import path from 'node:path';
 
 const DESKTOP_LATENCY_STAGES = [
@@ -241,6 +242,8 @@ export async function appendPerfHistory(outputDir, run) {
   const file = path.join(outputDir, 'perf-history.ndjson');
   const record = {
     ts: run.ended_at,
+    diagnostics:compactDiagnostics(run.diagnostics),
+    ...(run.suitePlan?{suitePlan:run.suitePlan,environment:run.environment}:{}),
     runId: run.runId,
     mode: run.mode,
     status: run.status,

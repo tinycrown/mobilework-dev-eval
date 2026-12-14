@@ -10,6 +10,7 @@ import {failureSurface,observeFailedAttempt,ownsStalledTool,productFailureError}
 import {readWorkerFailure} from './worker-failure.mjs';
 import {readSessionQuestions,reconcileQuestionReplies} from './question-assist.mjs';
 import {cleanupQuestion} from './question-timeout.mjs';
+import {firstSendCapture} from './desktop-send-capture.mjs';
 import {checkLateApproval} from './late-approval.mjs';
 
 const shellProbe = `({bridge:typeof window.__MOBILEWORK_ELECTRON__?.invokeDesktop==="function",
@@ -665,6 +666,7 @@ export async function connectDev(config,{signal=new AbortController().signal,att
       async run(job,row,{signal:caseSignal,save,exercise=exerciseDesktopJob}){
         if(job.blockedReason)throw blocked(job.blockedReason);
         const local=AbortSignal.any([signal,caseSignal]);
+        const firstSend=config.captureFirstSend ? firstSendCapture({socketUrl,targetInfo,product:config.product,row}) : null;
         const rows=[];
         let reconcileDesktopSubmission;
         const boundedClient=scopedClient(()=>client,local,async(error,readSignal,{afterSubmit=false}={})=>{
@@ -785,6 +787,8 @@ export async function connectDev(config,{signal=new AbortController().signal,att
             return api.request('GET',engineBase+'/global/health',undefined,AbortSignal.any([local,requestSignal]));
           }
           await exercise({job,row,ws,peer,client:boundedClient,cleanupClient,signal:local,campaignSignal:signal,interact,
+            beginFirstSend:()=>firstSend?.start(local,api.binding[1]),
+            endFirstSend:()=>firstSend?.finish(),
             approvalAssist:Boolean(config.approvalAssist),
             questionMode:config.questionMode ?? 'first',
             questionTimeoutSeconds:config.questionTimeoutSeconds ?? 60,
@@ -847,6 +851,7 @@ export async function connectDev(config,{signal=new AbortController().signal,att
           if(diagnostics.length)row.diagnostic_errors=diagnostics;
           await save();throw e;
         }finally{
+          await firstSend?.finish();
           reconcileDesktopSubmission?.();
           row.workspace_network=compactNetworkRows(rows);
           for (const turn of row.turns) reconcileQuestionReplies(turn,row.workspaceId,row.workspace_network);

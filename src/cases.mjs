@@ -42,7 +42,10 @@ function promptsFor(c, job) {
   }
   return prompts.map(prompt => {
     const text = c.input.variant_prompt ? c.input.variant_prompt + '\n' + prompt : prompt;
-    return text.replaceAll('{{INPUT_DIR}}', () => job.input_dir).replaceAll('{{OUTPUT_DIR}}', () => job.output_dir);
+    return text
+      .replaceAll('{{INPUT_DIR}}', () => job.input_dir)
+      .replaceAll('{{OUTPUT_DIR}}', () => job.output_dir)
+      .replaceAll('{{CASE}}', () => job.workspace);
   });
 }
 
@@ -96,24 +99,30 @@ export async function prepareCases(config, runDir) {
       if (recoveryCaseIds.includes(id)) job.recovery_catalog_sha256 = recoveryCatalogHash;
     }
 
+    const genericConversation = !workbuddy && !conversation.has(id) && !scenarios[id] && !hasSpecialDriver(id) && (
+      (c.driver === 'conversation' && ['mobilework-v1.1', 'mobilework-pilot'].includes(c.source)) ||
+      (c.driver === 'protocol' && c.source === 'mobilework-workbuddy-derived')
+    );
     if (hasSpecialDriver(id)) {
       if (c.driver === 'scenario' && (internal || c.source === 'mobilework-v1.1')) job.special_driver = id;
       else job.blockedReason = '同名专项用例的来源或驱动与内部数据集不符。';
     } else if (workbuddy && !hasAdapter) {
       job.blockedReason = 'WorkBuddy 需要包含原始素材与评分适配器的联合基线目录。';
+    } else if (genericConversation) {
+      job.generic_driver = c.driver;
     } else if (!workbuddy && !conversation.has(id) && !scenarios[id]) job.blockedReason = '本项目尚未为此用例配置前置动作和验收驱动。';
     if (conversation.has(id) && (c.driver !== 'conversation' || c.source !== 'mobilework-v1.1')) {
       job.blockedReason = '同名用例的来源或驱动与已支持的内部对话题不符。';
     }
     job.prompts = promptsFor(c,job);
     // Give ordinary multi-turn dialogues a budget for each required turn.
-    const rounds = conversation.has(id) ? Math.max(1, job.prompts.length) : 1;
+    const rounds = (conversation.has(id) || job.generic_driver) ? Math.max(1, job.prompts.length) : 1;
     // A late, verified delegation can receive one bounded approval window.
     // Never extend an explicit dataset or user deadline.
     if(job.timeout_s==null && ['INT-02','INT-03'].includes(id))job.approval_grace_s=60;
     job.timeout_s ??= hasSpecialDriver(id) ? 600 : 180 * rounds;
     if (!Number.isSafeInteger(job.timeout_s) || job.timeout_s <= 0 || job.timeout_s * 1000 > 2147483647) throw new Error('题目超时配置无效 '+id);
-    if (conversation.has(id) && !job.prompts.some(p=>typeof p==='string' && p.trim())) job.blockedReason = '对话用例缺少题面。';
+    if ((conversation.has(id) || job.generic_driver) && !job.prompts.some(p=>typeof p==='string' && p.trim())) job.blockedReason = '对话用例缺少题面。';
     await mkdir(path.dirname(folder), {recursive:true});
     await mkdir(folder); // Existing run folders must never be overwritten.
     if (hasAdapter) {
@@ -148,8 +157,9 @@ export async function prepareCases(config, runDir) {
       const origin = await sourceFile(assetRoot,rel,root);
       const sourceName = path.basename(origin);
       const relative = rel.includes('/inputs/') ? rel.split('/inputs/').slice(1).join('/inputs/') : sourceName;
-      const controllerOnly = !conversation.has(id) && !['INT-02','INT-03','BND-OPS-02'].includes(id);
+      const controllerOnly = !conversation.has(id) && !job.generic_driver && !['INT-02','INT-03','BND-OPS-02'].includes(id);
       const parent = job.permission_mode === 'default' ? path.join(folder,'approval-fixture') :
+        job.generic_driver === 'protocol' ? job.workspace :
         controllerOnly ? path.join(folder,'fixtures') : job.input_dir;
       const target = path.join(parent,job.permission_mode === 'default' ? approvalFixtureName : relative);
       if (inputNames.has(target.toLowerCase())) throw new Error('素材路径冲突 '+rel);
@@ -159,7 +169,7 @@ export async function prepareCases(config, runDir) {
       const digest = await sha256File(origin);
       if (await sha256File(target) !== digest) throw new Error('复制后的素材指纹不符 '+rel);
       job.inputs.push({source:rel,path:target,sha256:digest});
-      if (fileTasks.has(id)) job.attachments.push(target);
+      if (fileTasks.has(id) || (job.generic_driver === 'conversation' && c.module === '01-files')) job.attachments.push(target);
       if (job.permission_mode === 'default') job.approval_file = target;
     }
     if (job.permission_mode === 'default') {

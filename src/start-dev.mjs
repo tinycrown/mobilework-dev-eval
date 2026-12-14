@@ -7,6 +7,7 @@ import { parseArgs } from 'node:util';
 import { createConnection } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { loadConfig } from './config.mjs';
+import { observeDevOutput } from './dev-service-timing.mjs';
 
 async function portIsOpen(host,port) {
   return new Promise(resolve=>{
@@ -106,8 +107,12 @@ try {
   }
   console.log('启动 dev 客户端 '+config.clientRoot+'，调试端口 '+endpoint.port);
   const win=process.platform==='win32';
-  const child=spawn(win?(process.env.ComSpec || 'cmd.exe'):'pnpm',win?['/d','/c','pnpm dev']:['dev'],{cwd:config.clientRoot,env,stdio:'inherit'});
+  const record=config.captureFirstSend!==false&&!config.networkServerLog;
+  if(record)Object.assign(env,{MOBILEWORK_LOG_FORMAT:'json',MOBILEWORK_LOG_REQUESTS:'1'});
+  const child=spawn(win?(process.env.ComSpec || 'cmd.exe'):'pnpm',win?['/d','/c','pnpm dev']:['dev'],
+    {cwd:config.clientRoot,env,stdio:record?['inherit','pipe','pipe']:'inherit'});
   devChild=child;
+  if(record)observeDevOutput(child,config);
   process.exitCode=await childExit(child);
 } catch(error){console.error(error.message);process.exitCode=1;}
 finally{

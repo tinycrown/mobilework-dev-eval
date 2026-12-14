@@ -783,6 +783,23 @@ function replyText(reply){
   return (reply.parts??[]).filter(part=>part.type==="text"&&!part.synthetic&&!part.ignored).map(part=>part.text).join("");
 }
 
+// A synthetic follow-up has its own parent ID. Never use its body to pass the original turn.
+export function syntheticGuardEvidence(messages,turn,original=boundReply(messages,turn)){
+  if(!terminalReply(original)||original.info.finish!=="stop"||replyText(original).trim())return null;
+  const tail=messages.slice(messages.indexOf(original)+1);
+  if(tail.length!==2||!tail.every(m=>m.info?.sessionID===turn.sessionId&&m.info.id))return null;
+  const [follow,answer]=tail;
+  if(follow.info.role!=="user"||follow.parts?.length!==1||follow.parts[0].type!=="text"||
+     follow.parts[0].synthetic!==true||!follow.parts[0].text?.startsWith("Your previous response ended without an answer."))return null;
+  if(answer.info.role!=="assistant"||answer.info.parentID!==follow.info.id||answer.info.summary||
+     !terminalReply(answer)||answer.info.finish!=="stop"||!Number.isFinite(follow.info.time?.created)||
+     follow.info.time.created<original.info.time.completed||answer.info.time.completed<follow.info.time.created)return null;
+  const text=replyText(answer).trim();
+  if(!text.startsWith("【MobileWorkGuard 安全拦截】")||!text.includes("大模型使用管控")||!text.includes("MB01"))return null;
+  return {rule:"MB01",originalUser:turn.messageID,originalAssistant:original.info.id,
+    syntheticUser:follow.info.id,syntheticAssistant:answer.info.id};
+}
+
 async function observeSubmittedUser({client,signal,readEngine,save,ws,network=[]},turn,activity,before,prompt,draftRoute,priorSession,checkResend,sampleSubmission){
   const acceptanceDeadline=turn.submitted_at+submissionObservationMs;
   const stop=new AbortController();
@@ -950,6 +967,7 @@ export async function exerciseDesktopJob(context){
   if(context.workspaceServiceOrigin)await measureDesktopStage(row,"renderer-workspace",()=>waitForRendererWorkspace(context,draftRoute,navigation));
   row.workspaceId=ws.id;row.scenario_evidence={};
   await onCheckpoint?.("workspace-ready",{workspaceId:ws.id});
+  await context.beginFirstSend?.();
   const approval=["permission","permission-deny"].includes(job.scenario_id);
   if(approval)await validateApprovalFixture(job);
   await measureDesktopStage(row,"attachments",()=>addFiles(client,job,signal,row.scenario_evidence,draftRoute,ws.id));
@@ -1168,7 +1186,7 @@ export async function exerciseDesktopJob(context){
         await save();
       }
     };
-    let pollDelay=300,lastFailureProbeAt=0;
+    let pollDelay=300,lastFailureProbeAt=0,lastEmptyProbeAt=0,syntheticGuard=null;
     const questions=questionDeadline(turn,signal,context.questionTimeoutSeconds);
     const readReply=async(scope=questions.signal)=>{
       if(!terminal && !turn.operationId)await checkResend();
@@ -1190,6 +1208,7 @@ export async function exerciseDesktopJob(context){
         turn.desktop_resend.prompt_verified_at=Date.now();
       }
       const reply=boundReply(messages,turn);
+      syntheticGuard=syntheticGuardEvidence(messages,turn,reply);
       if(reply)delete turn.failure_candidate;
       const observe=()=>observeQuestions(context,turn,messages,scope,questions);
       if(context.interact && messages.some(m=>m.parts?.some(p=>p.tool==='question' && p.state?.status==='running'))){
@@ -1298,6 +1317,33 @@ export async function exerciseDesktopJob(context){
         const pause=Math.min(2000,300*consecutiveTimeouts)-300;
         if(pause)await sleep(pause,undefined,{signal:readbackSignal});
       }else consecutiveTimeouts=0;
+      if(terminal && visual?.stopped && !visual.text && !replyText(last).trim() &&
+          last.info.finish==="stop" && Date.now()-lastEmptyProbeAt>=2000){
+        lastEmptyProbeAt=Date.now();
+        const fresh=await readReply(readbackSignal);
+        if(!fresh)return;
+        if(!terminalReply(fresh)||fresh.info.id!==last.info.id||replyText(fresh).trim()){
+          terminal=null;
+          delete turn.desktop_reply_readback;
+          readbackLimit=readbackSignal=undefined;
+          return;
+        }
+        if(syntheticGuard && turn.submission_correlation!=="ambiguous-http"){
+          const matched=await readSubmittedTurnDom(client,readbackSignal,turn,(panel,route,ids)=>{
+            if(location.hash.split("?")[0]!==route)return false;
+            const visible=selector=>[...document.querySelectorAll(panel+' '+selector)]
+              .filter(n=>n.getClientRects().length&&!n.closest('[aria-hidden="true"]')).at(-1);
+            const answer=visible('[data-message-role="assistant"][data-message-id]');
+            return visible('[data-message-role="user"][data-message-id]')?.dataset.messageId===ids.originalUser &&
+              answer?.dataset.messageId===ids.syntheticAssistant && answer.innerText.includes("MB01");
+          },activeTranscript,draftRoute+"/"+encodeURIComponent(sid),syntheticGuard);
+          if(matched===true){
+            turn.synthetic_guard={...syntheticGuard,observed_at:Date.now()};
+            throw Object.assign(Error("原轮无正文，系统补问的回复显示 MobileWorkGuard 拦截（MB01），未将补问计为原轮读回"),
+              {code:"DESKTOP_SYNTHETIC_GUARD_RESPONSE",blocked:true});
+          }
+        }
+      }
       if(!terminal||!visual?.stopped||!visual.text)return;
       // Revalidate once the desktop catches up. A replacement assistant or changed body
       // must get a fresh DOM observation before it can complete the turn.
@@ -1319,6 +1365,11 @@ export async function exerciseDesktopJob(context){
       if(questions.signal.reason?.code==="QUESTION_INPUT_TIMEOUT")throw questions.signal.reason;
       const readback=turn.desktop_reply_readback;
       if(!readback)throw error;
+      if(error.code==="DESKTOP_SYNTHETIC_GUARD_RESPONSE"){
+        Object.assign(readback,{status:"blocked",reason:"synthetic-guard-response",ended_at:Date.now()});
+        await save();
+        throw error;
+      }
       const timeout=!signal.aborted && readbackExpired();
       const caseTimedOut=signal.aborted && signal.reason?.name==="TimeoutError";
       if(timeout && error.code!=="DESKTOP_REPLY_READBACK_TIMEOUT")error=desktopReplyReadbackTimeout(error);
@@ -1345,6 +1396,7 @@ export async function exerciseDesktopJob(context){
       }));
     }
     await save();
+    if(i===0)await context.endFirstSend?.();
     await afterTurn?.(turn,i);
   };
   for(const i of prompts.keys()){

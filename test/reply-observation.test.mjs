@@ -26,7 +26,7 @@ test('renderer readiness confirms the bound local directory and service without 
 });
 
 async function desktopFixture(t,{posts=[],followupPosts=posts,stopBeforeUser=false,engineTimeouts=0,userVisible,rejectFollowup=false,
-  terminalOnFirstRead=false,jobTimeoutSec=3,visualReply,engineReply,readinessTimeout=false,submitError,caseSignal,workerFailure,
+  terminalOnFirstRead=false,jobTimeoutSec=3,visualReply,engineReply,syntheticBlock=false,readinessTimeout=false,submitError,caseSignal,workerFailure,
   prompt="请回复收到\n并保留编号。",followupPrompt,insertedText=text=>text,sidebarRowAfter=1,preparationAlerts,resendFollowup}={}){
   const folder=await mkdtemp(path.join(tmpdir(),"mw-reply-observation-"));
   t.after(()=>rm(folder,{recursive:true,force:true}));
@@ -146,6 +146,12 @@ async function desktopFixture(t,{posts=[],followupPosts=posts,stopBeforeUser=fal
         value={text:"收到",stopped:true};
       }
     }
+    if(syntheticBlock && expression.includes("ids.syntheticAssistant")){
+      value=runInNewContext(expression,{location:dom.location,document:{querySelectorAll:selector=>[{
+        dataset:{messageId:selector.includes('data-message-role="user"')?"msg_qa":"msg_block"},
+        innerText:"【MobileWorkGuard 安全拦截】 MB01",getClientRects:()=>[{}],closest:()=>null,
+      }]}});
+    }
     if(workerFailure && expression.includes('function failureSurface(')){
       value={stopped:true,failure:{code:'MW103050001',identity:'sessionFailed',resend:true}};
     }
@@ -180,6 +186,12 @@ async function desktopFixture(t,{posts=[],followupPosts=posts,stopBeforeUser=fal
         : [{info:{role:"user",sessionID:sid,id:messageId},parts:resendFollowup
           ? [{type:"text",text:submits===3 && resendFollowup==="wrong-text"?prompt:prompts[current.index-1]}] : []},
           engineReply?.(engineReads,assistant)??assistant];
+      if(syntheticBlock && engineReads>=2){
+        data.push({info:{role:'user',id:'msg_auto',sessionID:sid,time:{created:43}},
+          parts:[{type:'text',synthetic:true,text:'Your previous response ended without an answer. Give a substantive final answer now.'}]},
+          {info:{role:'assistant',id:'msg_block',parentID:'msg_auto',sessionID:sid,time:{completed:44},finish:'stop'},
+           parts:[{type:'text',text:'【MobileWorkGuard 安全拦截】 大模型使用管控 MB01'}]});
+      }
       if(workerFailure)data.splice(1);
       await observeEngine(data,current,save,folder);
       return data;
@@ -742,6 +754,20 @@ test("an accepted terminal turn does not extend desktop probing on a different w
   assert.ok(turn.engine_terminal_observed_at);
   assert.equal(turn.desktop_confirmation_deferred_at,undefined);
   assert.equal(turn.desktop_user_message_observed_at,undefined);
+});
+
+test("空终态后系统补问显示 MB01 时停止，保留原轮关联且不再续发",async t=>{
+  const fixture=await desktopFixture(t,{posts:[{}],terminalOnFirstRead:true,followupPrompt:"只回编号",
+    syntheticBlock:true,engineReply:(_read,assistant)=>({...assistant,parts:[]}),
+    visualReply:()=>({text:"",stopped:true})});
+  await assert.rejects(fixture.run(),{code:"DESKTOP_SYNTHETIC_GUARD_RESPONSE",blocked:true});
+  const [turn]=fixture.row.turns;
+  assert.equal(fixture.submits,1);
+  assert.equal(turn.synthetic_guard.syntheticAssistant,"msg_block");
+  assert.equal(turn.assistant_message_id,"msg_answer");
+  assert.equal(turn.desktop_reply_readback.status,"blocked");
+  assert.equal(turn.desktop_reply_readback.reason,"synthetic-guard-response");
+  assert.ok(!turn.visible_text);
 });
 
 test("keeps the exact engine terminal while polling the desktop and revalidates before completion", async t => {

@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {driveQuestionPanel} from '../src/question-panel.mjs';
 import {questionSurface} from '../src/question-timeout.mjs';
+import {loadConfig} from '../src/config.mjs';
 
 const route='#/workspace/ws_qa/session/ses_qa';
 const options=[{label:'甲',description:'测试选项'},{label:'乙',description:''}];
@@ -115,8 +116,8 @@ const binary=process.env.MOBILEWORK_EVAL_TEST_ELECTRON;
 test('hidden Electron renders the installed QuestionPanel and dispatches only exact QA choices',{
   skip:!binary && 'Set MOBILEWORK_EVAL_TEST_ELECTRON to the installed Electron executable',timeout:40000
 },async t=>{
-  const config=JSON.parse(await readFile(new URL('../config.json',import.meta.url),'utf8'));
-  const app=path.join(process.env.MOBILEWORK_EVAL_TEST_CLIENT_ROOT || config.clientRoot,'apps','app');
+  const config=await loadConfig();
+  const app=path.resolve(process.env.MOBILEWORK_EVAL_TEST_CLIENT_ROOT || config.clientRoot,'apps','app');
   const require=createRequire(path.join(app,'package.json'));
   const esbuild=require(require.resolve('esbuild',{paths:[require.resolve('vite')]}));
   const temp=await mkdtemp(path.join(os.tmpdir(),'mw-question-test-'));

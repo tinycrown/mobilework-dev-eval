@@ -9,6 +9,10 @@
   "scripts": {
     "start": "node src/main.mjs",
     "joint": "node src/main.mjs --config config.joint-22.json",
+    "perf:send": "node scripts/perf-suite.mjs send",
+    "perf:boot": "node scripts/perf-suite.mjs boot",
+    "perf:all": "node scripts/perf-suite.mjs all",
+    "coverage100": "node src/main.mjs --config config.coverage-100.json",
     "test": "node --test --test-concurrency=2 test/*.test.mjs",
     "test:python": "node scripts/run-python-test.mjs",
     "plan": "node src/main.mjs --plan",

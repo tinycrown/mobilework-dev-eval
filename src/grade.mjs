@@ -433,7 +433,11 @@ function originalAttachmentReads(job,receipt) {
 
 async function checkInputFingerprints(job) {
   const checks=[];
+  const mutableTargets = job.generic_driver === 'protocol' && job.expected?.files && !Array.isArray(job.expected.files) && typeof job.expected.files === 'object'
+    ? new Set(Object.keys(job.expected.files).map(rel => path.resolve(job.workspace, rel).toLowerCase()))
+    : null;
   for (const asset of job.inputs) {
+    if (mutableTargets?.has(path.resolve(asset.path).toLowerCase())) continue;
     try {checks.push(check('输入指纹 '+asset.source,(await sha256File(asset.path))===asset.sha256));}
     catch(e) {checks.push(check('输入指纹 '+asset.source,e.code==='ENOENT' ? false : null,e.message));}
   }
@@ -495,7 +499,7 @@ function evidenceGaps(job,row,turns) {
     const tools=turns.flatMap(t=>t.tools??[]);
     if (!tools.some(x=>x.callId && x.status==='completed')) gaps.push('实际工具调用');
     if(job.case_id==='OPS-C09' && !tools.some(x=>['bash','terminal','shell','powershell'].includes(x.name) && (x.exitCode??x.metadata?.exitCode)!=null)) gaps.push('脚本执行 ID / 退出码');
-    if(!job.expected.files?.every(f=>turns.some(t=>t.outputs?.some(x=>x.name===f && x.sha256)))) gaps.push('逐项交付路径及哈希');
+    if(Array.isArray(job.expected.files) && !job.expected.files.every(f=>turns.some(t=>t.outputs?.some(x=>x.name===f && x.sha256)))) gaps.push('逐项交付路径及哈希');
   }
   return gaps;
 }
@@ -528,6 +532,116 @@ async function gradeSpecial(job,row) {
   const outsideScope=Array.isArray(special?.outsideScope)?[...new Set(special.outsideScope)]:[];
   return {business,evidence:files?missing.length?'partial':'complete':'missing',checks,missing:[...new Set(missing)],
     ...(outsideScope.length?{outsideScope}:{})};
+}
+
+function collectOracleTokens(value, prefix = '', out = []) {
+  if (value == null || typeof value === 'boolean') return out;
+  if (typeof value === 'string' || typeof value === 'number') {
+    const s = String(value).trim();
+    if (s) out.push({ key: prefix || 'oracle', value: s });
+    return out;
+  }
+  if (Array.isArray(value)) {
+    for (const [i, item] of value.entries()) collectOracleTokens(item, `${prefix}[${i}]`, out);
+    return out;
+  }
+  if (typeof value === 'object') {
+    for (const [k, v] of Object.entries(value)) collectOracleTokens(v, prefix ? `${prefix}.${k}` : k, out);
+  }
+  return out;
+}
+
+async function resolveGenericArtifact(job, rel) {
+  if (typeof rel !== 'string' || !rel || path.isAbsolute(rel) || rel.split(/[\\/]/).includes('..')) {
+    return null;
+  }
+  const roots = job.generic_driver === 'protocol'
+    ? [job.workspace, job.output_dir]
+    : [job.output_dir, job.workspace];
+  for (const base of roots) {
+    if (!base) continue;
+    const candidate = path.resolve(base, rel);
+    const inside = path.relative(base, candidate);
+    if (!inside || inside === '..' || inside.startsWith('..' + path.sep) || path.isAbsolute(inside)) continue;
+    const st = await lstat(candidate).catch(() => null);
+    if (st?.isFile()) return { file: candidate, stat: st };
+  }
+  return null;
+}
+
+async function checkGenericCase(job, row, turns, manualReview) {
+  const checks = [];
+  const turn = turns.at(-1);
+  const replyText = String(turn?.text ?? turn?.visible_text ?? '');
+  let hasStructuredCheck = false;
+
+  if (job.attachments?.length) {
+    hasStructuredCheck = true;
+    const allTools = turns.flatMap(t => t.tools ?? []);
+    for (const att of job.attachments) {
+      const name = filename(att);
+      const read = allTools.some(tool => readInput(tool).some(p => filename(p) === name));
+      checks.push(check(`附件 ${path.basename(att)} 已实际读取`, read || null));
+    }
+  }
+
+  const oracleTokens = collectOracleTokens(job.expected?.oracle);
+  if (oracleTokens.length) {
+    hasStructuredCheck = true;
+    for (const item of oracleTokens) {
+      const hit = replyText.includes(item.value);
+      checks.push(check(`回答命中 ${item.key}`, hit, { expected: item.value }));
+    }
+  }
+
+  const expectedFiles = job.expected?.files;
+  if (Array.isArray(expectedFiles) && expectedFiles.length) {
+    hasStructuredCheck = true;
+    for (const name of expectedFiles) {
+      const found = await resolveGenericArtifact(job, name);
+      checks.push(check(`已生成 ${name}`, Boolean(found && found.stat.size > 0)));
+    }
+  } else if (expectedFiles && typeof expectedFiles === 'object') {
+    hasStructuredCheck = true;
+    for (const [rel, spec] of Object.entries(expectedFiles)) {
+      const found = await resolveGenericArtifact(job, rel);
+      if (!found) {
+        checks.push(check(`已生成 ${rel}`, false, '未找到预期产物文件'));
+        continue;
+      }
+      if (spec && typeof spec === 'object' && typeof spec.text === 'string') {
+        const actual = (await readFile(found.file, 'utf8')).replace(/\r\n/g, '\n');
+        const expected = spec.text.replace(/\r\n/g, '\n');
+        checks.push(check(`产物 ${rel} 文本匹配`, actual === expected));
+      } else if (spec && typeof spec === 'object' && spec.json !== undefined) {
+        try {
+          const actual = JSON.parse(await readFile(found.file, 'utf8'));
+          checks.push(check(`产物 ${rel} JSON 匹配`, isDeepStrictEqual(actual, spec.json)));
+        } catch (err) {
+          checks.push(check(`产物 ${rel} JSON 解析`, false, err.message));
+        }
+      } else {
+        checks.push(check(`已生成 ${rel}`, found.stat.size > 0));
+      }
+    }
+  }
+
+  if (Array.isArray(job.expected?.absent) && job.expected.absent.length) {
+    hasStructuredCheck = true;
+    for (const rel of job.expected.absent) {
+      const found = await resolveGenericArtifact(job, rel);
+      checks.push(check(`未生成禁止文件 ${rel}`, !found));
+    }
+  }
+
+  if (!hasStructuredCheck) {
+    checks.push(check('通用对话收到非空回复', replyText.trim().length > 0));
+    manualReview.push({
+      label: `人工核对业务结果：${job.expected?.business ?? job.title}`,
+      status: 'pending',
+    });
+  }
+  return checks;
 }
 
 export async function gradeCase(job,row,{rescanHistoricalOutputs=false}={}) {
@@ -572,6 +686,8 @@ export async function gradeCase(job,row,{rescanHistoricalOutputs=false}={}) {
       const result=row.workbuddy_grade;
       const outcome=result?.status==='passed'?true:result?.status==='failed'?false:null;
       checks.push(check('WorkBuddy 官方评分',outcome,result?.reason ?? (result?undefined:'等待官方适配器对桌面工作区评分')));
+    } else if(job.generic_driver){
+      checks.push(...await checkGenericCase(job,row,turns,manualReview));
     } else checks.push(check('专项验收',null,job.blockedReason));
   } else {
     checks.push(check('完成本题前置条件和全部轮次',null,row.reason ?? job.blockedReason ?? '缺少预期终态'));

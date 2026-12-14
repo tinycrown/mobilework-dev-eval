@@ -4,7 +4,7 @@ import path from 'node:path';
 
 // Anchor the account in the inspected desktop profile. Never discover accounts by
 // scanning users/, and never follow another account's directory junction.
-function logRoot(product, accountId) {
+export function logRoot(product, accountId) {
   const runtime = product?.desktopRuntime;
   if (!Number.isSafeInteger(runtime?.pid) || runtime.pid <= 0 || !path.isAbsolute(runtime.userDataDir ?? '')) return null;
   if (typeof accountId !== 'string' || !/^[\w-]{1,128}$/.test(accountId)) return null;
@@ -20,7 +20,7 @@ function logRoot(product, accountId) {
 
 // Only the structured SDK streams are eligible. Workers can predate a turn, so
 // use modification time instead of the process creation time in the filename.
-async function recentLogs(directory, prefix, since, signal) {
+export async function recentLogs(directory, prefix, since, signal) {
   if (path.relative(directory, await realpath(directory))) return [];
   const candidates = [];
   let count = 0;

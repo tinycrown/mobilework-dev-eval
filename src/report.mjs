@@ -7,6 +7,7 @@ import { hasApprovalAssist, hasAutoApprovalFailure, hasQuestionAssist, hasQuesti
 import { flowStageNames, summarizeFlowMetrics } from './flow-metrics.mjs';
 import { summarizeRunModelEfficiencyFromDisk } from './model-efficiency.mjs';
 import { buildEnvironmentFingerprint, compareRuns, renderPerfAndCompareMarkdown } from './perf-compare.mjs';
+import { compareDiagnostics, renderDiagnostics } from './perf-diagnostics.mjs';
 
 const labels = {
   planned: '已列入计划', queued: '等待执行', running: '执行中', completed: '执行结束', blocked: '受阻',
@@ -202,6 +203,10 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
   }
   if (baseline && state.ended_at) {
     result.perfComparison = compareRuns(result, baseline);
+    if(result.diagnostics){
+      const reasons=result.perfComparison.environmentDiffs.map(x=>x.field);
+      result.diagnostics.comparison={baselineRunId:baseline.runId,...compareDiagnostics(result.diagnostics,baseline.diagnostics,{reasons})};
+    }
   }
   await saveJson(path.join(dir, 'run.json'), result);
   const lines = ['# Dev 客户端自动化测试', '', '执行编号 ' + state.runId,
@@ -566,7 +571,8 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
   }
   lines.push(...renderNetworkReport(result.networkAnalysis));
   if (result.validation) lines.push(...renderValidation(result.validation,result.comparison));
-  lines.push(...renderPerfAndCompareMarkdown(result));
+  if(result.diagnosticWarning)lines.push('',result.diagnosticWarning);
+  lines.push(...renderDiagnostics(result.diagnostics),...renderPerfAndCompareMarkdown(result));
   lines.push(...renderStageResources(result.performance?.stageAlignment));
   if(rows.some(r=>r.special)) {
     lines.push('', '## 专项验收', '');

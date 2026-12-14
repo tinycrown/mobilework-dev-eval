@@ -6,6 +6,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { prepareCases, gradeCase } from './cases.mjs';
 import { createCollector } from './collector.mjs';
 import { networkReport } from './network-report.mjs';
+import { desktopEvidence, startupEvidence } from './desktop-send-evidence.mjs';
+import { summarizeSends } from './perf-diagnostics.mjs';
+import { existingTiming } from './dev-service-timing.mjs';
 import { inspectProduct, compareBuild } from './product.mjs';
 import { alignResourceSamplesToCases } from './perf-align.mjs';
 import { appendPerfHistory } from './perf-compare.mjs';
@@ -195,7 +198,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
           attachSignal.throwIfAborted();
           const connectDev=connect ?? (await import('./dev-client.mjs')).connectDev;
           log('正在连接现有 dev 客户端 ' + config.cdpUrl);
-          client=await connectDev({...config,runDir,product:state.product,approvalAssist:Boolean(approvalAssist)}, {
+          client=await connectDev({...config,runDir,product:state.product,approvalAssist:Boolean(approvalAssist),captureFirstSend:mode==='run' && config.captureFirstSend!==false}, {
             signal,attachSignal,onEvent:(method,params)=>collector.onEvent(method,params),
             onWorkspacesObserved: inv => {
               collector.noteExistingWorkspaces?.(inv);
@@ -525,10 +528,13 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
       }
     }
     await closeDesktop();
+    let timeline,serverEvents;
     try {
       if (collector) {
         state.capture=await collector.close();
-        const timing=await networkReport(runDir,state.capture.networkTimeline,{serverLog:config.networkServerLog});
+        const serverLog=config.networkServerLog??(config.captureFirstSend!==false?await existingTiming(state.product?.desktopRuntime):undefined);
+        const timing=await networkReport(runDir,state.capture.networkTimeline,{serverLog,
+          onRecords:(events,server)=>{timeline=events;serverEvents=server}});
         if(timing)state.networkAnalysis=timing;
         if (state.capture.writeErrors || state.capture.observerErrors) {
           state.captureError={message:'采集异常：写入错误 '+state.capture.writeErrors+' 次，事件解析错误 '+state.capture.observerErrors+' 次。'};
@@ -547,6 +553,14 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
         }
       }
     } catch(error) {state.captureError=errorDetail(error);}
+    if(mode==='run' && config.captureFirstSend!==false && rows.some(r=>r.first_send_probe)){
+      try{
+        const samples=await desktopEvidence(rows,timeline,serverEvents);
+        const startup=await startupEvidence(state.product?.desktopRuntime);
+        state.diagnostics={groups:[summarizeSends(samples)],samples,startup};
+        for(const [i,row] of rows.entries())if(row.first_send)await saveJson(jobs[i].result_path,row);
+      }catch{state.diagnosticWarning='首发采集未能完整结算，原始业务记录保留。'}
+    }
     try { await release?.(); } finally {
       finalReport = await persistReport();
       if (mode === 'run') await appendPerfHistory(config.outputDir, finalReport);

@@ -50,6 +50,7 @@ try {
     console.log('  --question-mode first|manual 桌面追问默认逐题选择第一项，manual 只记录并等待人工应答。');
     console.log('  --question-timeout-seconds <正整数> 每次追问的独立等待秒数，默认 60 秒。');
     console.log('  --perf 启用独立资源采样（进程树 + CDP Performance.getMetrics），采样失败不影响业务验收。');
+    console.log('  桌面首发自动采集。工作区梯度与冷解压独立执行，参见 npm run perf:all 和 docs/发送与解压专项.md。');
     console.log('  --perf-interval <毫秒> 资源采样周期，默认 5000（精细采样可设 1000）。');
     console.log('  --perf-cooldown <秒列表> 批次结束后资源回落观测时间点，如 30,60（不计入业务耗时）。');
   } else if (values.list) {
