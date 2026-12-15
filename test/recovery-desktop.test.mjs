@@ -122,7 +122,8 @@ test('桌面刷新驱动要求服务端原助手记录和刷新后界面均通�
         document: {
           querySelector(selector) {
             if (selector.includes('workspace-section-header')) return {};
-            return { querySelectorAll: () => records.filter(item => item.info.role === 'assistant').map(item => ({
+            return { querySelectorAll: selector => records.filter(item => item.info.role === 'assistant')
+              .flatMap(item => selector==='[data-message-role="assistant"][data-message-id]' ? [item] : [item,item,item]).map(item => ({
               dataset: { messageId: item.info.id }, innerText: item.parts[0].text, getClientRects: () => [1],
             })) };
           },
@@ -132,7 +133,7 @@ test('桌面刷新驱动要求服务端原助手记录和刷新后界面均通�
   };
   async function run(_job, _row, { exercise, save }) {
     await exercise({
-      job, row, save, signal, client, network: [], ws: { id: 'ws_a', path: folder },
+      job, row, save, signal, client, reloadWorkspace:()=>client.send('Page.reload',{},{signal}), network: [], ws: { id: 'ws_a', path: folder },
       async engineWrite(endpoint, data) {
         if (endpoint === '/session') return { id: 'ses_a', directory: folder };
         assert.equal(endpoint, '/session/ses_a/seed');
@@ -231,6 +232,7 @@ test('桌面断流只重试流状态读取，放行或断流回执丢失时只�
       async function run(_job, _row, { exercise, save }) {
         await exercise({
           job, row, save, signal, campaignSignal: campaign.signal, client, cleanupClient,
+          reloadWorkspace:()=>client.send('Page.reload',{},{signal}),
           ws: { id: 'ws_a', path: folder }, network: [],
           async engineWrite(endpoint, data, options) {
             if (endpoint === '/session') return { id: 'ses_a', directory: folder };
@@ -376,14 +378,15 @@ test('工作区恢复核对原助手后独立记录校验值缺失',async t=>{
   const text='原轮正文没有校验值';
   const client={async send(method,params){
     assert.equal(method,'Runtime.evaluate');
-    const transcript={innerText:text,querySelectorAll:()=>[
-      {dataset:{messageId:expectedAssistant},innerText:text,getClientRects:()=>[{}]},
-    ]};
+    const answer={dataset:{messageId:expectedAssistant},innerText:text,getClientRects:()=>[{}]};
+    const feedback={dataset:{messageId:expectedAssistant},innerText:'',getClientRects:()=>[{}]};
+    const transcript={innerText:text,querySelectorAll:selector=>
+      selector==='[data-message-role="assistant"][data-message-id]'?[answer]:[answer,feedback,feedback]};
     const document={
       getElementById:()=>null,
       querySelector(selector){
         if(selector.includes('workspace-section-header'))return {};
-        if(selector==='[data-session-messages]'&&location.hash===routeA&&reads>=3)return transcript;
+        if(selector.startsWith('[data-session-messages=')&&location.hash===routeA&&reads>=3)return transcript;
         return null;
       },
     };

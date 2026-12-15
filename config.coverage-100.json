@@ -17,9 +17,6 @@
     "FILE-RETRY-PARTIAL",
     "FILE-OUTBOX-COLLISION",
     "FILE-DELIVERY-HTTP",
-    "WS-ABA-LIVE",
-    "SES-RELOAD-LIVE",
-    "SES-SSE-LIVE",
     "FILE-DESKTOP-E2E",
     "INT-01",
     "INT-02",
@@ -108,7 +105,10 @@
     "WB-OFFICE-handbook-notice-insert-L3L4-030",
     "WB-OFFICE-crypto-backtest-chain-L4-002",
     "WB-OFFICE-subscription-credit-reconcile-L4-024",
-    "WB-OFFICE-html-report-quadrant-ppt"
+    "WB-OFFICE-html-report-quadrant-ppt",
+    "WS-ABA-LIVE",
+    "SES-RELOAD-LIVE",
+    "SES-SSE-LIVE"
   ],
   "logFiles": []
 }

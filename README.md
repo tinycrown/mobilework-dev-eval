@@ -2,6 +2,27 @@
 
 在 Windows / macOS / Linux 上连接已经打开的 MobileWork dev 客户端，按配置顺序执行自动化测试、资源采集与性能基线对比，并在指定目录生成报告。默认使用公众版产品目录和本机精选数据集。项目自带 UI 驱动、性能采样与采集代码，运行需要 Node.js 22.15+。
 
+## 表格驱动的页面测试
+
+在项目根目录运行 `npm run steps`。PowerShell 可用 `npm.cmd` 透传参数。该入口独立于 `joint` 和常规桌面跑批，不会扫描本机文件或自动打开表中链接。
+
+```powershell
+# 先预览整张表。省略 --sheet 时读取 Excel 第一张表
+npm.cmd run steps -- --input "D:\测试用例.xlsx" --sheet "用例" --plan
+
+# 执行已匹配的用例。仓库自带两条可运行示例
+npm.cmd run steps -- --input "examples/steps/批量管理.csv" --run
+
+# 5164 的原始记录标了无需自动化，只有显式指定编号和覆盖标记才会执行
+npm.cmd run steps -- --input examples/steps/5164.md --case 5164 --include-manual --run
+```
+
+- 支持本地 XLSX、UTF-8 CSV、TSV 和 Markdown 表格。读取需要 Python 3，XLSX 另需 `openpyxl`。一行一个用例，推荐表头为「用例编号、用例标题、模块、前置条件、操作步骤、预期结果、是否自动化」。顺序不限，步骤和预期按相同编号分行，也可用 `<br>`。无表头导出按 [5164 的原始列序](examples/steps/5164.md) 读取。编号保留字母、数字、连字符和下划线，重复或非法编号会停止导入。
+- 默认只预览。可重复传 `--case` 筛选多条。「无需自动化」按标记跳过。未适配的模块、动作、预期及前置条件进入待映射清单，整条不执行。脚本只运行已注册的操作，不执行公式或表格中的代码。
+- 当前覆盖定时任务批量管理。执行时从 `config.json` 的 `clientRoot` 构建真实页面组件，也可用 `--client-root` 指定其他已安装依赖的兼容客户端源码目录。使用该目录的 Electron、Vite/esbuild 和 Tailwind，在隔离窗口中模拟已登录账号及三条定时任务（两个启用、一个暂停）。每条用例重新建窗，检查勾选、全选、按钮状态、二次确认、取消与退出清空。删除只查看提示并取消。未连接真实账号、后台调度、IPC 或任务数据库。
+- 每次在 `runs/steps-*/` 生成独立目录，支持 `--output` 指定父目录。查看 `plan.json`、`run.json`、`报告.md` 及 `cases/case-编号/` 下的逐步快照和截图。流程完成和断言通过分别记录，功能、外观和文案也分开统计。执行时返回码 0 表示所有已执行用例通过且无待映射项，1 表示有断言失败、未映射或无可执行用例，2 表示输入或运行环境受阻。
+- 扩展其他模块时，在 `src/step-plan.mjs` 加入适配规则和前置状态校验，在 `src/step-fixture.mjs` 准备隔离页面，再按 `src/step-batch.mjs` 的方式实现操作与断言并注册至 `scripts/steps-electron.cjs`。用 `node --test test/steps.test.mjs` 复测导入。设置 `MOBILEWORK_EVAL_TEST_ELECTRON` 为 Electron 可执行文件路径可同时跑双用例回归。
+
 ## 首发与启动专项
 
 一键测试、`npm run joint` 和模块、链路入口的普通桌面首发会自动记录进度、提交、首次快照与可关联的 Coder 实例。运行 `npm run perf:all` 可预览四个专项。带参数时在 Windows PowerShell 中使用 `npm.cmd`。
@@ -16,6 +37,8 @@
 实机首发专项默认发出 20 次真实请求，仅限隔离的 QA 窗口。普通跑批不会额外发题或重解组件。[环境准备、离线回放、对比与验收口径](docs/发送与解压专项.md)
 
 ## 环境准备（Windows / macOS / Linux）
+
+Linux 启动入口默认选择 prod，先核对本机沙箱服务与端口。安装提示、目录结构和桌面批次恢复规则见 [Linux 自测说明](docs/linux-start.md)。
 
 ### 依赖清单
 - **Node.js `>= 22.15.0`**（客户端推荐 **Node 24 LTS**）。

@@ -17,6 +17,7 @@ import { lockClient } from './lock.mjs';
 import { isCdpUnavailable } from './lib-cdp.mjs';
 import { cleanText, errorDetail, saveJson } from './storage.mjs';
 import { writeReport } from './report.mjs';
+import { orderDesktopJobs, trackDesktopFailures } from './desktop-batch.mjs';
 import { passesStrictCase } from './grade.mjs';
 import { runSpecialCase } from './special-cases.mjs';
 import { desktopFileRecoveryDrivers, desktopTransitionGuard, pendingAcceptedDesktopSettlement, pendingDesktopNavigation, pendingDesktopReplyRecovery, reconcileCapturedPromptReceipts } from './dev-observation.mjs';
@@ -91,7 +92,7 @@ function desktopFlowConfirmed(job,row) {
     !pendingDesktopNavigation(row);
 }
 
-export const modelProxyRequiredCases = new Set(['BND-OPS-02', 'MOD-07']);
+export const modelProxyRequiredCases = new Set(['BND-OPS-02', 'MOD-07', 'MEM-01', 'MEM-03']);
 
 function isLocalPortOpen(port, timeoutMs = 1000) {
   return new Promise(resolve => {
@@ -135,7 +136,8 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
   try {
     state.product = await inspectProduct(config,{live:mode!=='plan',signal});
     if (mode !== 'probe') {
-      if (!config.validationPlan || config.caseIds.length) jobs = await prepareCases(config,runDir);
+      if (!config.validationPlan || config.caseIds.length) jobs = orderDesktopJobs(await prepareCases(config,runDir));
+      state.selected = jobs.map(job=>job.case_id);
       state.dataset_sha256 = jobs.find(job=>job.catalog_sha256)?.catalog_sha256 ?? null;
       state.recovery_catalog_sha256 = jobs.find(job=>job.recovery_catalog_sha256)?.recovery_catalog_sha256 ?? null;
       state.builtin_catalog_sha256 = jobs.find(job=>job.builtin_catalog_sha256)?.builtin_catalog_sha256 ?? null;
@@ -152,7 +154,11 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
         const portFile = state.product?.modelProxyPortFile;
         const portText = portFile ? await readFile(portFile, 'utf8').catch(() => null) : null;
         const portNum = portText ? Number(portText.trim()) : NaN;
-        if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        if (mode!=='plan' && state.product?.runtimeBindingError) {
+          const message='运行实例未绑定，无法判断模型代理端口。'+state.product.runtimeBindingError;
+          (state.preflightWarnings ??= []).push({code:'MODEL_PROXY_PREFLIGHT_UNBOUND',cases:proxyCases,message});
+          log(message);
+        } else if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
           const warning = '前置提示：' + proxyCases.join('、') + ' 依赖客户端本地模型代理端口（当前未检测到有效 model-proxy-port，直连模式下这些用例将受阻）。';
           (state.preflightWarnings ??= []).push({ code: 'MODEL_PROXY_PREFLIGHT_MISSING', cases: proxyCases, message: warning });
           log(warning);
@@ -174,7 +180,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
       state.error={message:'所选用例均缺少专项驱动，详见逐题记录。'};
     } else {
       const logFiles=[...new Set([...state.product.traceFiles,...config.logFiles])];
-      collector=createCollector(runDir,{logFiles,productTraceFiles:state.product.traceFiles,
+      collector=createCollector(runDir,{desktopRuntime:state.product.desktopRuntime,logFiles,productTraceFiles:state.product.traceFiles,
         readMessageConflict:(id,origin)=>client?.readMessageConflict?.(id,origin)});
       const needsDesktop=jobs.some(job=>!job.blockedReason && usesDesktop(job));
       perfSampler=createPerfSampler({
@@ -365,6 +371,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
       state.status=mode==='probe'?'ready':'running';
       await persistReport();
       if(mode==='run') {
+        const trackFailure=trackDesktopFailures();
         for(const [i,job] of jobs.entries()) {
           signal.throwIfAborted();
           const row=rows[i];
@@ -390,6 +397,15 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
             }
           }
           if (job.blockedReason) { log('['+job.case_id+'] 受阻：'+job.blockedReason); continue; }
+          if (state.desktopCircuit && usesDesktop(job)) {
+            row.status='cancelled';
+            row.reason='连续两次桌面连接未就绪，本题未启动。请恢复客户端连接后单独复测。';
+            row.error={code:'DESKTOP_CIRCUIT_OPEN',message:row.reason};
+            state.desktopCircuit.cancelledBeforeStart++;
+            await grade(job,row);
+            await saveJson(job.result_path,row);
+            continue;
+          }
           if (state.desktopTransitionGuard && usesDesktop(job)) {
             const {blockingCaseId,reason}=state.desktopTransitionGuard;
             row.status='blocked';
@@ -477,6 +493,13 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
               };
             }
             row.ended_at=Date.now();
+            if (usesDesktop(job)) {
+              const stop=trackFailure(row);
+              if (stop) {
+                state.desktopCircuit=stop;
+                log('连续两次桌面连接异常（'+stop.caseIds.join('、')+'），停止后续桌面用例，保留独立专项。');
+              }
+            }
             await grade(job,row);
             await save();
             collector.setCase(null);
@@ -489,7 +512,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
             pendingAcceptedDesktopSettlement(pendingDesktop.row))) {
           await checkDesktopBeforeTransition();
         }
-        state.status=state.flowErrorStop ? 'stopped' :
+        state.status=state.flowErrorStop || state.desktopCircuit ? 'stopped' :
           state.desktopTransitionGuard || rows.every(r=>['blocked','precondition-unmet'].includes(r.status))
             ? 'blocked' : 'completed';
         if (state.status==='blocked' && !state.desktopTransitionGuard && (permanentDesktopError || lastConnectError)) {

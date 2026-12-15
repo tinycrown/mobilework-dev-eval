@@ -17,7 +17,7 @@ async function probeModelProxy(config,signal,product) {
     if (!Number.isInteger(port) || port<1 || port>65535) {
       throw starting('模型代理端口尚未发布','MODEL_PROXY_PORT_UNAVAILABLE');
     }
-    const owners = await lookupTcpListenerPids(port, signal, { addresses: ['127.0.0.1'] });
+    const owners = await lookupTcpListenerPids(port, signal, { addresses: ['127.0.0.1'], electronTree: Boolean(product.desktopRuntime) });
     if (owners.length !== 1) throw starting('本机模型代理端口 ' + port + ' 未发布唯一监听进程', 'MODEL_PROXY_LISTENER_UNAVAILABLE');
     const [pid] = owners;
     let exePath;

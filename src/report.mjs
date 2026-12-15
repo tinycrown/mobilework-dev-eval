@@ -127,6 +127,7 @@ export function present(row) {
     ...(row.grading?.engineBusiness ? {engineBusiness:row.grading.engineBusiness} : {}),
     ...(row.grading?.manualReview?.length ? {manualReview:row.grading.manualReview} : {}),
     ...(row.grading?.observations?.length ? {observations:row.grading.observations} : {}),
+    ...(row.reload_readiness ? {reloadReadiness:row.reload_readiness} : {}),
     ...(row.renderer_workspace ? {rendererWorkspace:row.renderer_workspace} : {}),
     scope: row.special?.scope ?? null, transport: row.transport ?? null,
     ...(row.grading?.outsideScope?.length ? { outsideScope: row.grading.outsideScope } : {}),
@@ -231,6 +232,10 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
     const {blockingCaseId, reason} = state.desktopTransitionGuard;
     lines.push('', '桌面批次停在 ' + cell(blockingCaseId) + '。上一题提交状态待确认（' + cell(reason) + '）。');
   }
+  if (state.desktopCircuit) {
+    const {caseIds,reason,cancelledBeforeStart}=state.desktopCircuit;
+    lines.push('', '⚠️ '+caseIds.join('、')+' 连续出现相同桌面异常（'+reason+'），已停止后续 '+cancelledBeforeStart+' 条桌面用例。未发题的用例单列为未启动。');
+  }
   if (state.flowErrorStop) {
     const {limit,errors,cancelledBeforeStart}=state.flowErrorStop;
     lines.push('', '流程错误上限 '+limit+'。触发用例 '+errors.map(item=>cell(item.caseId)).join('、')+
@@ -239,6 +244,9 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
   if (state.captureError) lines.push('', '采集诊断：' + cleanText(state.captureError.message));
   if (state.capture) {
     const stats=state.capture;
+    const diag=stats.clientDiagnostics;
+    if (diag?.recorded) lines.push('', '[客户端连接诊断](client-diagnostics.ndjson) 共 '+diag.recorded+' 条，按 CDP、主进程和渲染日志分源记录，同一事件可能由多个来源观测。');
+    if (diag && !diag.profileBound && state.product?.runtimeBindingError) lines.push('', '未绑定客户端运行目录，无法读取客户端文件日志。');
     const events=Object.values(stats.events ?? {}).reduce((a,b)=>a+b,0);
     lines.push('', '已记录 '+events+' 条采集事件，检测到 '+stats.observedErrors+' 次错误。见 [采集统计](capture-stats.json)。');
     if(stats.requestOutcomes){

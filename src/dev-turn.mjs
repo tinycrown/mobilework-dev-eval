@@ -158,8 +158,8 @@ async function openWorkspaceDraft(client, workspaceId, route, signal, network) {
   }
   if(!listed){
     assert(await evaluateReadOnly(client,safeInCurrentRoute,{signal}),"当前桌面有草稿或任务正在运行，不能刷新工作区列表");
-    await client.send("Page.reload");
-    await until(signal,()=>readPage(client,signal,()=>!!document.querySelector('[data-testid="workspace-section-header"]')),"等待工作区列表重新加载");
+    // Refresh the workspace list without destroying the current document or its SSE.
+    await inRoute(client,before,()=>{window.dispatchEvent(new Event('openwork-server-settings-changed'));});
     await expandList();
   }
   const workspaceAction=(id,click)=>{
@@ -188,7 +188,7 @@ async function openWorkspaceDraft(client, workspaceId, route, signal, network) {
   return navigation;
 }
 
-export function rendererWorkspaceState(workspaceId, workspacePath, origin, route, ignoreCase){
+export function rendererWorkspaceState(workspaceId, workspacePath, origin, route, ignoreCase, sessionId){
   const sameRoute=location.hash.split('?')[0]===route;
   const state=window.__openwork?.slice?.('route');
   if(!state)return {source:'network',sameRoute};
@@ -203,7 +203,7 @@ export function rendererWorkspaceState(workspaceId, workspacePath, origin, route
     tokenPresent:state.tokenPresent===true,loading:state.loading===true||entry?.loading===true,
     workspaceLoading:entry?.loading===true,
     workspaceMatches:Boolean(entry && entry.workspaceType!=='remote' && normalize(entry.path)===normalize(workspacePath)),
-    bound:state.selectedWorkspaceId===workspaceId && !state.selectedSessionId,
+    bound:state.selectedWorkspaceId===workspaceId && (sessionId ? state.selectedSessionId===sessionId : !state.selectedSessionId),
     routeError:Boolean(state.routeError||entry?.error)};
 }
 

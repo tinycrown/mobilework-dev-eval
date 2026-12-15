@@ -2,6 +2,7 @@ import { randomInt } from "node:crypto";
 import { closeSync, createReadStream, fstatSync, mkdirSync, openSync, readSync, writeFileSync, writeSync } from "node:fs";
 import path from "node:path";
 import { createTraceIndex } from "./trace-index.mjs";
+import { createClientDiagnostics } from "./client-diagnostics.mjs";
 import { createNetworkTimeline, routeMeta } from "./network-timeline.mjs";
 import { findAcceptedPromptRequest, validOperationId } from "./submission-receipt.mjs";
 
@@ -132,11 +133,12 @@ async function readAddedLines(fd, start, end, partial, consume) {
   return { tooLong, partial: length > 0 || discard };
 }
 
-export function createCollector(runDir, { logFiles = [], productTraceFiles = [], latencySampleIndex = randomInt, readMessageConflict } = {}) {
+export function createCollector(runDir, { desktopRuntime, logFiles = [], productTraceFiles = [], latencySampleIndex = randomInt, readMessageConflict } = {}) {
   mkdirSync(runDir, { recursive: true });
   const fds = new Map();
   const initial = [...new Set(logFiles)].map((file,i) => ({ file, index:i+1, cursor: initialOffset(file) }));
   const traceIndex = createTraceIndex(runDir);
+  const clientLogs = createClientDiagnostics(runDir,desktopRuntime);
   const timeline = createNetworkTimeline({ dir: runDir, readMessageConflict });
   const owners = new Map(), requests = new Map(), known = new Map();
   const productRegistries = new Set(productTraceFiles.map(file => path.resolve(file)));
@@ -490,6 +492,8 @@ export function createCollector(runDir, { logFiles = [], productTraceFiles = [],
       } else if (method === "Runtime.exceptionThrown" || method === "Runtime.consoleAPICalled" || method === "Log.entryAdded") {
         const e = p.exceptionDetails ?? p.entry ?? p;
         const level = method === "Runtime.exceptionThrown" ? "error" : (e.level ?? p.type);
+        const consoleText=[e.text,e.exception?.description,...(p.args??[]).map(a=>a.value)].filter(v=>typeof v==='string').join(' ');
+        clientLogs.capture('cdp',consoleText,active);
         if (!["error", "warning", "warn", "assert"].includes(level)) return;
         const details = diagnostics([e.text, e.exception?.description, ...(p.args ?? []).map(a => a.value ?? a.description)],
           (e.stackTrace ?? p.stackTrace)?.callFrames ?? []);
@@ -521,6 +525,7 @@ export function createCollector(runDir, { logFiles = [], productTraceFiles = [],
     if (closed) return stats;
     setCase(null); flushPending(); closed = true;
     stats.networkTimeline = await timeline.close();
+    stats.clientDiagnostics = clientLogs.finish();
     stats.unmatched = pending.length; stats.openRequestsAtClose = requests.size;
     // Both product registries can contribute join keys needed by subsequent optional sources.
     const ordered = [...initial].sort((a,b) =>

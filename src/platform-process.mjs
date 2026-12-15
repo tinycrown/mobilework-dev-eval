@@ -131,10 +131,52 @@ export async function posixTcpListenerPids(port, signal, { platform = process.pl
   }
 }
 
+// Electron's Linux zygote can inherit the same listening FD. Never pick the
+// first PID: require a single listening main and a verified Electron parent
+// chain for every other listener. Keep ambiguous sets intact for callers.
+function reachesMain(processes, child, mainPid) {
+  const seen = new Set();
+  while (child && !seen.has(child.pid)) {
+    if (child.pid === mainPid) return true;
+    if (!parseSwitchValue(child.command,'type')) return false;
+    seen.add(child.pid);
+    child = processes.get(child.ppid);
+  }
+  return false;
+}
+
+export async function linuxElectronOwners(owners, signal, {
+  execFn=exec, readlinkFn=readlink, readFileFn=readFile,
+}={}) {
+  if (owners.length < 2) return owners;
+  const ps = await execFn('ps', ['-axww','-o','pid=,ppid=,command='], {timeout:3000,maxBuffer:8*1024*1024,signal});
+  const tree = new Map(parsePosixPsRows(ps.stdout).map(row=>[row.pid,row]));
+  const mains = owners.filter(pid=>tree.has(pid) && !parseSwitchValue(tree.get(pid).command,'type'));
+  if (mains.length!==1 || !owners.every(pid=>reachesMain(tree,tree.get(pid),mains[0]))) return owners;
+  const main=mains[0];
+  const proof=new Set([main]);
+  for (let pid of owners) {
+    while (!proof.has(pid)) {
+      proof.add(pid);
+      pid=tree.get(pid).ppid;
+    }
+  }
+  const exe = await lookupProcessExecutable(main,signal,{platform:'linux',readlinkFn});
+  if (!isElectronExecutable(exe,'linux')) return owners;
+  for (const pid of proof) {
+    signal?.throwIfAborted();
+    const stat = parseLinuxProcStat(await readFileFn('/proc/'+pid+'/stat','utf8'));
+    if (!stat || stat.ppid!==tree.get(pid).ppid ||
+        await lookupProcessExecutable(pid,signal,{platform:'linux',readlinkFn})!==exe) return owners;
+  }
+  return [main];
+}
+
 export async function lookupTcpListenerPids(port, signal, options = {}) {
   const platform = options.platform ?? process.platform;
   if (platform === 'win32') return windowsTcpListenerPids(port, signal, options.addresses, options.execFn);
-  return posixTcpListenerPids(port, signal, { ...options, platform });
+  const owners = await posixTcpListenerPids(port, signal, { ...options, platform });
+  return platform==='linux' && options.electronTree ? linuxElectronOwners(owners,signal,options) : owners;
 }
 
 export async function lookupProcessExecutable(pid, signal, { platform = process.platform, execFn = exec, readlinkFn = readlink } = {}) {
@@ -193,14 +235,15 @@ export async function lookupPosixDesktop(cdpUrl, signal, {
   const limit = AbortSignal.timeout(15000);
   const bounded = signal ? AbortSignal.any([signal, limit]) : limit;
   try {
-    const owners = await posixTcpListenerPids(port, bounded, { platform, execFn });
+    const listeners = () => lookupTcpListenerPids(port,bounded,{platform,execFn,readlinkFn,readFileFn,electronTree:true});
+    const owners = await listeners();
     if (owners.length === 0) return null;
     if (owners.length !== 1) throw Error('调试端口对应多个监听进程');
     const owner = owners[0];
     const [exe, startId, psOut] = await Promise.all([
       lookupProcessExecutable(owner, bounded, { platform, execFn, readlinkFn }),
       lookupPosixProcessStartIdentity(owner, bounded, { platform, execFn, readFileFn }),
-      execFn('ps', ['-axo', 'pid=,ppid=,command='], { timeout: 5000, maxBuffer: 4 * 1024 * 1024, signal: bounded }).then(r => r.stdout),
+      execFn('ps', platform==='linux'?['-axww','-o','pid=,ppid=,command=']:['-axo', 'pid=,ppid=,command='], { timeout: 5000, maxBuffer: 4 * 1024 * 1024, signal: bounded }).then(r => r.stdout),
     ]);
     if (!exe || !startId || !isElectronExecutable(exe, platform)) {
       throw Error('调试端口未由可确认的 Electron 进程监听');
@@ -208,8 +251,10 @@ export async function lookupPosixDesktop(cdpUrl, signal, {
     const rows = parsePosixPsRows(psOut);
     const main = rows.find(row => row.pid === owner);
     if (!main) throw Error('无法读取调试主进程命令行');
+    if (platform==='linux' && parseSwitchValue(main.command,'type')) throw Error('调试端口未由可确认的 Electron 进程监听');
+    const tree = new Map(rows.map(row=>[row.pid,row]));
     const renderers = rows.filter(row =>
-      row.ppid === owner &&
+      (row.ppid === owner || (platform==='linux' && reachesMain(tree,row,owner))) &&
       parseSwitchValue(row.command, 'type') === 'renderer' &&
       parseSwitchValue(row.command, 'remote-debugging-port') === String(port));
     const profiles = [
@@ -218,7 +263,7 @@ export async function lookupPosixDesktop(cdpUrl, signal, {
     ].filter(Boolean);
     const appPaths = renderers.map(child => parseSwitchValue(child.command, 'app-path')).filter(Boolean);
     const [currentOwners, recheckStartId, recheckExe] = await Promise.all([
-      posixTcpListenerPids(port, bounded, { platform, execFn }),
+      listeners(),
       lookupPosixProcessStartIdentity(owner, bounded, { platform, execFn, readFileFn }),
       lookupProcessExecutable(owner, bounded, { platform, execFn, readlinkFn }),
     ]);

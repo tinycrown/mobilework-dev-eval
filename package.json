@@ -8,6 +8,7 @@
   },
   "scripts": {
     "start": "node src/main.mjs",
+    "steps": "node scripts/steps.mjs",
     "joint": "node src/main.mjs --config config.joint-22.json",
     "perf:send": "node scripts/perf-suite.mjs send",
     "perf:boot": "node scripts/perf-suite.mjs boot",

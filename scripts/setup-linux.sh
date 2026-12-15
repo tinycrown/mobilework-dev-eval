@@ -15,6 +15,7 @@ EVAL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CLIENT_ROOT=""
 DATASET_ROOT=""
 CHECK_ONLY=0
+INCOMPLETE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -53,7 +54,8 @@ install_sys_pkg() {
   local pkg="$1"
   if [[ "$CHECK_ONLY" -eq 1 ]]; then
     warn "缺少系统包 $pkg（--check-only 模式未安装）"
-    return 1
+    INCOMPLETE=1
+    return 0
   fi
   case "$PKG_MGR" in
     apt)    sudo apt-get update -qq && sudo apt-get install -y "$pkg" ;;
@@ -122,6 +124,7 @@ if command -v pnpm >/dev/null 2>&1; then
 else
   if [[ "$CHECK_ONLY" -eq 1 ]]; then
     warn "未找到 pnpm（--check-only 模式未安装）"
+    INCOMPLETE=1
   else
     info "安装 pnpm@11.4.0..."
     if command -v corepack >/dev/null 2>&1; then
@@ -170,6 +173,7 @@ if command -v python3 >/dev/null 2>&1; then
     ok "Python openpyxl 已安装"
   elif [[ "$CHECK_ONLY" -eq 1 ]]; then
     warn "缺少 Python 依赖 openpyxl（--check-only 模式未安装）"
+    INCOMPLETE=1
   else
     info "安装 Python openpyxl..."
     if [[ "$PKG_MGR" == "apt" ]]; then
@@ -186,10 +190,10 @@ fi
 # 6. 检查工作区文件、配置路径与依赖
 info "6/6 检查评测仓库、客户端源码与数据集目录..."
 if [[ -z "$CLIENT_ROOT" && -f "$EVAL_ROOT/config.joint-22.json" ]] && command -v node >/dev/null 2>&1; then
-  CLIENT_ROOT="$(node -e "const p=require('path'),c=require('$EVAL_ROOT/config.joint-22.json');console.log(p.resolve('$EVAL_ROOT',c.clientRoot))")"
+  CLIENT_ROOT="$(node -p 'const p=require("path"), r=process.argv[1]; p.resolve(r,require(p.join(r,"config.joint-22.json")).clientRoot)' "$EVAL_ROOT")"
 fi
 if [[ -z "$DATASET_ROOT" && -f "$EVAL_ROOT/config.joint-22.json" ]] && command -v node >/dev/null 2>&1; then
-  DATASET_ROOT="$(node -e "const p=require('path'),c=require('$EVAL_ROOT/config.joint-22.json');console.log(p.resolve('$EVAL_ROOT',c.datasetRoot))")"
+  DATASET_ROOT="$(node -p 'const p=require("path"), r=process.argv[1]; p.resolve(r,require(p.join(r,"config.joint-22.json")).datasetRoot)' "$EVAL_ROOT")"
 fi
 
 if [[ -n "$CLIENT_ROOT" && -d "$CLIENT_ROOT" ]]; then
@@ -197,6 +201,7 @@ if [[ -n "$CLIENT_ROOT" && -d "$CLIENT_ROOT" ]]; then
   if [[ ! -d "$CLIENT_ROOT/node_modules" ]]; then
     if [[ "$CHECK_ONLY" -eq 1 ]]; then
       warn "客户端尚未安装 node_modules（请执行 pnpm install --frozen-lockfile）"
+      INCOMPLETE=1
     else
       info "在客户端目录执行 pnpm install --frozen-lockfile..."
       (cd "$CLIENT_ROOT" && pnpm install --frozen-lockfile)
@@ -206,13 +211,21 @@ if [[ -n "$CLIENT_ROOT" && -d "$CLIENT_ROOT" ]]; then
     ok "客户端 node_modules 已存在，跳过 pnpm install"
   fi
 else
+  INCOMPLETE=1
   warn "未找到客户端目录: ${CLIENT_ROOT:-未指定}（可用 --client-root 指定）"
 fi
 
 if [[ -n "$DATASET_ROOT" && -d "$DATASET_ROOT" ]]; then
   ok "测试数据集目录存在: $DATASET_ROOT"
 else
+  INCOMPLETE=1
   warn "未找到测试数据集目录: ${DATASET_ROOT:-未指定}（可用 --dataset-root 指定）"
+fi
+
+# 与启动入口共用检查。只打印安装提示，不在环境准备过程中变更沙箱服务。
+if command -v node >/dev/null 2>&1 && [[ -d "$CLIENT_ROOT" ]]; then
+  info "检查 Linux 本机沙箱服务与端口..."
+  node "$SCRIPT_DIR/check-linux-sandbox.mjs" "$CLIENT_ROOT" || INCOMPLETE=1
 fi
 
 # 桌面图形会话提示
@@ -220,6 +233,14 @@ if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
   warn "当前 shell 未检测到 DISPLAY / WAYLAND_DISPLAY，跑桌面实测时请在图形桌面终端中启动"
 else
   ok "图形桌面会话可用 (${WAYLAND_DISPLAY:-$DISPLAY})"
+fi
+
+if [[ "$CHECK_ONLY" -eq 1 && ( "$NODE_OK" -eq 0 || "$BUN_OK" -eq 0 ) ]]; then
+  INCOMPLETE=1
+fi
+if [[ "$INCOMPLETE" -ne 0 ]]; then
+  err "环境检查未通过，请按提示补齐依赖或服务。"
+  exit 1
 fi
 
 # 最终自检
@@ -230,7 +251,7 @@ fi
 
 echo "============================================================"
 echo " 环境准备完成！下一步："
-echo "   1. 启动客户端（带 CDP 9223 端口并登录）"
+echo "   1. node src/start-dev.mjs --config config.coverage-100.json"
 echo "   2. npm run probe"
 echo "   3. node src/main.mjs --case OPS-C03 --approval-assist --perf --perf-interval 1000"
 echo "============================================================"

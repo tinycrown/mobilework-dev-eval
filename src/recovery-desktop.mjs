@@ -88,8 +88,8 @@ async function readTurn(context, turn) {
 
 function observeView(context, route, assistantId, marker) {
   return readPage(context, (expectedRoute, expectedId, expectedMarker) => {
-    const transcript = document.querySelector('[data-session-messages]');
-    const messages = [...(transcript?.querySelectorAll('[data-message-id]') ?? [])]
+    const transcript = document.querySelector('[data-session-messages="true"]:not([aria-hidden="true"])');
+    const messages = [...(transcript?.querySelectorAll('[data-message-role="assistant"][data-message-id]') ?? [])]
       .filter(node => node.getClientRects().length);
     const matching = expectedId ? messages.filter(node => node.dataset.messageId === expectedId) : [];
     const text = matching.map(node => node.innerText).join('');
@@ -308,10 +308,13 @@ async function testReload(context, state) {
       messages: proof.map(({ userId, assistantId, marker }) => ({ userId, assistantId, textHash: hash(marker) })) };
   });
   await navigate(context, route);
-  state.evidence.before = await observeSeed();
+  await wait(context,22000,'刷新前尚未显示两条原助手消息，未刷新页面',async()=>{
+    state.evidence.before=await observeSeed();
+    return state.evidence.before.routeMatches && state.evidence.before.messages.every(item=>item.count===1 && item.marked);
+  });
   const startedAt = Date.now();
-  state.evidence.reloadAt = startedAt;
-  await context.client.send('Page.reload', {}, { signal: context.signal });
+  state.evidence.recovery = await context.reloadWorkspace(route,sid);
+  state.evidence.reloadAt = context.row.reload_readiness?.reloadAt ?? startedAt;
   await state.step('刷新后工作区服务保留两条原助手正文', async () => {
     if (!await readSeed()) throw new Error('刷新前后的权威记录不一致');
     state.evidence.serviceSnapshotMatched = true;
@@ -329,7 +332,7 @@ async function testReload(context, state) {
         return view.routeMatches && view.messages.every(message => message.count === 1 && message.marked);
       }));
   } finally {
-    state.evidence.rendererBrowserSnapshotReads = browserSnapshotReceipts(context, sid, startedAt);
+    state.evidence.rendererBrowserSnapshotReads = browserSnapshotReceipts(context, sid, state.evidence.reloadAt);
     state.evidence.requestScope = '仅记录浏览器 CDP 可见请求。独立服务读取可核对正文，不代表观察到桌面 IPC 或界面已读。';
   }
 
@@ -345,8 +348,8 @@ async function testReload(context, state) {
 
   function observeSeed() {
     return readPage(context, (expected, targets) => {
-      const transcript = document.querySelector('[data-session-messages]');
-      const visible = [...(transcript?.querySelectorAll('[data-message-id]') ?? [])]
+      const transcript = document.querySelector('[data-session-messages="true"]:not([aria-hidden="true"])');
+      const visible = [...(transcript?.querySelectorAll('[data-message-role="assistant"][data-message-id]') ?? [])]
         .filter(node => node.getClientRects().length);
       return { routeMatches: location.hash.split('?')[0] === expected, transcript: !!transcript, messages: targets.map(target => {
         const matches = visible.filter(node => node.dataset.messageId === target.assistantId);
@@ -385,7 +388,7 @@ async function testSse(context, state, origin) {
     await navigate(context, route);
     const source = '(' + installRecoverySseProbe.toString() + ')(' + [origin, context.ws.id, probeKey].map(value => JSON.stringify(value)).join(',') + ')';
     preload = (await context.client.send('Page.addScriptToEvaluateOnNewDocument', { source }, { signal: context.signal })).identifier;
-    await context.client.send('Page.reload', {}, { signal: context.signal });
+    state.evidence.recovery = await context.reloadWorkspace(route,sid);
     state.evidence.initialHandshake = await requireObserved(context, 23000,
       '未观察到本测试工作区 SSE 握手，未执行断流', async () =>
         (await readProbe())?.findLast(entry => entry.handshakeAt && !entry.endedAt));

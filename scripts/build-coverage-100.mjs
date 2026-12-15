@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { orderDesktopJobs } from '../src/desktop-batch.mjs';
 import { createHash } from 'node:crypto';
 import { copyFile, cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -171,6 +172,7 @@ async function main() {
     const key = `${c.module} (${c.driver})`;
     byModule.set(key, (byModule.get(key) ?? 0) + 1);
   }
+  const all100=orderDesktopJobs([...BUILTIN_12_IDS.map(case_id=>({case_id,module:'builtin-reliability',driver:'scenario',title:'内置全栈可靠性/桌面链路专项'})),...dataset88]);
   const overviewLines = [
     '# MobileWork 全覆盖基线 v1.0（100 题）',
     '',
@@ -189,14 +191,13 @@ async function main() {
     '',
     '| 序号 | 用例 ID | 模块 | 驱动 | 标题 |',
     '|---:|---|---|---|---|',
-    ...BUILTIN_12_IDS.map((id, i) => `| ${i + 1} | ${id} | builtin-reliability | scenario | 内置全栈可靠性/桌面链路专项 |`),
-    ...dataset88.map((c, i) => `| ${BUILTIN_12_IDS.length + i + 1} | ${c.case_id} | ${c.module} | ${c.driver} | ${c.title} |`),
+    ...all100.map((c, i) => `| ${i + 1} | ${c.case_id} | ${c.module} | ${c.driver} | ${c.title} |`),
     '',
   ];
   await writeFile(path.join(outRoot, '用例总览.md'), overviewLines.join('\n'), 'utf8');
 
   // 6. Write config.coverage-100.json in mobilework-dev-eval
-  const all100Ids = [...BUILTIN_12_IDS, ...dataset88.map(c => c.case_id)];
+  const all100Ids = all100.map(c => c.case_id);
   if (all100Ids.length !== 100 || new Set(all100Ids).size !== 100) {
     throw new Error(`Expected 100 unique IDs, got ${all100Ids.length}`);
   }

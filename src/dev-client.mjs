@@ -786,7 +786,17 @@ export async function connectDev(config,{signal=new AbortController().signal,att
           function probeWorkspaceEngine(requestSignal) {
             return api.request('GET',engineBase+'/global/health',undefined,AbortSignal.any([local,requestSignal]));
           }
-          await exercise({job,row,ws,peer,client:boundedClient,cleanupClient,signal:local,campaignSignal:signal,interact,
+          async function reloadWorkspace(route,sid) {
+            const {reloadAndVerify}=await import('./reload-readiness.mjs');
+            return reloadAndVerify({client:boundedClient,signal:local,row,ws,origin:api.origin,route,sid,readEngine,
+              async verifyBinding(scope) {
+                const current=await serverApi(boundedClient,signal,config.connectTimeoutMs,scope);
+                if(!sameServerBinding(api,current))throw blocked('刷新后登录身份或工作区服务已变化','DESKTOP_TARGET_CHANGED');
+                await awaitPublishedWorkspaces(boundedClient,[ws.id],scope);
+                api=current;
+              }});
+          }
+          await exercise({job,row,ws,peer,reloadWorkspace,client:boundedClient,cleanupClient,signal:local,campaignSignal:signal,interact,
             beginFirstSend:()=>firstSend?.start(local,api.binding[1]),
             endFirstSend:()=>firstSend?.finish(),
             approvalAssist:Boolean(config.approvalAssist),

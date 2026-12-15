@@ -20,6 +20,34 @@ async function fixture(t,caseIds=['SES-02']) {
     logFiles:[],connectTimeoutMs:3000,loginTimeoutMs:3000};
 }
 
+test('two identical pre-submit renderer failures stop subsequent desktop cases without resubmission',async t=>{
+  const cfg=await fixture(t,['SES-02','SES-01','FIL-01']);
+  // Independent proxy checks must still run, even when no renderer jobs remain.
+  const unified=path.join(cfg.clientRoot,'evals','unified');
+  await mkdir(unified,{recursive:true});
+  await writeFile(path.join(unified,'engine-connection.mjs'),'export {};');
+  cfg.caseIds.push('MOD-07');
+  await appendFile(path.join(cfg.datasetRoot,'catalog.jsonl'),JSON.stringify({
+    case_id:'MOD-07',title:'proxy',driver:'scenario',source:'mobilework-v1.1',input:{prompt:'test',files:[]}
+  })+'\n');
+  let attempts=0;
+  const result=await runCampaign(cfg,{log:()=>{},connect:async()=>({
+    run:async(job,row)=>{
+      attempts++;
+      row.renderer_workspace={connected:false,tokenPresent:false,sameOrigin:false,loading:true};
+      throw Object.assign(Error('无法连接工作区'),{code:'DESKTOP_WORKSPACE_ROUTE_UNREADY',blocked:true});
+    },close:async()=>{}
+  })});
+  assert.equal(attempts,2);
+  assert.deepEqual(result.rows.map(r=>r.status),['blocked','blocked','cancelled','blocked']);
+  assert.equal(result.rows[3].error.code,'MODEL_PROXY_RUNTIME_UNBOUND');
+  assert.equal(result.state.preflightWarnings[0].code,'MODEL_PROXY_PREFLIGHT_UNBOUND');
+  assert.equal(result.rows[2].error.code,'DESKTOP_CIRCUIT_OPEN');
+  assert.equal(result.state.desktopCircuit.cancelledBeforeStart,1);
+  assert.equal(result.state.status,'stopped');
+  assert.equal(result.exitCode,2);
+});
+
 test('connection failure saves a per-case diagnostic and releases the desktop for a later run',async t=>{
   const cfg=await fixture(t);
   const failures=[];

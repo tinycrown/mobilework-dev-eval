@@ -6,6 +6,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { createConnection } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { checkLinuxSandbox } from './linux-sandbox.mjs';
 import { loadConfig } from './config.mjs';
 import { observeDevOutput } from './dev-service-timing.mjs';
 
@@ -53,13 +54,19 @@ const onSignal=()=>{
 process.once('SIGINT',onSignal);
 process.once('SIGTERM',onSignal);
 try {
-  const {values}=parseArgs({options:{config:{type:'string'},'compiled-renderer':{type:'boolean'}}});
-  const config=await loadConfig(values.config);
+  const {values}=parseArgs({options:{config:{type:'string'},'client-root':{type:'string'},'compiled-renderer':{type:'boolean'}}});
+  const config=await loadConfig(values.config,values['client-root'] ? {clientRoot:path.resolve(values['client-root'])} : {});
   const endpoint=new URL(config.cdpUrl);
   await access(path.join(config.clientRoot,'apps/desktop/scripts/electron-dev.mjs'));
   const occupied=await portIsOpen(endpoint.hostname.replace(/^\[|\]$/g,''),Number(endpoint.port));
-  if(occupied)throw Error('调试端口已在使用。若已打开目标客户端，可直接双击「一键测试.cmd」。');
+  if(occupied)throw Error('调试端口已在使用。若已打开目标客户端，请用 node src/main.mjs --probe 核对运行实例。');
   const env={...process.env,MOBILEWORK_DEV_MODE:'1',MOBILEWORK_UNSAFE_REMOTE_DEBUG:'1',MOBILEWORK_ELECTRON_REMOTE_DEBUG_PORT:endpoint.port};
+  if (process.platform==='linux') {
+    const target = await checkLinuxSandbox(config.clientRoot,env);
+    env.MOBILEWORK_ENV=target.mode;
+    env.MOBILEWORK_SANDBOX_EDITION=target.edition;
+    console.log('[预检] MOBILEWORK_ENV='+target.mode+'，'+target.service+' active，127.0.0.1:'+target.port+' 可连接。gRPC 就绪由 Coder 启动时确认。');
+  }
   const bun = process.platform === 'win32' ? 'bun.exe' : 'bun';
   try {
     execFileSync(bun, ['--version'], { env, windowsHide: true, stdio: 'ignore' });
