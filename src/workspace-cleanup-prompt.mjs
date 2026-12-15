@@ -88,3 +88,61 @@ export async function promptAndCleanWorkspaces({
     failed,
   };
 }
+
+export async function cleanPeriodicWorkspaces({
+  client,
+  signal,
+  excludeIds = [],
+  log = console.log,
+  completedDesktopCount = 0,
+  interval = 10,
+} = {}) {
+  if (!client || typeof client.listQaWorkspaces !== 'function' || typeof client.removeQaWorkspaces !== 'function') {
+    return { action: 'unsupported', completedDesktopCount, interval };
+  }
+  const excluded = new Set((excludeIds ?? []).filter(Boolean));
+  let inventory;
+  try {
+    inventory = await client.listQaWorkspaces(signal);
+  } catch (error) {
+    signal?.throwIfAborted();
+    log(`周期清理提示：第 ${completedDesktopCount} 个桌面用例后读取工作区列表失败（${error?.message ?? String(error)}），跳过本次清理继续续跑。`);
+    return { action: 'list-failed', completedDesktopCount, interval, error: error?.message ?? String(error) };
+  }
+
+  const qaList = filterRemovableQaWorkspaces(inventory?.qaWorkspaces ?? inventory?.items ?? [])
+    .filter(item => !excluded.has(item.id));
+  const total = Number.isFinite(inventory?.total) ? inventory.total : qaList.length;
+  if (qaList.length === 0) {
+    return { action: 'none', completedDesktopCount, interval, total, qaCount: 0 };
+  }
+
+  log(`已完成 ${completedDesktopCount} 个桌面用例（每 ${interval} 题自动清理），正在清理 ${qaList.length} 个历史 QA 工作区登记后继续续跑...`);
+  try {
+    const result = await client.removeQaWorkspaces(qaList.map(item => item.id), signal);
+    const removed = Number(result?.removed ?? 0);
+    const failed = Number(result?.failed ?? 0);
+    log(`周期工作区清理完成：成功 ${removed} 个${failed ? `，失败 ${failed} 个` : ''}（磁盘文件与个人工作区已保留），继续下一题。`);
+    return {
+      action: 'cleaned',
+      completedDesktopCount,
+      interval,
+      total,
+      qaCount: qaList.length,
+      removed,
+      failed,
+      at: Date.now(),
+    };
+  } catch (error) {
+    signal?.throwIfAborted();
+    log(`周期清理提示：清理工作区时发生异常（${error?.message ?? String(error)}），跳过本次清理继续续跑。`);
+    return {
+      action: 'remove-failed',
+      completedDesktopCount,
+      interval,
+      total,
+      qaCount: qaList.length,
+      error: error?.message ?? String(error),
+    };
+  }
+}

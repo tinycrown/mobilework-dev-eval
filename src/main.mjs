@@ -41,6 +41,7 @@ try {
     'perf-cooldown': { type: 'string' },
     'clean-workspaces': { type: 'boolean' },
     'keep-workspaces': { type: 'boolean' },
+    'clean-workspace-every': { type: 'string' },
     plan: { type: 'boolean' }, probe: { type: 'boolean' }, help: { type: 'boolean' },
   } });
   if (values.help) {
@@ -56,6 +57,7 @@ try {
     console.log('  --perf-interval <毫秒> 资源采样周期，默认 5000（精细采样可设 1000）。');
     console.log('  --perf-cooldown <秒列表> 批次结束后资源回落观测时间点，如 30,60（不计入业务耗时）。');
     console.log('  --clean-workspaces / --keep-workspaces 测试前自动清理或保留历史 QA 工作区登记（交互终端默认会弹窗询问）。');
+    console.log('  --clean-workspace-every <整数> 每跑完 N 个桌面用例自动清理一次历史 QA 工作区登记并续跑，默认 10（0 表示关闭）。');
   } else if (values.list) {
     listContracts();
   } else {
@@ -64,6 +66,7 @@ try {
     const overrides = {};
     if (values['clean-workspaces']) overrides.cleanWorkspaces = true;
     if (values['keep-workspaces']) overrides.cleanWorkspaces = false;
+    if (values['clean-workspace-every'] !== undefined) overrides.cleanWorkspaceEvery = Number(values['clean-workspace-every']);
     if (values['question-mode'] !== undefined) overrides.questionMode = values['question-mode'];
     if (values['question-timeout-seconds'] !== undefined) overrides.questionTimeoutSeconds = Number(values['question-timeout-seconds']);
     if (values['approval-assist'] !== undefined) overrides.approvalAssist = values['approval-assist'];
