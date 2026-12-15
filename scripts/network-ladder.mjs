@@ -74,7 +74,7 @@ try{
     const ids=qa.map(w=>w.id);
     for(let attempt=0;attempt<60;attempt++){
       const ready=await evaluateHere(async ids=>{
-        const a=await window.__MOBILEWORK_ELECTRON__.invokeDesktop('openworkServerInfo');
+        const a=await window.__MOBILEWORK_ELECTRON__.invokeDesktop('mobileworkServerInfo').catch(e=>/not implemented/i.test(String(e?.diagnosticMessage||e?.message||''))?window.__MOBILEWORK_ELECTRON__.invokeDesktop('openworkServerInfo'):Promise.reject(e));
         return ids.every(id=>a.lease?.workspaces?.some(w=>w.id===id));
       },ids);
       if(ready)break;
@@ -108,7 +108,7 @@ try{
         const scheduled=Date.now()+300;
         const [renderer,direct]=await Promise.all([
           evaluateHere(async(expected,origin,ids,scheduled)=>{
-            const b=await window.__MOBILEWORK_ELECTRON__.invokeDesktop('openworkServerInfo');
+            const b=await window.__MOBILEWORK_ELECTRON__.invokeDesktop('mobileworkServerInfo').catch(e=>/not implemented/i.test(String(e?.diagnosticMessage||e?.message||''))?window.__MOBILEWORK_ELECTRON__.invokeDesktop('openworkServerInfo'):Promise.reject(e));
             if(document.hidden||new URL(b.baseUrl).origin!==origin||localStorage.getItem('openwork.react.activeWorkspace')!==expected||
               document.querySelector('button[aria-label="停止"]')||!ids.every(id=>b.lease?.workspaces?.some(w=>w.id===id)))
               return {changed:true};
@@ -158,7 +158,7 @@ try{
       const started=Date.now();
       const [browser,direct]=await Promise.all([
         evaluateHere(async (expected,origin)=>{
-          const b=await window.__MOBILEWORK_ELECTRON__.invokeDesktop('openworkServerInfo');
+          const b=await window.__MOBILEWORK_ELECTRON__.invokeDesktop('mobileworkServerInfo').catch(e=>/not implemented/i.test(String(e?.diagnosticMessage||e?.message||''))?window.__MOBILEWORK_ELECTRON__.invokeDesktop('openworkServerInfo'):Promise.reject(e));
           if(document.hidden||new URL(b.baseUrl).origin!==origin||localStorage.getItem('openwork.react.activeWorkspace')!==expected||
             !b.lease?.workspaces?.some(w=>w.id===expected))return {changed:true};
           const headers={Authorization:'Bearer '+(b.ownerToken||b.clientToken),'X-MW-Registry-Epoch':b.lease.registryEpoch};

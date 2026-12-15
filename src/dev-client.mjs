@@ -38,9 +38,9 @@ export function followupReadRecoveryRoute(row) {
     !Number.isFinite(current.submitted_at) || (current.sessionId && current.sessionId!==previous.sessionId))return null;
   return '#/workspace/'+encodeURIComponent(row.workspaceId)+'/session/'+encodeURIComponent(previous.sessionId);
 }
-const bridge = (name, fields) => '(async()=>{try{const b=await window.__MOBILEWORK_ELECTRON__.invokeDesktop('+JSON.stringify(name)+');if(!b)return null;return '+fields+'}catch(e){if(e instanceof Error)throw e;let detail="";try{detail=e&&typeof e==="object"?[e.code,e.causeCode,e.diagnosticMessage||e.message||e.error].filter(Boolean).join(": ")||JSON.stringify(e):String(e);}catch{detail=String(e);}throw new Error("desktop bridge "+'+JSON.stringify(name)+'+" failed: "+detail);}})()';
-const buildProbe = bridge('appBuildInfo','({version:b.version,productVersion:b.productVersion,gitSha:b.gitSha,devMode:b.openworkDevMode})');
-const serverProbe = bridge('openworkServerInfo','({running:b.running,baseUrl:b.baseUrl,token:b.ownerToken||b.clientToken,hostToken:b.hostToken,registryEpoch:b.lease?.registryEpoch,serverInstanceId:b.serverInstanceId,identity:b.identity})');
+const bridge = (names, fields) => '(async()=>{const list='+JSON.stringify(Array.isArray(names)?names:[names])+';let last;for(let i=0;i<list.length;i++){try{const b=await window.__MOBILEWORK_ELECTRON__.invokeDesktop(list[i]);if(!b)return null;return '+fields+'}catch(e){last=e;const msg=String(e?.diagnosticMessage||e?.message||"");if(i+1<list.length&&/not implemented/i.test(msg))continue;if(e instanceof Error)throw e;let detail="";try{detail=e&&typeof e==="object"?[e.code,e.causeCode,e.diagnosticMessage||e.message||e.error].filter(Boolean).join(": ")||JSON.stringify(e):String(e);}catch{detail=String(e);}throw new Error("desktop bridge "+list[i]+" failed: "+detail);}}throw last;})()';
+const buildProbe = bridge('appBuildInfo','({version:b.version,productVersion:b.productVersion,gitSha:b.gitSha,devMode:b.openworkDevMode??b.mobileworkDevMode})');
+const serverProbe = bridge(['mobileworkServerInfo','openworkServerInfo'],'({running:b.running,baseUrl:b.baseUrl,token:b.ownerToken||b.clientToken,hostToken:b.hostToken,registryEpoch:b.lease?.registryEpoch,serverInstanceId:b.serverInstanceId,identity:b.identity})');
 const deadlineSources = new WeakMap();
 export function deadline(ms, signal) {
   const timeout = AbortSignal.timeout(ms);
@@ -155,7 +155,7 @@ export async function serverApi(client, signal, waitMs, startupScope=signal) {
   }
   const origin=loopbackUrl(snapshot.baseUrl).origin;
   const credentials={Authorization:'Bearer '+snapshot.token};
-  if(snapshot.hostToken)credentials['X-OpenWork-Host-Token']=snapshot.hostToken;
+  if(snapshot.hostToken){credentials['X-OpenWork-Host-Token']=snapshot.hostToken;credentials['X-MobileWork-Host-Token']=snapshot.hostToken;}
   let epoch=snapshot.registryEpoch;
   async function send(method,route,data,requestSignal,{retry,receipt}) {
     const u=new URL(route,origin);
@@ -257,7 +257,7 @@ function compactNetworkRows(rows) {
 
 async function awaitPublishedWorkspaces(client, ids, signal) {
   // registerLocalWorkspace publishes a new registry generation asynchronously to the dev shell.
-  const expr='(async(ids)=>{const info=await window.__MOBILEWORK_ELECTRON__.invokeDesktop("openworkServerInfo");const items=info?.lease?.workspaces;return Array.isArray(items)&&ids.every(id=>items.some(w=>w.id===id));})('+JSON.stringify(ids)+')';
+  const expr='(async(ids)=>{const invoke=async()=>{try{return await window.__MOBILEWORK_ELECTRON__.invokeDesktop("mobileworkServerInfo");}catch(e){if(/not implemented/i.test(String(e?.diagnosticMessage||e?.message||"")))return window.__MOBILEWORK_ELECTRON__.invokeDesktop("openworkServerInfo");throw e;}};const info=await invoke();const items=info?.lease?.workspaces;return Array.isArray(items)&&ids.every(id=>items.some(w=>w.id===id));})('+JSON.stringify(ids)+')';
   const leaseSignal=deadline(20000,signal);
   try{
     while(!leaseSignal.aborted){

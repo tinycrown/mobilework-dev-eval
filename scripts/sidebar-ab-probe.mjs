@@ -62,7 +62,11 @@ try {
     let nodeEventLoopLag;
     elMonitor.start();
     const probe = await evalFn(async (origin, probeTag, expectedIds, desired) => {
-      const b = await window.__MOBILEWORK_ELECTRON__.invokeDesktop('openworkServerInfo');
+      const b = await window.__MOBILEWORK_ELECTRON__.invokeDesktop('mobileworkServerInfo').catch(e =>
+        /not implemented/i.test(String(e?.diagnosticMessage || e?.message || ''))
+          ? window.__MOBILEWORK_ELECTRON__.invokeDesktop('openworkServerInfo')
+          : Promise.reject(e)
+      );
       if (document.hidden || new URL(b.baseUrl).origin !== origin) {
         return { valid: false, error: 'window-hidden-or-origin-mismatch' };
       }

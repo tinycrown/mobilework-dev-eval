@@ -6,6 +6,7 @@ import {execFile,spawn} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import {mkdtemp,mkdir,writeFile,readFile,rm} from 'node:fs/promises';
+import {runInNewContext} from 'node:vm';
 import os from 'node:os';
 import path from 'node:path';
 import {runCampaign} from '../src/campaign.mjs';
@@ -19,6 +20,31 @@ test('the editor alone cannot qualify a desktop still connecting to the workspac
   assert.equal(canAttachDesktop({...status,workspaceService:'ready'}),true);
   assert.equal(canAttachDesktop({...status,workspaceService:'unobserved'}),true);
   assert.equal(canAttachDesktop({...status,login:true,workspaceService:'ready'}),false);
+});
+
+test('serverApi supports both mobileworkServerInfo and legacy openworkServerInfo IPC names', async () => {
+  const payload={running:true,baseUrl:'http://127.0.0.1:43210',ownerToken:'tok',hostToken:'ht',
+    lease:{registryEpoch:'ep:1'},serverInstanceId:'srv-1',identity:{accountId:'a',authSessionId:'s',identityGeneration:1}};
+  for (const supported of ['mobileworkServerInfo','openworkServerInfo']) {
+    const called=[];
+    const client={async send(method,params){
+      assert.equal(method,'Runtime.evaluate');
+      const value=await runInNewContext(params.expression,{
+        window:{__MOBILEWORK_ELECTRON__:{async invokeDesktop(name){
+          called.push(name);
+          if(name===supported) return payload;
+          throw {type:'mobilework-ipc-error-v1',code:'MW109000001',causeCode:'mobilework:desktop',
+            diagnosticMessage:'Electron desktop bridge method is not implemented yet: '+name};
+        }}},
+      });
+      return {result:{value}};
+    }};
+    const api=await serverApi(client,new AbortController().signal,2000);
+    assert.equal(api.origin,'http://127.0.0.1:43210');
+    assert.deepEqual(called, supported==='mobileworkServerInfo'
+      ? ['mobileworkServerInfo']
+      : ['mobileworkServerInfo','openworkServerInfo']);
+  }
 });
 
 test('续问缺少受理回执时，只允许重新读取上一已结算轮的会话',()=>{
