@@ -383,7 +383,31 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
       if(mode==='run') {
         const trackFailure=trackDesktopFailures();
         const periodicCleanupInterval = config.cleanWorkspaces === false ? 0 : (config.cleanWorkspaceEvery ?? 10);
-        let desktopCasesSinceCleanup = 0, completedDesktopCases = 0;
+        const desktopRows = [];
+        let lastCleanupCount = 0;
+        async function cleanupBeforeNextDesktop() {
+          if (!periodicCleanupInterval || !client?.healthy || permanentDesktopError || pendingDesktop ||
+              state.desktopTransitionGuard || state.desktopCircuit || state.flowErrorStop) return;
+          // A late readback can settle the previous row between iterations.
+          const completed = desktopRows.filter(row => row.status === 'completed');
+          if (completed.length - lastCleanupCount < periodicCleanupInterval) return;
+          signal.throwIfAborted();
+          const details = {completedDesktopCount:completed.length, interval:periodicCleanupInterval};
+          let entry;
+          try {
+            entry = await cleanPeriodicWorkspaces({client, signal, log, runDir, rows:completed, ...details});
+          } catch (error) {
+            signal.throwIfAborted();
+            if (error.code !== 'DESKTOP_TARGET_CHANGED') throw error;
+            permanentDesktopError = Object.assign(error, {blocked:true});
+            await closeDesktop();
+            entry = {...details, at:Date.now(), action:'target-changed', error:errorDetail(error)};
+            log('清理期间桌面登录身份或服务变化，停止使用原连接。');
+          }
+          lastCleanupCount = completed.length;
+          (state.workspaceCleanupHistory ??= []).push(entry);
+          await persistReport();
+        }
         for(const [i,job] of jobs.entries()) {
           signal.throwIfAborted();
           const row=rows[i];
@@ -429,6 +453,12 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
             await persistReport();
             log('['+job.case_id+'] 受阻：'+row.reason);
             continue;
+          }
+          // Only a runnable desktop case may trigger cleanup, after all stop/transition gates.
+          if (usesDesktop(job)) {
+            await cleanupBeforeNextDesktop();
+            signal.throwIfAborted();
+            desktopRows.push(row);
           }
           row.status='running'; row.started_at=Date.now();
           try { await perfSampler?.enterCase(job.case_id, 'running'); } catch { /* isolated */ }
@@ -518,25 +548,6 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
             await persistReport();
           }
           log('['+job.case_id+'] '+row.status+' / '+row.grading.business+' / '+row.grading.evidence);
-          if (usesDesktop(job)) {
-            desktopCasesSinceCleanup++;
-            completedDesktopCases++;
-            const hasMoreDesktop = jobs.slice(i + 1).some(next => !next.blockedReason && usesDesktop(next));
-            if (periodicCleanupInterval > 0 && desktopCasesSinceCleanup >= periodicCleanupInterval &&
-                hasMoreDesktop && !signal.aborted && !pendingDesktop && !state.desktopCircuit &&
-                !state.flowErrorStop && client?.healthy) {
-              desktopCasesSinceCleanup = 0;
-              const entry = await cleanPeriodicWorkspaces({
-                client,
-                signal,
-                log,
-                completedDesktopCount: completedDesktopCases,
-                interval: periodicCleanupInterval,
-              });
-              state.workspaceCleanupHistory ??= [];
-              state.workspaceCleanupHistory.push(entry);
-            }
-          }
         }
         signal.throwIfAborted();
         if (pendingDesktop && (pendingDesktopReplyRecovery(pendingDesktop.job, pendingDesktop.row) ||

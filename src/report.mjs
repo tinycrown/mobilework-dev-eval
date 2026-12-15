@@ -218,6 +218,20 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
   if (state.approvalAssist) {
     lines.push('', '已启用审批辅助模式（--approval-assist）：完全访问模式下若自动审批超时退回手工，脚本在通过安全门禁后仅代点一次「允许一次」以继续采集后续链路；但自动审批失败仍独立记录，且该用例 strictPassed 强制为 false。');
   }
+  const cleanups = [state.workspaceCleanup,...(state.workspaceCleanupHistory ?? [])]
+    .filter(entry => entry && !['none','unsupported','skipped-noninteractive','skipped-by-flag','kept'].includes(entry.action));
+  if (cleanups.length) {
+    const actions = {cleaned:'完成',partial:'部分完成','list-failed':'读取失败','remove-failed':'移除失败',
+      unverified:'未确认',protected:'已保护','target-changed':'身份或服务变化'};
+    lines.push('', '### QA 工作区登记清理', '',
+      '| 时点 | 状态 | 确认移除 | 失败 | 未确认 | 受保护 |', '|---|---|---:|---:|---:|---:|');
+    for (const entry of cleanups) {
+      const when = entry.completedDesktopCount ? '完成 '+entry.completedDesktopCount+' 道桌面题后' : '启动前';
+      const counts = [entry.removed,entry.failed,entry.unverified,entry.protectedCount].map(n => n ?? '—');
+      lines.push('| '+[when,actions[entry.action] ?? entry.action,...counts].join(' | ')+' |');
+    }
+    lines.push('');
+  }
   if (state.target?.rendererBundle === 'compiled') lines.push('', '使用编译后的客户端前端。');
   if (state.promptAdjustments?.length) lines.push('', '补充交付要求 · '+state.promptAdjustments.join('、'));
   if (state.target?.rendererBundle === 'vite-dev') lines.push('', '使用 Vite 开发前端。');

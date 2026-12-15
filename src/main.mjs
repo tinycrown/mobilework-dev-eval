@@ -56,8 +56,9 @@ try {
     console.log('  桌面首发自动采集。工作区梯度与冷解压独立执行，参见 npm run perf:all 和 docs/发送与解压专项.md。');
     console.log('  --perf-interval <毫秒> 资源采样周期，默认 5000（精细采样可设 1000）。');
     console.log('  --perf-cooldown <秒列表> 批次结束后资源回落观测时间点，如 30,60（不计入业务耗时）。');
-    console.log('  --clean-workspaces / --keep-workspaces 测试前自动清理或保留历史 QA 工作区登记（交互终端默认会弹窗询问）。');
-    console.log('  --clean-workspace-every <整数> 每跑完 N 个桌面用例自动清理一次历史 QA 工作区登记并续跑，默认 10（0 表示关闭）。');
+    console.log('  --clean-workspaces 启动前清理当前输出目录下已核验的历史测试登记。交互终端默认询问。');
+    console.log('  --keep-workspaces 同时禁用启动清理和周期清理。');
+    console.log('  --clean-workspace-every <整数> 每完成 N 个桌面用例，在下道桌面题启动前清理本批已结算登记，默认 10，0 仅关闭周期清理。');
   } else if (values.list) {
     listContracts();
   } else {

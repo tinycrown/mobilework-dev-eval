@@ -12,7 +12,7 @@ import {readSessionQuestions,reconcileQuestionReplies} from './question-assist.m
 import {cleanupQuestion} from './question-timeout.mjs';
 import {firstSendCapture} from './desktop-send-capture.mjs';
 import {checkLateApproval} from './late-approval.mjs';
-import {filterRemovableQaWorkspaces} from './workspace-cleanup-prompt.mjs';
+import {qaWorkspaceName} from './workspace-cleanup-prompt.mjs';
 
 const shellProbe = `({bridge:typeof window.__MOBILEWORK_ELECTRON__?.invokeDesktop==="function",
   vite:!!document.querySelector('script[src*="/@vite/client"]'),
@@ -232,6 +232,7 @@ async function ownWorkspace(api,folder,runDir,name,signal) {
     return items.find(w=>typeof w.path==='string' && path.relative(actual,w.path)==='');
   };
   let ws=await find();
+  const created=!ws;
   if(!ws){
     // Registration can succeed before a connection failure. Reconcile before reporting failure.
     try{await api.request('POST','/workspaces/local',{name,folderPath:actual},signal);}
@@ -239,7 +240,7 @@ async function ownWorkspace(api,folder,runDir,name,signal) {
     ws??=await find();
   }
   if(!ws?.id||ws.workspaceType==='remote')throw Error('新建测试工作区未在本地登记表中出现');
-  return {id:ws.id,path:actual,inventory};
+  return {id:ws.id,path:actual,inventory,created};
 }
 
 function compactNetworkRows(rows) {
@@ -653,24 +654,13 @@ export async function connectDev(config,{signal=new AbortController().signal,att
         const list = await currentApi.request('GET', '/workspaces', undefined, scoped);
         const items = list?.items ?? list?.workspaces;
         if (!Array.isArray(items)) throw Error('工作区登记接口缺少列表');
-        return { total: items.length, qaWorkspaces: filterRemovableQaWorkspaces(items) };
+        return {items};
       },
-      async removeQaWorkspaces(ids, removeSignal = signal) {
-        if (!Array.isArray(ids) || !ids.length) return { removed: 0, failed: 0 };
-        const currentApi = await serverApi(client, signal, config.connectTimeoutMs, deadline(10000, removeSignal));
+      async removeQaWorkspace(id, removeSignal = signal) {
+        const scoped = deadline(10000, removeSignal);
+        const currentApi = await serverApi(client, signal, config.connectTimeoutMs, scoped);
         if (!sameServerBinding(api, currentApi)) throw blocked('清理工作区时发现测试窗口登录身份或工作区服务变化', 'DESKTOP_TARGET_CHANGED');
-        let removed = 0, failed = 0;
-        for (const id of ids) {
-          removeSignal?.throwIfAborted();
-          try {
-            await currentApi.request('DELETE', '/workspaces/' + encodeURIComponent(id), undefined, deadline(10000, removeSignal));
-            removed++;
-          } catch {
-            removeSignal?.throwIfAborted();
-            failed++;
-          }
-        }
-        return { removed, failed };
+        return currentApi.request('DELETE', '/workspaces/' + encodeURIComponent(id), undefined, scoped);
       },
       async readMessageConflict(requestId,origin) {
         if(closed||!client?.healthy||origin!==api.origin)return null;
@@ -748,11 +738,12 @@ export async function connectDev(config,{signal=new AbortController().signal,att
               throw blocked('原测试窗口的登录身份或工作区服务已变化','DESKTOP_TARGET_CHANGED');
             }
             api=current;
-            const ws=await ownWorkspace(api,job.workspace,config.runDir,'QA '+job.case_id+' '+job.run_id.slice(0,8),local);
+            const ws=await ownWorkspace(api,job.workspace,config.runDir,qaWorkspaceName(job),local);
             if(!inventoryReported && ws.inventory){inventoryReported=true;onWorkspacesObserved(ws.inventory);}
             row.workspaceId=ws.id;
-            const peer=job.peerWorkspace?await ownWorkspace(api,job.peerWorkspace,config.runDir,'QA '+job.case_id+' B '+job.run_id.slice(0,8),local):null;
-            if(peer)row.peerWorkspaceId=peer.id;
+            row.workspaceCreated=ws.created;
+            const peer=job.peerWorkspace?await ownWorkspace(api,job.peerWorkspace,config.runDir,qaWorkspaceName(job,true),local):null;
+            if(peer){row.peerWorkspaceId=peer.id;row.peerWorkspaceCreated=peer.created;}
             return {ws,peer};
           });
           await save();
