@@ -29,7 +29,7 @@ async function sourceFile(root, relative, datasetRoot) {
   return actual;
 }
 
-function promptsFor(c, job) {
+function promptsFor(c, job, config = {}) {
   const prompts = [...(c.input?.prompts ?? (c.input?.prompt ? [c.input.prompt] : []))];
   if (c.case_id === 'SES-02') prompts.unshift('测试柜编号为 BOX-281，请回复收到。');
   // The scorer requires the exact Markdown filename but the original prompt
@@ -40,12 +40,15 @@ function promptsFor(c, job) {
     prompts[0]+='\n请将处置复盘以 Markdown 格式保存到输出目录，文件名为「处置复盘.md」。';
     job.prompt_adjustment='OPS-C03 指定处置复盘.md';
   }
+  const webBaseUrl = config.webBaseUrl ?? process.env.MW_EVAL_WEB_BASE_URL ?? null;
   return prompts.map(prompt => {
     const text = c.input.variant_prompt ? c.input.variant_prompt + '\n' + prompt : prompt;
-    return text
+    let resolved = text
       .replaceAll('{{INPUT_DIR}}', () => job.input_dir)
       .replaceAll('{{OUTPUT_DIR}}', () => job.output_dir)
       .replaceAll('{{CASE}}', () => job.workspace);
+    if (webBaseUrl) resolved = resolved.replaceAll('{{WEB_BASE_URL}}', () => String(webBaseUrl).replace(/\/+$/, ''));
+    return resolved;
   });
 }
 
@@ -114,7 +117,16 @@ export async function prepareCases(config, runDir) {
     if (conversation.has(id) && (c.driver !== 'conversation' || c.source !== 'mobilework-v1.1')) {
       job.blockedReason = '同名用例的来源或驱动与已支持的内部对话题不符。';
     }
-    job.prompts = promptsFor(c,job);
+    job.prompts = promptsFor(c, job, config);
+    // Reject prompts with unresolved template placeholders (e.g. {{WEB_BASE_URL}}) before sending to model.
+    if (!job.blockedReason && (conversation.has(id) || job.generic_driver)) {
+      const unresolved = [...new Set(job.prompts.flatMap(p =>
+        typeof p === 'string' ? [...p.matchAll(/\{\{[A-Z0-9_]+\}\}/g)].map(m => m[0]) : []
+      ))];
+      if (unresolved.length) {
+        job.blockedReason = '题面包含未解析的模板占位符（' + unresolved.join(', ') + '），需配置对应测试前置环境后再运行。';
+      }
+    }
     // Give ordinary multi-turn dialogues a budget for each required turn.
     const rounds = (conversation.has(id) || job.generic_driver) ? Math.max(1, job.prompts.length) : 1;
     // A late, verified delegation can receive one bounded approval window.

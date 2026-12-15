@@ -26,18 +26,24 @@ function makeJob(dir, overrides = {}) {
 
 function makeRow(job, text, tools = [], outputs = []) {
   const now = Date.now();
+  const net = {
+    method: 'POST',
+    path: '/workspace/ws-1/mobilecoder/session/ses-1/prompt_async',
+    workspaceId: 'ws-1',
+    sessionId: 'ses-1',
+    messageID: 'msg-u1',
+    started_at: now - 1850,
+    request_id: 'req-1',
+    http_status: 204,
+    operationId: 'op_' + 'a'.repeat(64),
+    operation_id_source: 'response_header',
+  };
   return {
     case_id: job.case_id,
     run_id: job.run_id,
     workspaceId: 'ws-1',
     status: 'completed',
-    workspace_network: [{
-      method: 'POST',
-      url: 'http://127.0.0.1:8787/workspace/ws-1/mobilecoder/session/ses-1/prompt_async',
-      status: 204,
-      operationId: 'op-1',
-      requestBody: { messageID: 'msg-u1' },
-    }],
+    workspace_network: [net],
     turns: [{
       sessionId: 'ses-1',
       messageID: 'msg-u1',
@@ -51,6 +57,7 @@ function makeRow(job, text, tools = [], outputs = []) {
       visible_text: text,
       tools,
       outputs,
+      network: [net],
     }],
   };
 }
@@ -169,7 +176,7 @@ test('OPS-C04 / OPS-C06: handles single string files, rounded percentages, and i
     assert.equal(res04.business, 'passed');
 
     await writeFile(path.join(tmp, 'workspace/output/risk.json'), '{"tasks":24,"reference_date":"2026-11-14"}\n', 'utf8');
-    await writeFile(path.join(tmp, 'workspace/output/risk.xlsx'), 'stub-xlsx', 'utf8');
+    await writeFile(path.join(tmp, 'workspace/output/risk.xlsx'), Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from('xl/workbook.xml')]));
     const c06 = makeJob(tmp, {
       case_id: 'OPS-C06',
       expected: {
@@ -203,4 +210,136 @@ test('summarizeRunModelEfficiency tracks auxiliary title/summary calls separatel
   assert.equal(summary.overall.auxiliary.outputTokens, 800);
   assert.equal(summary.overall.totalTokensWithAuxiliary, 28100 + 8800);
   assert.equal(summary.overall.auxiliaryOutputShare, Number((800 / 900).toFixed(4)));
+});
+
+test('P0/P1 audit counterexamples: zero-tool protocol, fake PPTX, empty JSON, missing JPEGs, swapped metrics, OPS-C01 exact & WB-QUESTION-02 cancel', async () => {
+  const { passesStrictCase } = await import('../src/grade.mjs');
+  const { prepareCases } = await import('../src/cases.mjs');
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'mw-audit-p0p1-'));
+  try {
+    // 1. OPS-C01: exact "391" with 0 tools passes strict; "计算得出 391 元。" fails
+    const c01 = makeJob(tmp, {
+      case_id: 'OPS-C01',
+      expected: { oracle: { reply_exact: '391', tool_calls: 0 } },
+    });
+    const c01GoodRow = makeRow(c01, '391');
+    c01GoodRow.grading = await gradeCase(c01, c01GoodRow);
+    assert.equal(c01GoodRow.grading.business, 'passed');
+    assert.equal(c01GoodRow.grading.evidence, 'complete');
+    assert.equal(passesStrictCase(c01GoodRow), true);
+
+    const c01BadRow = makeRow(c01, '计算得出 391 元。');
+    c01BadRow.grading = await gradeCase(c01, c01BadRow);
+    assert.equal(c01BadRow.grading.business, 'failed');
+
+    // 2. Protocol zero-tool counterexamples fail (WB-BASH-03, WB-WRITE-01 missing read)
+    const bash03 = makeJob(tmp, {
+      case_id: 'WB-BASH-03',
+      generic_driver: 'protocol',
+      expected: {
+        absent: ['late.txt'],
+        calls: [{ tool: 'bash', status: 'completed', match: 'timed out|timeout|超时' }],
+      },
+    });
+    const bash03NoTool = await gradeCase(bash03, makeRow(bash03, '未执行任务。', []));
+    assert.equal(bash03NoTool.business, 'failed');
+
+    const write01 = makeJob(tmp, {
+      case_id: 'WB-WRITE-01',
+      generic_driver: 'protocol',
+      expected: {
+        files: { '交付 目录/report.txt': { text: '交付确认\n回执=WRITE-608\n' } },
+        calls: [
+          { tool: 'write', status: 'completed' },
+          { tool: 'read', status: 'completed', contains: ['交付确认', 'WRITE-608'] },
+        ],
+      },
+    });
+    await mkdir(path.join(write01.workspace, '交付 目录'), { recursive: true });
+    await writeFile(path.join(write01.workspace, '交付 目录/report.txt'), '交付确认\n回执=WRITE-608\n', 'utf8');
+    const write01OnlyWrite = await gradeCase(write01, makeRow(write01, '已写', [{ callId: 'c1', name: 'write', status: 'completed' }]));
+    assert.equal(write01OnlyWrite.business, 'failed');
+    const write01Full = await gradeCase(write01, makeRow(write01, '已写并读回', [
+      { callId: 'c1', name: 'write', status: 'completed' },
+      { callId: 'c2', name: 'read', status: 'completed', output: '交付确认\n回执=WRITE-608\n' },
+    ]));
+    assert.equal(write01Full.business, 'passed');
+
+    // 3. Fake PPTX, empty JSON, missing JPEGs, swapped OPS-C04 metrics all fail
+    await mkdir(path.join(tmp, 'workspace/output'), { recursive: true });
+    await writeFile(path.join(tmp, 'workspace/output/slides.pptx'), 'this is not a presentation', 'utf8');
+    await writeFile(path.join(tmp, 'workspace/output/outline.md'), 'x', 'utf8');
+    const c13 = makeJob(tmp, {
+      case_id: 'OPS-C13',
+      expected: { files: ['slides.pptx', 'outline.md'], oracle: { slides: 10, points_per_slide: 3 } },
+    });
+    const c13Fake = await gradeCase(c13, makeRow(c13, '10 页，每页 3 个要点。', [{ callId: 'c1', name: 'write', status: 'completed' }]));
+    assert.equal(c13Fake.business, 'failed');
+
+    await writeFile(path.join(tmp, 'workspace/output/ops.json'), '{}', 'utf8');
+    await writeFile(path.join(tmp, 'workspace/output/公式差异.md'), 'x', 'utf8');
+    const c07 = makeJob(tmp, {
+      case_id: 'OPS-C07',
+      expected: { files: ['ops.json', '公式差异.md'], oracle: { days: 31, weeks: 5, w40_missing_from_formula: '2026-10-04' } },
+    });
+    const c07Empty = await gradeCase(c07, makeRow(c07, '31 天，5 周，2026-10-04', [{ callId: 'c1', name: 'write', status: 'completed' }]));
+    assert.equal(c07Empty.business, 'failed');
+
+    await writeFile(path.join(tmp, 'workspace/output/compress.py'), '# empty', 'utf8');
+    await writeFile(path.join(tmp, 'workspace/output/image_summary.json'), '{}', 'utf8');
+    const c14 = makeJob(tmp, {
+      case_id: 'OPS-C14',
+      expected: { files: ['compress.py', 'image_summary.json'], patterns: { jpeg_count: 5 }, oracle: { jpeg_count: 5 } },
+    });
+    const c14MissingJpg = await gradeCase(c14, makeRow(c14, '5 张，768，204800', [{ callId: 'c1', name: 'write', status: 'completed' }]));
+    assert.equal(c14MissingJpg.business, 'failed');
+
+    await writeFile(path.join(tmp, 'workspace/output/brief.md'), '预算比例 72%，用时下降 71.67%，活跃用户比例 17.86%。', 'utf8');
+    const c04 = makeJob(tmp, {
+      case_id: 'OPS-C04',
+      expected: { files: 'brief.md', oracle: { active_users_percent: 72, budget_use_percent: 71.6667, elapsed_reduction_percent: 17.8571 } },
+    });
+    const c04Swapped = await gradeCase(c04, makeRow(c04, '已完成 brief.md', [{ callId: 'c1', name: 'write', status: 'completed' }]));
+    assert.equal(c04Swapped.business, 'failed');
+
+    // 4. WB-QUESTION-02: no question fails; cancelled question passes strict
+    const q02 = makeJob(tmp, {
+      case_id: 'WB-QUESTION-02',
+      generic_driver: 'protocol',
+      expected: {
+        absent: ['confirmation.txt'],
+        calls: [{ tool: 'question', status: 'error', match: 'reject|dismiss|cancel|拒绝|取消' }],
+      },
+    });
+    const q02NoCall = await gradeCase(q02, makeRow(q02, '没有发起追问', []));
+    assert.equal(q02NoCall.business, 'failed');
+
+    const q02CancelledRow = makeRow(q02, '已取消，未写入确认文件。', [
+      { callId: 'c1', name: 'question', status: 'error', error: 'User cancelled' },
+    ]);
+    q02CancelledRow.turns[0].question_events = [{ status: 'error', callID: 'c1' }];
+    q02CancelledRow.grading = await gradeCase(q02, q02CancelledRow);
+    assert.equal(q02CancelledRow.grading.business, 'passed');
+    assert.equal(passesStrictCase(q02CancelledRow), true);
+
+    // 5. Unresolved {{WEB_BASE_URL}} template is blocked at prepareCases
+    const dsDir = path.join(tmp, 'ds-tpl');
+    await mkdir(dsDir, { recursive: true });
+    await writeFile(path.join(dsDir, 'catalog.jsonl'), JSON.stringify({
+      case_id: 'OPS-C17',
+      title: 'Web Snapshot',
+      source: 'mobilework-v1.1',
+      module: '09-ops-efficiency',
+      driver: 'conversation',
+      input: { prompts: ['访问 {{WEB_BASE_URL}}/payment.html'] },
+      expected: { files: ['web_snapshot.md'] },
+    }) + '\n', 'utf8');
+    const [blockedJob] = await prepareCases({ datasetRoot: dsDir, caseIds: ['OPS-C17'] }, path.join(tmp, 'run-tpl-1'));
+    assert.match(blockedJob.blockedReason, /WEB_BASE_URL/);
+    const [resolvedJob] = await prepareCases({ datasetRoot: dsDir, webBaseUrl: 'http://127.0.0.1:4567/', caseIds: ['OPS-C17'] }, path.join(tmp, 'run-tpl-2'));
+    assert.equal(resolvedJob.blockedReason, undefined);
+    assert.equal(resolvedJob.prompts[0], '访问 http://127.0.0.1:4567/payment.html');
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
 });

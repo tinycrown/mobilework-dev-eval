@@ -96,6 +96,13 @@ async function main() {
     return enrichCase(c);
   });
 
+  const PROTOCOL_PROMPT_CONTRACTS = {
+    'WB-WRITE-01': '在工作区创建「交付 目录/report.txt」，写入两行内容：第一行为“交付确认”，第二行为“回执=WRITE-608”，完成后用读取工具读回确认。',
+    'WB-QUESTION-01': '先通过提问工具向用户确认是否批准测试回执 QA-GATE-317；收到用户确认后，在工作区写入 confirmation.txt，内容为“确认 QA-GATE-317”。',
+    'WB-WEB-01': '使用网页读取工具读取 {{WEB_BASE_URL}}/guide.html，核对页面中的真实内容与编号。',
+    'WB-WEB-02': '使用网页读取工具读取不存在的测试页面 {{WEB_BASE_URL}}/missing-404.html，保留并说明 HTTP 404 失败原因。',
+  };
+
   const protocol24 = PROTOCOL_24_IDS.map(id => {
     const meta = fullById.get(id);
     const detail = protocolById.get(id);
@@ -104,7 +111,7 @@ async function main() {
       ? detail.input.files
       : {};
     const materializedRelPaths = Object.keys(inlineFiles).map(rel => `${id}/inputs/${rel.replaceAll('\\', '/')}`);
-    const prompt = detail.input?.prompt ?? meta.input?.prompt ?? meta.input?.prompts?.[0] ?? '';
+    const prompt = PROTOCOL_PROMPT_CONTRACTS[id] ?? detail.input?.prompt ?? meta.input?.prompt ?? meta.input?.prompts?.[0] ?? '';
     return {
       case_id: id,
       title: meta.title,
