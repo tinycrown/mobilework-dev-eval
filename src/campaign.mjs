@@ -12,6 +12,7 @@ import { existingTiming } from './dev-service-timing.mjs';
 import { inspectProduct, compareBuild } from './product.mjs';
 import { alignResourceSamplesToCases } from './perf-align.mjs';
 import { appendPerfHistory } from './perf-compare.mjs';
+import { promptAndCleanWorkspaces } from './workspace-cleanup-prompt.mjs';
 import { createPerfSampler } from './perf-sampler.mjs';
 import { lockClient } from './lock.mjs';
 import { isCdpUnavailable } from './lib-cdp.mjs';
@@ -193,7 +194,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
         isCdpBusy: () => Boolean(client?.interacting),
       });
       try { await perfSampler.start(); } catch { /* perf never blocks business run */ }
-      let permanentDesktopError, lastConnectError, originalDesktop;
+      let permanentDesktopError, lastConnectError, originalDesktop, workspaceCleanupChecked = false;
       async function getDesktop(attachSignal=signal) {
         attachSignal.throwIfAborted();
         if (permanentDesktopError) throw permanentDesktopError;
@@ -243,6 +244,15 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
           };
           state.target = target;
           lastConnectError = undefined;
+          if (mode === 'run' && !workspaceCleanupChecked) {
+            workspaceCleanupChecked = true;
+            state.workspaceCleanup = await promptAndCleanWorkspaces({
+              client,
+              config,
+              signal: attachSignal,
+              log,
+            });
+          }
           return client;
         } catch (error) {
           if (!originalDesktop && error.targetInfo) state.target = error.targetInfo;

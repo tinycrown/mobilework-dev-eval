@@ -15,6 +15,7 @@ export async function loadConfig(file = path.join(projectRoot, 'config.json'), o
   if (config.approvalAssist!==undefined && typeof config.approvalAssist!=='boolean') throw Error('approvalAssist 应为布尔值');
   if (typeof config.perf!=='boolean') throw Error('perf 应为布尔值');
   if (config.captureFirstSend !== undefined && typeof config.captureFirstSend!=='boolean') throw Error('captureFirstSend 应为布尔值');
+  if (config.cleanWorkspaces !== undefined && typeof config.cleanWorkspaces!=='boolean') throw Error('cleanWorkspaces 应为布尔值');
   if (!Number.isSafeInteger(config.perfIntervalMs) || config.perfIntervalMs<250 || config.perfIntervalMs>60000) {
     throw Error('perfIntervalMs 应为 250 到 60000 之间的正整数毫秒数');
   }

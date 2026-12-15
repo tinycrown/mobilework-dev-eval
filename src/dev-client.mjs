@@ -12,6 +12,7 @@ import {readSessionQuestions,reconcileQuestionReplies} from './question-assist.m
 import {cleanupQuestion} from './question-timeout.mjs';
 import {firstSendCapture} from './desktop-send-capture.mjs';
 import {checkLateApproval} from './late-approval.mjs';
+import {filterRemovableQaWorkspaces} from './workspace-cleanup-prompt.mjs';
 
 const shellProbe = `({bridge:typeof window.__MOBILEWORK_ELECTRON__?.invokeDesktop==="function",
   vite:!!document.querySelector('script[src*="/@vite/client"]'),
@@ -645,6 +646,32 @@ export async function connectDev(config,{signal=new AbortController().signal,att
       get healthy(){return !closed && client.healthy;},
       get connectionBinding(){return [targetInfo.targetId,targetInfo.origin,...api.binding];},
       probeHealth:({signal:probeSignal=signal,timeoutMs=1500}={})=>evaluate(client,healthProbe,{signal:probeSignal,timeoutMs}),
+      async listQaWorkspaces(listSignal = signal) {
+        const scoped = deadline(10000, listSignal);
+        const currentApi = await serverApi(client, signal, config.connectTimeoutMs, scoped);
+        if (!sameServerBinding(api, currentApi)) throw blocked('读取工作区列表时发现测试窗口登录身份或工作区服务变化', 'DESKTOP_TARGET_CHANGED');
+        const list = await currentApi.request('GET', '/workspaces', undefined, scoped);
+        const items = list?.items ?? list?.workspaces;
+        if (!Array.isArray(items)) throw Error('工作区登记接口缺少列表');
+        return { total: items.length, qaWorkspaces: filterRemovableQaWorkspaces(items) };
+      },
+      async removeQaWorkspaces(ids, removeSignal = signal) {
+        if (!Array.isArray(ids) || !ids.length) return { removed: 0, failed: 0 };
+        const currentApi = await serverApi(client, signal, config.connectTimeoutMs, deadline(10000, removeSignal));
+        if (!sameServerBinding(api, currentApi)) throw blocked('清理工作区时发现测试窗口登录身份或工作区服务变化', 'DESKTOP_TARGET_CHANGED');
+        let removed = 0, failed = 0;
+        for (const id of ids) {
+          removeSignal?.throwIfAborted();
+          try {
+            await currentApi.request('DELETE', '/workspaces/' + encodeURIComponent(id), undefined, deadline(10000, removeSignal));
+            removed++;
+          } catch {
+            removeSignal?.throwIfAborted();
+            failed++;
+          }
+        }
+        return { removed, failed };
+      },
       async readMessageConflict(requestId,origin) {
         if(closed||!client?.healthy||origin!==api.origin)return null;
         const {body,base64Encoded}=await client.send('Network.getResponseBody',{requestId},{timeoutMs:750});

@@ -39,6 +39,8 @@ try {
     perf: { type: 'boolean' },
     'perf-interval': { type: 'string' },
     'perf-cooldown': { type: 'string' },
+    'clean-workspaces': { type: 'boolean' },
+    'keep-workspaces': { type: 'boolean' },
     plan: { type: 'boolean' }, probe: { type: 'boolean' }, help: { type: 'boolean' },
   } });
   if (values.help) {
@@ -53,11 +55,15 @@ try {
     console.log('  桌面首发自动采集。工作区梯度与冷解压独立执行，参见 npm run perf:all 和 docs/发送与解压专项.md。');
     console.log('  --perf-interval <毫秒> 资源采样周期，默认 5000（精细采样可设 1000）。');
     console.log('  --perf-cooldown <秒列表> 批次结束后资源回落观测时间点，如 30,60（不计入业务耗时）。');
+    console.log('  --clean-workspaces / --keep-workspaces 测试前自动清理或保留历史 QA 工作区登记（交互终端默认会弹窗询问）。');
   } else if (values.list) {
     listContracts();
   } else {
     if (values.plan && values.probe) throw Error('--plan 与 --probe 只能选一个');
+    if (values['clean-workspaces'] && values['keep-workspaces']) throw Error('--clean-workspaces 与 --keep-workspaces 不能同时使用');
     const overrides = {};
+    if (values['clean-workspaces']) overrides.cleanWorkspaces = true;
+    if (values['keep-workspaces']) overrides.cleanWorkspaces = false;
     if (values['question-mode'] !== undefined) overrides.questionMode = values['question-mode'];
     if (values['question-timeout-seconds'] !== undefined) overrides.questionTimeoutSeconds = Number(values['question-timeout-seconds']);
     if (values['approval-assist'] !== undefined) overrides.approvalAssist = values['approval-assist'];
