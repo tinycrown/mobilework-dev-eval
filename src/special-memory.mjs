@@ -165,13 +165,15 @@ async function memory(context,item) {
   state.phase='setup-memory';state.memorySetup=await curateWithBun(context,{root:config.clientRoot,privateHome:context.privateHome,workspace:job.workspace,account:'qa-'+job.run_id,manual,expected,setup:true});
   state.phase='source';await context.save();state.source=await context.ask(source.id,sourceText);
   state.phase='curation';await context.save();
+  const targetPrompt = item.input?.prompt ?? item.input?.prompts?.[0];
+  if (typeof targetPrompt !== 'string' || !targetPrompt.trim()) throw Error('记忆专项缺少目标轮提示词');
   const report=await curateWithBun(context,{root:config.clientRoot,privateHome:context.privateHome,workspace:job.workspace,account:'qa-'+job.run_id,
-    sourceId:source.id,sourceMessageId:state.source.messageID,targetId:target.id,model,manual,expected,prompt:item.input.prompt});
+    sourceId:source.id,sourceMessageId:state.source.messageID,targetId:target.id,model,manual,expected,prompt:targetPrompt});
   state.memory=report;check('源轮终态与独立目标会话',source.id!==target.id && !!state.source.messageID);
   check(manual?'关闭自动生成，未创建整理会话，手动记忆保持原版本':'整理器创建子会话并将本轮新偏好写入独立存储',
     manual?report.skip==='disabled'&&!state.childSessionId&&report.beforeRevision===report.afterRevision:
     !!state.childSessionId&&report.updated==='updated'&&report.beforeRevision!==report.afterRevision&&report.hasExpected);
-  state.phase='target';state.probeQuestion=item.input.prompt;await context.save();state.target=await context.ask(target.id,item.input.prompt,report.system);
+  state.phase='target';state.probeQuestion=targetPrompt;await context.save();state.target=await context.ask(target.id,targetPrompt,report.system);
   const requests=selectTarget(state.requests,'target',state.target),first=requests[0];
   state.targetAudit={requestCount:requests.length,firstAttempt:first?.attempt??null,
     firstSignatureRoles:first?.signatureRoles??[],firstFullDocRoles:first?.fullDocRoles??[],

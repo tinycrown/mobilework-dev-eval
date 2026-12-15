@@ -6,6 +6,7 @@ import path from 'node:path';
 
 const mwRoot = 'D:/myCode/mw';
 const fullRoot = path.join(mwRoot, 'test_data/mobilework-eval-datasets/full');
+const selectedRoot = path.join(mwRoot, 'test_data/mobilework-eval-datasets/selected');
 const jointRoot = path.join(mwRoot, 'test_data/MobileWork-联合基线-v1.0-24题');
 const outRoot = path.join(mwRoot, 'test_data/MobileWork-全覆盖基线-v1.0-100题');
 
@@ -51,22 +52,48 @@ async function copyIfExists(src, dst) {
 
 async function main() {
   const fullCatalog = readJsonl(await readFile(path.join(fullRoot, 'catalog.jsonl'), 'utf8'));
+  const selectedCatalog = readJsonl(await readFile(path.join(selectedRoot, 'catalog.jsonl'), 'utf8'));
   const jointCatalog = readJsonl(await readFile(path.join(jointRoot, 'catalog.jsonl'), 'utf8'));
   const protocolDetail = readJsonl(await readFile(path.join(fullRoot, 'protocol/cases.jsonl'), 'utf8'));
 
+  // Load per-module cases.jsonl under full/mobilework/ to preserve benchmark.timeout_s & rich metadata.
+  const moduleCaseById = new Map();
+  for (const mod of ['01-files', '02-sessions', '03-skills', '04-models', '05-memory', '06-interactions', '07-desktop', '08-observability', '09-ops-efficiency']) {
+    const file = path.join(fullRoot, 'mobilework', mod, 'cases.jsonl');
+    const st = await stat(file).catch(() => null);
+    if (!st?.isFile()) continue;
+    for (const item of readJsonl(await readFile(file, 'utf8'))) {
+      if (item?.case_id) moduleCaseById.set(item.case_id, item);
+    }
+  }
+
+  const selectedById = new Map(selectedCatalog.map(c => [c.case_id, c]));
   const fullById = new Map(fullCatalog.map(c => [c.case_id, c]));
   const protocolById = new Map(protocolDetail.map(c => [c.case_id, c]));
+
+  function enrichCase(base) {
+    const rich = selectedById.get(base.case_id);
+    const modCase = moduleCaseById.get(base.case_id);
+    const merged = rich ? { ...base, ...rich } : { ...base };
+    if (!merged.benchmark && modCase?.benchmark) {
+      merged.benchmark = modCase.benchmark;
+    } else if (merged.benchmark?.timeout_s == null && modCase?.benchmark?.timeout_s != null) {
+      merged.benchmark = { ...merged.benchmark, timeout_s: modCase.benchmark.timeout_s };
+    }
+    if (!merged.base_reference && modCase?.base_reference) merged.base_reference = modCase.base_reference;
+    return merged;
+  }
 
   const workbuddy9 = jointCatalog.filter(c => c.source === 'workbuddy-official' && c.driver === 'workbuddy');
   if (workbuddy9.length !== 9) throw new Error(`Expected 9 workbuddy cases, got ${workbuddy9.length}`);
 
-  const conversations45 = fullCatalog.filter(c => c.driver === 'conversation');
+  const conversations45 = fullCatalog.filter(c => c.driver === 'conversation').map(enrichCase);
   if (conversations45.length !== 45) throw new Error(`Expected 45 conversation cases, got ${conversations45.length}`);
 
   const specials10 = SPECIAL_SCENARIO_IDS.map(id => {
     const c = fullById.get(id);
     if (!c) throw new Error(`Missing special case ${id}`);
-    return c;
+    return enrichCase(c);
   });
 
   const protocol24 = PROTOCOL_24_IDS.map(id => {

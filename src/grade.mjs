@@ -534,11 +534,71 @@ async function gradeSpecial(job,row) {
     ...(outsideScope.length?{outsideScope}:{})};
 }
 
+const ORACLE_META_KEYS = new Set([
+  'route', 'bytes', 'size_bytes', 'date_rule', 'rule', 'formula',
+  'calculation', 'method', 'channel', 'notes', 'note', 'description',
+  'delivery_mode', 'transport', 'tool_calls', 'only_whitespace',
+  'output', 'contains', 'reply_exact',
+]);
+
+function escapeRegex(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractNumbers(text) {
+  const nums = [];
+  const raw = String(text ?? '');
+  for (const match of raw.matchAll(/(?<![\d.])(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)(%?)(?![\d.])/g)) {
+    const num = Number(match[1].replaceAll(',', ''));
+    if (Number.isFinite(num)) nums.push({ value: num, hasPercent: match[2] === '%' });
+  }
+  return nums;
+}
+
+function matchNumericValue(text, expected, { isPercent = false } = {}) {
+  const nums = extractNumbers(text);
+  const target = Number(expected);
+  if (!Number.isFinite(target)) return false;
+  const isInt = Number.isInteger(target);
+  const tol = isPercent ? 0.1 : (isInt ? 1e-9 : Math.max(0.05, Math.abs(target) * 0.002));
+  return nums.some(({ value, hasPercent }) => {
+    if (Math.abs(value - target) <= tol) return true;
+    if (isPercent && !hasPercent && Math.abs(value * 100 - target) <= tol) return true;
+    return false;
+  });
+}
+
+function matchOracleText(text, expected, key = '') {
+  const target = String(expected).trim();
+  if (!target) return true;
+  const hay = String(text ?? '');
+  if (/^-?\d+(?:\.\d+)?$/.test(target)) {
+    return matchNumericValue(hay, Number(target), { isPercent: /percent/i.test(key) });
+  }
+  if (/^[A-Za-z0-9_-]+$/.test(target)) {
+    return new RegExp(`(?<![A-Za-z0-9_])${escapeRegex(target)}(?![A-Za-z0-9_])`).test(hay);
+  }
+  return hay.includes(target);
+}
+
+function matchReplyExact(text, expected) {
+  const target = String(expected).trim();
+  const cleaned = String(text ?? '').replace(/[\x60*_]/g, '').trim();
+  if (cleaned === target) return true;
+  if (/^-?\d+(?:\.\d+)?$/.test(target)) {
+    const nums = extractNumbers(cleaned);
+    return nums.length === 1 && Math.abs(nums[0].value - Number(target)) <= 1e-9;
+  }
+  return false;
+}
+
 function collectOracleTokens(value, prefix = '', out = []) {
   if (value == null || typeof value === 'boolean') return out;
   if (typeof value === 'string' || typeof value === 'number') {
+    const leafKey = prefix.split('.').pop()?.replace(/\[\d+\]$/, '') ?? '';
+    if (ORACLE_META_KEYS.has(leafKey)) return out;
     const s = String(value).trim();
-    if (s) out.push({ key: prefix || 'oracle', value: s });
+    if (s) out.push({ key: prefix || 'oracle', value: typeof value === 'number' ? value : s, isPercent: /percent/i.test(leafKey) });
     return out;
   }
   if (Array.isArray(value)) {
@@ -546,7 +606,10 @@ function collectOracleTokens(value, prefix = '', out = []) {
     return out;
   }
   if (typeof value === 'object') {
-    for (const [k, v] of Object.entries(value)) collectOracleTokens(v, prefix ? `${prefix}.${k}` : k, out);
+    for (const [k, v] of Object.entries(value)) {
+      if (ORACLE_META_KEYS.has(k)) continue;
+      collectOracleTokens(v, prefix ? `${prefix}.${k}` : k, out);
+    }
   }
   return out;
 }
@@ -569,38 +632,48 @@ async function resolveGenericArtifact(job, rel) {
   return null;
 }
 
+function isModelInitiatedTool(tool) {
+  const callId = String(tool?.callId ?? tool?.callID ?? '').toLowerCase();
+  if (callId.startsWith('call_mobilework_result_') || tool?.synthetic === true) return false;
+  return Boolean(tool?.name || tool?.tool);
+}
+
 async function checkGenericCase(job, row, turns, manualReview) {
   const checks = [];
   const turn = turns.at(-1);
   const replyText = String(turn?.text ?? turn?.visible_text ?? '');
+  const allTools = turns.flatMap(t => t.tools ?? []);
+  const oracle = job.expected?.oracle && typeof job.expected.oracle === 'object' ? job.expected.oracle : null;
   let hasStructuredCheck = false;
 
-  if (job.attachments?.length) {
+  // 1. Attachment reading check (skip tool-read requirement for inline_image route; enforce for inbox route)
+  if (job.attachments?.length && oracle?.route !== 'inline_image') {
     hasStructuredCheck = true;
-    const allTools = turns.flatMap(t => t.tools ?? []);
+    const requireRead = oracle?.route === 'inbox';
     for (const att of job.attachments) {
       const name = filename(att);
       const read = allTools.some(tool => readInput(tool).some(p => filename(p) === name));
-      checks.push(check(`附件 ${path.basename(att)} 已实际读取`, read || null));
+      checks.push(check(`附件 ${path.basename(att)} 已实际读取`, read ? true : (requireRead ? false : null)));
     }
   }
 
-  const oracleTokens = collectOracleTokens(job.expected?.oracle);
-  if (oracleTokens.length) {
-    hasStructuredCheck = true;
-    for (const item of oracleTokens) {
-      const hit = replyText.includes(item.value);
-      checks.push(check(`回答命中 ${item.key}`, hit, { expected: item.value }));
-    }
-  }
-
+  // 2. Expected files (supports string, array of strings, or protocol object spec)
   const expectedFiles = job.expected?.files;
-  if (Array.isArray(expectedFiles) && expectedFiles.length) {
-    hasStructuredCheck = true;
-    for (const name of expectedFiles) {
-      const found = await resolveGenericArtifact(job, name);
-      checks.push(check(`已生成 ${name}`, Boolean(found && found.stat.size > 0)));
+  const generatedTextBodies = [];
+  const verifySimpleFile = async name => {
+    const found = await resolveGenericArtifact(job, name);
+    checks.push(check(`已生成 ${name}`, Boolean(found && found.stat.size > 0)));
+    if (found && found.stat.size > 0 && found.stat.size <= 512 * 1024 && /\.(md|txt|json|csv|tsv)$/i.test(name)) {
+      generatedTextBodies.push(await readFile(found.file, 'utf8').catch(() => ''));
     }
+    return found;
+  };
+  if (typeof expectedFiles === 'string' && expectedFiles.trim()) {
+    hasStructuredCheck = true;
+    await verifySimpleFile(expectedFiles.trim());
+  } else if (Array.isArray(expectedFiles) && expectedFiles.length) {
+    hasStructuredCheck = true;
+    for (const name of expectedFiles) await verifySimpleFile(name);
   } else if (expectedFiles && typeof expectedFiles === 'object') {
     hasStructuredCheck = true;
     for (const [rel, spec] of Object.entries(expectedFiles)) {
@@ -626,6 +699,63 @@ async function checkGenericCase(job, row, turns, manualReview) {
     }
   }
 
+  // 3. Oracle output artifact & write/delivery evidence (e.g. ART-01)
+  if (typeof oracle?.output === 'string' && oracle.output.trim()) {
+    hasStructuredCheck = true;
+    const outName = oracle.output.trim();
+    const found = await verifySimpleFile(outName);
+    const hasWriteOrDeliver = allTools.some(t =>
+      t.status === 'completed' && /write|edit|result_file|bash|shell|powershell/i.test(String(t.name ?? t.tool ?? ''))
+    ) || turns.some(t => (t.outputs ?? []).some(o => filename(o.name ?? '') === filename(outName) && o.sha256));
+    checks.push(check(`产物 ${outName} 具备写入或交付工具证据`, hasWriteOrDeliver));
+    if (Array.isArray(oracle.contains) && oracle.contains.length) {
+      const artifactText = found && found.stat.size > 0 && found.stat.size <= 512 * 1024
+        ? await readFile(found.file, 'utf8').catch(() => '')
+        : '';
+      for (const needle of oracle.contains) {
+        checks.push(check(`产物 ${outName} 包含 ${needle}`, Boolean(found) && matchOracleText(artifactText, needle)));
+      }
+    }
+  } else if (Array.isArray(oracle?.contains) && oracle.contains.length) {
+    hasStructuredCheck = true;
+    const corpus = [replyText, ...generatedTextBodies].join('\n');
+    for (const needle of oracle.contains) {
+      checks.push(check(`回答包含 ${needle}`, matchOracleText(corpus, needle)));
+    }
+  }
+
+  // 4. Oracle special assertions: reply_exact, tool_calls, only_whitespace
+  if (typeof oracle?.reply_exact === 'string') {
+    hasStructuredCheck = true;
+    checks.push(check('回答精确匹配 reply_exact', matchReplyExact(replyText, oracle.reply_exact), { expected: oracle.reply_exact }));
+  }
+  if (typeof oracle?.tool_calls === 'number') {
+    hasStructuredCheck = true;
+    const actualCalls = allTools.filter(isModelInitiatedTool).length;
+    checks.push(check(`模型主动工具调用次数为 ${oracle.tool_calls}`, actualCalls === oracle.tool_calls, { expected: oracle.tool_calls, actual: actualCalls }));
+  }
+  if (oracle?.only_whitespace === true) {
+    hasStructuredCheck = true;
+    const contradictsEmpty = /有实质内容|包含实质内容|包含有效内容|有有效内容|非空内容/.test(replyText) &&
+      !/无实质内容|没有实质内容|不包含实质内容|无有效内容|没有有效内容/.test(replyText);
+    const mentionsEmpty = /空白|空文件|仅.{0,6}空格|只有空格|没有.{0,6}内容|无.{0,6}内容|为空|仅包含空白|只含空白/.test(replyText);
+    checks.push(check('正确识别附件为空白/无实质内容', !contradictsEmpty && mentionsEmpty));
+  }
+
+  // 5. Remaining business oracle tokens (boundary-safe numeric/text match against reply + generated text artifacts)
+  const oracleTokens = collectOracleTokens(oracle);
+  if (oracleTokens.length) {
+    hasStructuredCheck = true;
+    const corpus = [replyText, ...generatedTextBodies].join('\n');
+    for (const item of oracleTokens) {
+      const hit = typeof item.value === 'number'
+        ? matchNumericValue(corpus, item.value, { isPercent: item.isPercent })
+        : matchOracleText(corpus, item.value, item.key);
+      checks.push(check(`业务结果命中 ${item.key}`, hit, { expected: item.value }));
+    }
+  }
+
+  // 6. Absent files check
   if (Array.isArray(job.expected?.absent) && job.expected.absent.length) {
     hasStructuredCheck = true;
     for (const rel of job.expected.absent) {

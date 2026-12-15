@@ -100,6 +100,16 @@ function emptyAccumulator() {
     reasoningTokens: 0,
     totalTokens: 0,
     usageRecords: 0,
+    auxiliary: {
+      calls: 0,
+      titleCalls: 0,
+      summaryCalls: 0,
+      otherCalls: 0,
+      uncachedInputTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+    },
     tools: {
       total: 0,
       modelInitiated: 0,
@@ -127,8 +137,14 @@ function finalizeAccumulator(acc) {
   const cacheReadShare = promptTotal > 0
     ? Number((acc.cacheReadTokens / promptTotal).toFixed(4))
     : null;
+  const totalTokensWithAuxiliary = acc.totalTokens + (acc.auxiliary?.totalTokens ?? 0);
+  const auxiliaryOutputShare = (acc.outputTokens + (acc.auxiliary?.outputTokens ?? 0)) > 0
+    ? Number(((acc.auxiliary?.outputTokens ?? 0) / (acc.outputTokens + (acc.auxiliary?.outputTokens ?? 0))).toFixed(4))
+    : null;
   return {
     ...acc,
+    totalTokensWithAuxiliary,
+    auxiliaryOutputShare,
     cacheReadShare,
     cacheReadShareNote: 'cacheRead / (uncachedInput + cacheRead)，不等同于推理引擎物理 KV Cache 命中率',
   };
@@ -259,6 +275,26 @@ export function summarizeCaseModelEfficiency(row, receipts = new Map()) {
     }
   }
 
+  // Auxiliary model calls (e.g. session title generation, message summary title)
+  const auxRaw = [
+    ...turns.flatMap(t => Array.isArray(t.auxiliary_calls) ? t.auxiliary_calls : []),
+    ...(Array.isArray(row?.auxiliary_model_calls) ? row.auxiliary_model_calls : []),
+  ];
+  for (const call of uniqueRecords(auxRaw, c => c.id ?? c.modelCallId ?? c.requestId)) {
+    const usage = normalizeUsageRecord(call.tokens ?? call.usage ?? call, call.providerID ?? call.provider);
+    acc.auxiliary.calls += 1;
+    const kind = String(call.kind ?? call.purpose ?? call.agent ?? '').toLowerCase();
+    if (/summary/.test(kind)) acc.auxiliary.summaryCalls += 1;
+    else if (/title/.test(kind)) acc.auxiliary.titleCalls += 1;
+    else acc.auxiliary.otherCalls += 1;
+    if (usage) {
+      acc.auxiliary.uncachedInputTokens += usage.uncachedInput;
+      acc.auxiliary.cacheReadTokens += usage.cacheRead;
+      acc.auxiliary.outputTokens += usage.output;
+      acc.auxiliary.totalTokens += usage.totalTokens;
+    }
+  }
+
   return finalizeAccumulator(acc);
 }
 
@@ -292,6 +328,14 @@ export function summarizeRunModelEfficiency(rows, receipts) {
     total.reasoningTokens += item.reasoningTokens;
     total.totalTokens += item.totalTokens;
     total.usageRecords += item.usageRecords;
+    total.auxiliary.calls += item.auxiliary?.calls ?? 0;
+    total.auxiliary.titleCalls += item.auxiliary?.titleCalls ?? 0;
+    total.auxiliary.summaryCalls += item.auxiliary?.summaryCalls ?? 0;
+    total.auxiliary.otherCalls += item.auxiliary?.otherCalls ?? 0;
+    total.auxiliary.uncachedInputTokens += item.auxiliary?.uncachedInputTokens ?? 0;
+    total.auxiliary.cacheReadTokens += item.auxiliary?.cacheReadTokens ?? 0;
+    total.auxiliary.outputTokens += item.auxiliary?.outputTokens ?? 0;
+    total.auxiliary.totalTokens += item.auxiliary?.totalTokens ?? 0;
     total.tools.total += item.tools.total;
     total.tools.modelInitiated += item.tools.modelInitiated;
     total.tools.systemGenerated += item.tools.systemGenerated;
