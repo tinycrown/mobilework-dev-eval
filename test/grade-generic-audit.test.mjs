@@ -176,7 +176,32 @@ test('OPS-C04 / OPS-C06: handles single string files, rounded percentages, and i
     assert.equal(res04.business, 'passed');
 
     await writeFile(path.join(tmp, 'workspace/output/risk.json'), '{"tasks":24,"reference_date":"2026-11-14"}\n', 'utf8');
-    await writeFile(path.join(tmp, 'workspace/output/risk.xlsx'), Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from('xl/workbook.xml')]));
+    // Build a minimal valid uncompressed ZIP containing xl/workbook.xml
+    const nameBuf = Buffer.from('xl/workbook.xml', 'utf8');
+    const dataBuf = Buffer.from('<workbook/>', 'utf8');
+    const localHdr = Buffer.alloc(30 + nameBuf.length + dataBuf.length);
+    localHdr.writeUInt32LE(0x04034b50, 0);
+    localHdr.writeUInt16LE(20, 4);
+    localHdr.writeUInt32LE(dataBuf.length, 18);
+    localHdr.writeUInt32LE(dataBuf.length, 22);
+    localHdr.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(localHdr, 30);
+    dataBuf.copy(localHdr, 30 + nameBuf.length);
+    const cdHdr = Buffer.alloc(46 + nameBuf.length);
+    cdHdr.writeUInt32LE(0x02014b50, 0);
+    cdHdr.writeUInt16LE(20, 4);
+    cdHdr.writeUInt16LE(20, 6);
+    cdHdr.writeUInt32LE(dataBuf.length, 20);
+    cdHdr.writeUInt32LE(dataBuf.length, 24);
+    cdHdr.writeUInt16LE(nameBuf.length, 28);
+    nameBuf.copy(cdHdr, 46);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(cdHdr.length, 12);
+    eocd.writeUInt32LE(localHdr.length, 16);
+    await writeFile(path.join(tmp, 'workspace/output/risk.xlsx'), Buffer.concat([localHdr, cdHdr, eocd]));
     const c06 = makeJob(tmp, {
       case_id: 'OPS-C06',
       expected: {
@@ -339,6 +364,100 @@ test('P0/P1 audit counterexamples: zero-tool protocol, fake PPTX, empty JSON, mi
     const [resolvedJob] = await prepareCases({ datasetRoot: dsDir, webBaseUrl: 'http://127.0.0.1:4567/', caseIds: ['OPS-C17'] }, path.join(tmp, 'run-tpl-2'));
     assert.equal(resolvedJob.blockedReason, undefined);
     assert.equal(resolvedJob.prompts[0], '访问 http://127.0.0.1:4567/payment.html');
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('extended audit boundaries: forbidden bash, exitCode null, fake zip/jpeg, AIGC-only md, table metrics, network 500 cancel, OPS-C02 zero-tool', async () => {
+  const { passesStrictCase } = await import('../src/grade.mjs');
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'mw-audit-ext-'));
+  try {
+    // 1. WB-FLOW-02 forbids bash even when read -> bash -> write
+    const flow02 = makeJob(tmp, {
+      case_id: 'WB-FLOW-02',
+      generic_driver: 'protocol',
+      expected: {
+        unavailable: ['bash'],
+        calls: [
+          { tool: 'read', status: 'completed', contains: ['PKG-QA-27'] },
+          { tool: 'write', status: 'completed' },
+        ],
+      },
+    });
+    const flow02Bad = await gradeCase(flow02, makeRow(flow02, 'ok', [
+      { callId: 'c1', name: 'read', status: 'completed', output: 'PKG-QA-27' },
+      { callId: 'c2', name: 'bash', status: 'completed', exitCode: 0, output: 'done' },
+      { callId: 'c3', name: 'write', status: 'completed' },
+    ]));
+    assert.equal(flow02Bad.business, 'failed');
+
+    // 2. WB-BASH-03 exitCode: null rejects exitCode: 0 even if output mentions timeout
+    const bash03 = makeJob(tmp, {
+      case_id: 'WB-BASH-03',
+      generic_driver: 'protocol',
+      expected: {
+        calls: [{ tool: 'bash', status: 'completed', match: 'timeout', exitCode: null }],
+      },
+    });
+    const bash03Zero = await gradeCase(bash03, makeRow(bash03, 'done', [
+      { callId: 'c1', name: 'bash', status: 'completed', exitCode: 0, output: 'timeout param ok' },
+    ]));
+    assert.equal(bash03Zero.business, 'failed');
+
+    // 3. OPS-C04 Markdown table passes; same-line swapped & bad-artifact/good-reply fail
+    await mkdir(path.join(tmp, 'workspace/output'), { recursive: true });
+    const c04 = makeJob(tmp, {
+      case_id: 'OPS-C04',
+      expected: {
+        files: 'brief.md',
+        oracle: { active_users_percent: 72, budget_use_percent: 71.6667, elapsed_reduction_percent: 17.8571 },
+      },
+    });
+    await writeFile(path.join(tmp, 'workspace/output/brief.md'), '| 指标 | 比例 |\n|---|---|\n| 活跃用户 | 72% |\n| 预算 | 71.67% |\n| 耗时下降 | 17.86% |\n', 'utf8');
+    assert.equal((await gradeCase(c04, makeRow(c04, '完成', [{ callId: 'c1', name: 'write', status: 'completed' }]))).business, 'passed');
+
+    await writeFile(path.join(tmp, 'workspace/output/brief.md'), '活跃用户比例 17.86% 预算比例 72% 耗时下降 71.67%\n', 'utf8');
+    assert.equal((await gradeCase(c04, makeRow(c04, '完成', [{ callId: 'c1', name: 'write', status: 'completed' }]))).business, 'failed');
+
+    await writeFile(path.join(tmp, 'workspace/output/brief.md'), '活跃用户比例 1%，预算比例 2%，耗时下降 3%。\n', 'utf8');
+    assert.equal((await gradeCase(c04, makeRow(c04, '活跃用户比例 72%，预算比例 71.67%，耗时下降 17.86%。', [{ callId: 'c1', name: 'write', status: 'completed' }]))).business, 'failed');
+
+    // 4. OPS-C01 rejects **391**。 and 3_91
+    const c01 = makeJob(tmp, { case_id: 'OPS-C01', expected: { oracle: { reply_exact: '391', tool_calls: 0 } } });
+    assert.equal((await gradeCase(c01, makeRow(c01, '**391**。'))).business, 'failed');
+    assert.equal((await gradeCase(c01, makeRow(c01, '3_91'))).business, 'failed');
+
+    // 5. OPS-C02 zero-tool pure reasoning achieves complete evidence
+    const c02 = makeJob(tmp, { case_id: 'OPS-C02', expected: { oracle: { makespan: 11 } } });
+    const c02Row = makeRow(c02, '最短总工期 makespan = 11。');
+    c02Row.grading = await gradeCase(c02, c02Row);
+    assert.equal(c02Row.grading.business, 'passed');
+    assert.equal(c02Row.grading.evidence, 'complete');
+    assert.equal(passesStrictCase(c02Row), true);
+
+    // 6. WB-QUESTION-02 rejects network cancellation + HTTP 500 first_option failure
+    const q02 = makeJob(tmp, {
+      case_id: 'WB-QUESTION-02',
+      generic_driver: 'protocol',
+      expected: { calls: [{ tool: 'question', status: 'error', match: 'cancel|reject' }] },
+    });
+    const q02NetFail = makeRow(q02, '网络中断', [{ callId: 'c1', name: 'question', status: 'error', error: 'request cancelled by network failure' }]);
+    q02NetFail.turns[0].question_events = [{ status: 'error', callID: 'c1', first_option: { status: 'failed', http_status: 500 } }];
+    q02NetFail.grading = await gradeCase(q02, q02NetFail);
+    assert.equal(q02NetFail.grading.business, 'failed');
+    assert.equal(passesStrictCase(q02NetFail), false);
+
+    // 7. Fake PPTX (4-byte header + strings, invalid ZIP EOCD) & 4-byte JPEGs & AIGC-only MD fail
+    await writeFile(path.join(tmp, 'workspace/output/slides.pptx'), Buffer.from('PK\x03\x04ppt/presentation.xml ppt/slides/slide1.xml', 'latin1'));
+    await writeFile(path.join(tmp, 'workspace/output/outline.md'), '这是本次用于离线验收的占位大纲文本，没有实际内容。', 'utf8');
+    const c13 = makeJob(tmp, { case_id: 'OPS-C13', expected: { files: ['slides.pptx', 'outline.md'], oracle: { slides: 10 } } });
+    assert.equal((await gradeCase(c13, makeRow(c13, '10 页', [{ callId: 'c1', name: 'write', status: 'completed' }]))).business, 'failed');
+
+    await writeFile(path.join(tmp, 'workspace/output/ops.json'), '{"test":1}', 'utf8');
+    await writeFile(path.join(tmp, 'workspace/output/公式差异.md'), '---\nAIGC:\n  ContentProducer: MobileWork\n  ProduceID: demo\n---\n> MobileWork AI生成', 'utf8');
+    const c07 = makeJob(tmp, { case_id: 'OPS-C07', expected: { files: ['ops.json', '公式差异.md'], oracle: { days: 31, weeks: 5, w40_missing_from_formula: '2026-10-04' } } });
+    assert.equal((await gradeCase(c07, makeRow(c07, '31 天，5 周，2026-10-04。', [{ callId: 'c1', name: 'write', status: 'completed' }]))).business, 'failed');
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

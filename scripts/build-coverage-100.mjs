@@ -128,6 +128,7 @@ async function main() {
         ...(detail.expected?.files ? { files: detail.expected.files } : {}),
         ...(detail.expected?.absent ? { absent: detail.expected.absent } : {}),
         ...(detail.expected?.unchanged ? { unchanged: detail.expected.unchanged } : {}),
+        ...(detail.expected?.unavailable ? { unavailable: detail.expected.unavailable } : {}),
         ...(detail.expected?.calls ? { calls: detail.expected.calls } : {}),
       },
       trace: meta.trace ?? detail.trace ?? {},
@@ -143,6 +144,16 @@ async function main() {
   await cp(path.join(fullRoot, 'mobilework'), path.join(outRoot, 'mobilework'), { recursive: true });
   await cp(path.join(fullRoot, 'pilot'), path.join(outRoot, 'pilot'), { recursive: true });
   await cp(path.join(jointRoot, 'workbuddy'), path.join(outRoot, 'workbuddy'), { recursive: true });
+
+  // 1b. Materialize guide.html alongside payment.html/refund.html/release.html for WB-WEB-01
+  const webFixtureDir = path.join(outRoot, 'mobilework/09-ops-efficiency/inputs/扩展素材/web');
+  await mkdir(webFixtureDir, { recursive: true });
+  await writeFile(
+    path.join(webFixtureDir, 'guide.html'),
+    '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>MobileWork 测试手册</title></head>' +
+    '<body><h1>MobileWork 局域测试手册</h1><p>文档编号：WEB-4237</p><p>运行约束：最大并发=4</p></body></html>\n',
+    'utf8',
+  );
 
   // 2. Materialize inline fixture files for protocol24
   for (const item of protocol24) {

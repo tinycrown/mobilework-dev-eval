@@ -2,6 +2,7 @@ import path from 'node:path';
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { inflateRawSync } from 'node:zlib';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { sha256File } from './hash.mjs';
@@ -72,8 +73,16 @@ export function hasQuestionFailure(row) {
   const expectCancel = row?.case_id === 'WB-QUESTION-02';
   return (row.turns ?? []).some(turn => {
     if (turn.question_timeout || turn.pending_question) return true;
+    const questionTools = (turn.tools ?? []).filter(t => /question/i.test(String(t.name ?? t.tool ?? '')));
+    const hasNetworkCancelError = questionTools.some(t =>
+      /network|timeout|econn|500|fetch failed/i.test(String(t.error ?? t.state?.error ?? ''))
+    );
+    if (expectCancel && hasNetworkCancelError) return true;
     return (turn.question_events ?? []).some(event => {
       if (event.timed_out_at) return true;
+      if (event.first_option?.status === 'failed' || (typeof event.first_option?.http_status === 'number' && event.first_option.http_status >= 400)) {
+        return true;
+      }
       if (expectCancel && ['error', 'cancelled', 'rejected'].includes(event.status)) return false;
       return event.status !== 'completed' ||
         (event.first_option != null && event.first_option.status !== 'confirmed');
@@ -499,10 +508,10 @@ function evidenceGaps(job,row,turns) {
   }
   if (job.case_id.startsWith('OPS-')) {
     const tools=turns.flatMap(t=>t.tools??[]);
-    const zeroToolsExpected = job.expected?.oracle?.tool_calls === 0;
-    if (!zeroToolsExpected && !tools.some(x=>x.callId && x.status==='completed')) gaps.push('实际工具调用');
-    if(job.case_id==='OPS-C09' && !tools.some(x=>['bash','terminal','shell','powershell'].includes(x.name) && (x.exitCode??x.metadata?.exitCode)!=null)) gaps.push('脚本执行 ID / 退出码');
     const expFiles = typeof job.expected.files === 'string' ? [job.expected.files] : Array.isArray(job.expected.files) ? job.expected.files : null;
+    const toolsOptionalOrZero = job.expected?.oracle?.tool_calls === 0 || (!expFiles?.length && !job.inputs?.length);
+    if (!toolsOptionalOrZero && !tools.some(x=>x.callId && x.status==='completed')) gaps.push('实际工具调用');
+    if(job.case_id==='OPS-C09' && !tools.some(x=>['bash','terminal','shell','powershell'].includes(x.name) && (x.exitCode??x.metadata?.exitCode)!=null)) gaps.push('脚本执行 ID / 退出码');
     if(expFiles && !expFiles.every(f=>turns.some(t=>t.outputs?.some(x=>x.name===f && x.sha256)))) gaps.push('逐项交付路径及哈希');
   }
   return gaps;
@@ -586,9 +595,7 @@ function matchOracleText(text, expected, key = '') {
 }
 
 function matchReplyExact(text, expected) {
-  const target = String(expected).trim();
-  const cleaned = String(text ?? '').replace(/[\x60*_]/g, '').trim().replace(/[。.!！]$/, '').trim();
-  return cleaned === target;
+  return String(text ?? '').trim() === String(expected).trim();
 }
 
 const TOOL_ALIASES = new Map([
@@ -622,9 +629,15 @@ function toolObservedText(tool) {
   return parts.join('\n');
 }
 
-function checkProtocolCalls(expectedCalls, allTools) {
+function checkProtocolCalls(expectedCalls, allTools, unavailable = []) {
   const checks = [];
   const modelTools = allTools.filter(isModelInitiatedTool);
+  if (Array.isArray(unavailable) && unavailable.length) {
+    for (const forbidden of unavailable) {
+      const used = modelTools.some(t => toolMatchesExpectedName(t.name ?? t.tool, forbidden));
+      checks.push(check(`未调用禁止工具 ${forbidden}`, !used));
+    }
+  }
   if (expectedCalls.length === 0) {
     checks.push(check('协议要求无工具调用', modelTools.length === 0, { actual: modelTools.length }));
     return checks;
@@ -642,14 +655,23 @@ function checkProtocolCalls(expectedCalls, allTools) {
         failureDetail = `工具 ${spec.tool} 状态不符（实际 ${status || 'unknown'}，预期 ${spec.status}）`;
         continue;
       }
-      if (spec.exitCode !== undefined && spec.exitCode !== null) {
-        const exitCode = tool.exitCode ?? tool.metadata?.exitCode ?? tool.state?.metadata?.exitCode;
-        if (exitCode !== spec.exitCode) {
+      if ('exitCode' in spec) {
+        const exitCode = tool.exitCode ?? tool.metadata?.exitCode ?? tool.state?.metadata?.exitCode ?? null;
+        if (spec.exitCode === null) {
+          if (exitCode !== null) {
+            failureDetail = `工具 ${spec.tool} 预期无退出码（超时终止），实际返回退出码 ${exitCode}`;
+            continue;
+          }
+        } else if (exitCode !== spec.exitCode) {
           failureDetail = `工具 ${spec.tool} 退出码不符（实际 ${exitCode}，预期 ${spec.exitCode}）`;
           continue;
         }
       }
       const out = toolObservedText(tool);
+      if (spec.tool === 'question' && spec.status === 'error' && /network|timeout|econn|500|fetch failed/i.test(out)) {
+        failureDetail = '追问工具因网络/服务异常失败，并非用户主动取消';
+        continue;
+      }
       if (Array.isArray(spec.contains) && spec.contains.length && !spec.contains.every(needle => out.includes(String(needle)))) {
         failureDetail = `工具 ${spec.tool} 输出缺少预期片段`;
         continue;
@@ -683,7 +705,55 @@ const OOXML_REQUIRED_ENTRIES = {
   '.docx': ['word/document.xml'],
 };
 
-async function verifyArtifactStructure(name, filePath) {
+function parseZipCentralDirectory(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 22) return null;
+  // Locate End of Central Directory (EOCD) signature 0x06054b50 from tail
+  let eocdOffset = -1;
+  const minOffset = Math.max(0, buf.length - 65557);
+  for (let i = buf.length - 22; i >= minOffset; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) { eocdOffset = i; break; }
+  }
+  if (eocdOffset < 0) return null;
+  const entryCount = buf.readUInt16LE(eocdOffset + 10);
+  const cdSize = buf.readUInt32LE(eocdOffset + 12);
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+  if (cdOffset + cdSize > eocdOffset) return null;
+
+  const entries = new Map();
+  let pos = cdOffset;
+  for (let i = 0; i < entryCount; i++) {
+    if (pos + 46 > buf.length || buf.readUInt32LE(pos) !== 0x02014b50) return null;
+    const method = buf.readUInt16LE(pos + 10);
+    const compSize = buf.readUInt32LE(pos + 20);
+    const nameLen = buf.readUInt16LE(pos + 28);
+    const extraLen = buf.readUInt16LE(pos + 30);
+    const commentLen = buf.readUInt16LE(pos + 32);
+    const localOffset = buf.readUInt32LE(pos + 42);
+    if (pos + 46 + nameLen > buf.length) return null;
+    const name = buf.toString('utf8', pos + 46, pos + 46 + nameLen);
+    entries.set(name, { method, compSize, localOffset });
+    pos += 46 + nameLen + extraLen + commentLen;
+  }
+  return entries;
+}
+
+function readZipEntryXml(buf, meta) {
+  const off = meta.localOffset;
+  if (off + 30 > buf.length || buf.readUInt32LE(off) !== 0x04034b50) return null;
+  const nameLen = buf.readUInt16LE(off + 26);
+  const extraLen = buf.readUInt16LE(off + 28);
+  const dataStart = off + 30 + nameLen + extraLen;
+  if (dataStart + meta.compSize > buf.length) return null;
+  const slice = buf.subarray(dataStart, dataStart + meta.compSize);
+  try {
+    const raw = meta.method === 0 ? slice : meta.method === 8 ? inflateRawSync(slice) : null;
+    return raw ? raw.toString('utf8') : null;
+  } catch {
+    return null;
+  }
+}
+
+async function verifyArtifactStructure(name, filePath, oracle = null) {
   const ext = path.extname(name).toLowerCase();
   if (ext === '.json') {
     try {
@@ -698,37 +768,85 @@ async function verifyArtifactStructure(name, filePath) {
   }
   if (ext in OOXML_REQUIRED_ENTRIES) {
     const buf = await readFile(filePath);
-    const isZip = buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04;
-    if (!isZip) {
-      return check(`产物 ${name} 为有效 Office 文件`, false, '文件头不是有效的 ZIP/OOXML 魔数');
+    const entries = parseZipCentralDirectory(buf);
+    if (!entries) {
+      return check(`产物 ${name} 为有效 Office 文件`, false, '无法解析合法 ZIP 中央目录（损坏或伪造的 Office 文件）');
     }
-    const latin1 = buf.toString('latin1');
-    const missingEntries = OOXML_REQUIRED_ENTRIES[ext].filter(entry => !latin1.includes(entry));
-    return check(
-      `产物 ${name} 为有效 Office 文件`,
-      missingEntries.length === 0,
-      missingEntries.length ? `缺少结构条目：${missingEntries.join(', ')}` : undefined,
-    );
+    const missingEntries = OOXML_REQUIRED_ENTRIES[ext].filter(entry => !entries.has(entry));
+    if (missingEntries.length) {
+      return check(`产物 ${name} 为有效 Office 文件`, false, `缺少结构条目：${missingEntries.join(', ')}`);
+    }
+    const firstXml = readZipEntryXml(buf, entries.get(OOXML_REQUIRED_ENTRIES[ext][0]));
+    if (!firstXml || !firstXml.includes('<')) {
+      return check(`产物 ${name} 为有效 Office 文件`, false, '关键 XML 条目无法解压或内容无效');
+    }
+    if (ext === '.pptx' && typeof oracle?.slides === 'number') {
+      const slideCount = [...entries.keys()].filter(k => /^ppt\/slides\/slide\d+\.xml$/.test(k)).length;
+      if (slideCount !== oracle.slides) {
+        return check(`产物 ${name} 页数匹配 (${oracle.slides} 页)`, false, `实际 ${slideCount} 页`);
+      }
+    }
+    return check(`产物 ${name} 为有效 Office 文件`, true);
   }
   if (ext === '.md') {
-    const text = (await readFile(filePath, 'utf8')).trim();
-    return check(`产物 ${name} 包含实质 Markdown 内容`, text.length >= 16, text.length >= 16 ? undefined : `正文过短（仅 ${text.length} 字符）`);
+    const raw = await readFile(filePath, 'utf8');
+    const text = stripProductAigcMarkdown(raw).trim();
+    return check(`产物 ${name} 包含实质 Markdown 内容`, text.length >= 16, text.length >= 16 ? undefined : `剥离 AIGC 标识后正文过短（仅 ${text.length} 字符）`);
   }
   return null;
 }
 
-async function verifyJpegOutputs(outputDir, expectedCount) {
+function parseJpegDimensions(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 16 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+  let offset = 2;
+  let dims = null;
+  let hasEoi = false;
+  while (offset + 1 < buf.length) {
+    if (buf[offset] !== 0xff) break;
+    while (offset < buf.length && buf[offset] === 0xff) offset++;
+    if (offset >= buf.length) break;
+    const marker = buf[offset++];
+    if (marker === 0xd9) { hasEoi = true; break; }
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+    if (offset + 2 > buf.length) break;
+    const segLen = buf.readUInt16BE(offset);
+    if (segLen < 2 || offset + segLen > buf.length) break;
+    if ((marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) || (marker >= 0xc9 && marker <= 0xcb)) {
+      if (segLen >= 7) {
+        const height = buf.readUInt16BE(offset + 3);
+        const width = buf.readUInt16BE(offset + 5);
+        if (width > 0 && height > 0) dims = { width, height };
+      }
+    }
+    if (marker === 0xda) {
+      // Scan entropy-coded data for EOI (0xFF 0xD9)
+      for (let i = offset + segLen; i + 1 < buf.length; i++) {
+        if (buf[i] === 0xff && buf[i + 1] === 0xd9) { hasEoi = true; break; }
+      }
+      break;
+    }
+    offset += segLen;
+  }
+  return dims && hasEoi ? dims : null;
+}
+
+async function verifyJpegOutputs(outputDir, expectedCount, oracle = null) {
   const entries = await readdir(outputDir).catch(() => []);
   let validJpegs = 0;
   for (const entry of entries) {
     if (!/\.jpe?g$/i.test(entry)) continue;
     const full = path.join(outputDir, entry);
     const st = await lstat(full).catch(() => null);
-    if (!st?.isFile() || st.size < 4) continue;
+    if (!st?.isFile() || st.size < 16) continue;
+    if (typeof oracle?.max_bytes_each === 'number' && st.size > oracle.max_bytes_each) continue;
     const buf = await readFile(full).catch(() => null);
-    if (buf && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) validJpegs++;
+    const dims = parseJpegDimensions(buf);
+    if (!dims) continue;
+    if (typeof oracle?.width === 'number' && dims.width !== oracle.width) continue;
+    if (typeof oracle?.height === 'number' && dims.height !== oracle.height) continue;
+    validJpegs++;
   }
-  return check(`已生成至少 ${expectedCount} 张有效 JPEG`, validJpegs >= expectedCount, { expected: expectedCount, actual: validJpegs });
+  return check(`已生成至少 ${expectedCount} 张符合尺寸和大小的有效 JPEG`, validJpegs >= expectedCount, { expected: expectedCount, actual: validJpegs });
 }
 
 const METRIC_LABEL_PATTERNS = {
@@ -736,14 +854,27 @@ const METRIC_LABEL_PATTERNS = {
   budget_use_percent: /预算|budget/i,
   elapsed_reduction_percent: /耗时|用时|缩短|下降|elapsed|duration|reduction/i,
 };
+const ALL_METRIC_LABELS_RE = /活跃用户|active[\s_-]*users?|预算|budget|耗时|用时|缩短|下降|elapsed|duration|reduction/gi;
 
 function matchLabeledMetric(text, key, expected, isPercent) {
   const labelRe = METRIC_LABEL_PATTERNS[key];
   if (!labelRe) return matchNumericValue(text, expected, { isPercent });
-  const raw = String(text ?? '');
-  const segments = raw.split(/[\n;；,，。|]+/).map(s => s.trim()).filter(Boolean);
-  for (const seg of segments) {
-    if (labelRe.test(seg) && matchNumericValue(seg, expected, { isPercent })) return true;
+  const lines = String(text ?? '').split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || !labelRe.test(line)) continue;
+    // If Markdown table row, keep the whole row intact (remove pipe separators) and verify no other metric label steals it
+    const normalizedLine = line.includes('|') ? line.replace(/\|/g, ' ') : line;
+    const matches = [...normalizedLine.matchAll(ALL_METRIC_LABELS_RE)];
+    if (!matches.length) continue;
+    for (let i = 0; i < matches.length; i++) {
+      const m = matches[i];
+      if (!labelRe.test(m[0])) continue;
+      const start = m.index;
+      const end = i + 1 < matches.length ? matches[i + 1].index : normalizedLine.length;
+      const span = normalizedLine.slice(start, end);
+      if (matchNumericValue(span, expected, { isPercent })) return true;
+    }
   }
   return false;
 }
@@ -815,15 +946,18 @@ async function checkGenericCase(job, row, turns, manualReview) {
 
   // 2. Expected files (supports string, array of strings, or protocol object spec)
   const expectedFiles = job.expected?.files;
+  const hasExpectedTextArtifacts = (typeof expectedFiles === 'string' && /\.(md|txt|json|csv|tsv)$/i.test(expectedFiles)) ||
+    (Array.isArray(expectedFiles) && expectedFiles.some(name => /\.(md|txt|json|csv|tsv)$/i.test(name)));
   const generatedTextBodies = [];
   const verifySimpleFile = async name => {
     const found = await resolveGenericArtifact(job, name);
     checks.push(check(`已生成 ${name}`, Boolean(found && found.stat.size > 0)));
     if (found && found.stat.size > 0) {
-      const structCheck = await verifyArtifactStructure(name, found.file);
+      const structCheck = await verifyArtifactStructure(name, found.file, oracle);
       if (structCheck) checks.push(structCheck);
       if (found.stat.size <= 512 * 1024 && /\.(md|txt|json|csv|tsv)$/i.test(name)) {
-        generatedTextBodies.push(await readFile(found.file, 'utf8').catch(() => ''));
+        const raw = await readFile(found.file, 'utf8').catch(() => '');
+        generatedTextBodies.push(/\.md$/i.test(name) ? stripProductAigcMarkdown(raw) : raw);
       }
     }
     return found;
@@ -902,24 +1036,24 @@ async function checkGenericCase(job, row, turns, manualReview) {
     checks.push(check('正确识别附件为空白/无实质内容', !contradictsEmpty && mentionsEmpty));
   }
 
-  // 4b. Protocol expected.calls strict verification (tool name, order, status, exitCode, output)
-  if (Array.isArray(job.expected?.calls)) {
+  // 4b. Protocol expected.calls & unavailable strict verification
+  if (Array.isArray(job.expected?.calls) || Array.isArray(job.expected?.unavailable)) {
     hasStructuredCheck = true;
-    checks.push(...checkProtocolCalls(job.expected.calls, allTools));
+    checks.push(...checkProtocolCalls(job.expected?.calls ?? [], allTools, job.expected?.unavailable ?? []));
   }
 
-  // 4c. Pattern-based media artifact verification (e.g. OPS-C14 jpeg_count)
+  // 4c. Pattern-based media artifact verification (e.g. OPS-C14 jpeg_count + dimensions + size)
   const expectedJpegs = job.expected?.patterns?.jpeg_count ?? oracle?.jpeg_count;
   if (typeof expectedJpegs === 'number' && expectedJpegs > 0 && job.output_dir) {
     hasStructuredCheck = true;
-    checks.push(await verifyJpegOutputs(job.output_dir, expectedJpegs));
+    checks.push(await verifyJpegOutputs(job.output_dir, expectedJpegs, oracle));
   }
 
-  // 5. Remaining business oracle tokens (boundary-safe numeric/text & labeled-metric match)
+  // 5. Remaining business oracle tokens (when text artifacts are required, grade against artifacts only)
   const oracleTokens = collectOracleTokens(oracle);
   if (oracleTokens.length) {
     hasStructuredCheck = true;
-    const corpus = [replyText, ...generatedTextBodies].join('\n');
+    const corpus = hasExpectedTextArtifacts ? generatedTextBodies.join('\n') : [replyText, ...generatedTextBodies].join('\n');
     for (const item of oracleTokens) {
       const leafKey = item.key.split('.').pop()?.replace(/\[\d+\]$/, '') ?? '';
       const hit = typeof item.value === 'number'
