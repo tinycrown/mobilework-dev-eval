@@ -38,7 +38,7 @@ export function followupReadRecoveryRoute(row) {
     !Number.isFinite(current.submitted_at) || (current.sessionId && current.sessionId!==previous.sessionId))return null;
   return '#/workspace/'+encodeURIComponent(row.workspaceId)+'/session/'+encodeURIComponent(previous.sessionId);
 }
-const bridge = (name, fields) => '(async()=>{const b=await window.__MOBILEWORK_ELECTRON__.invokeDesktop('+JSON.stringify(name)+');if(!b)return null;return '+fields+'})()';
+const bridge = (name, fields) => '(async()=>{try{const b=await window.__MOBILEWORK_ELECTRON__.invokeDesktop('+JSON.stringify(name)+');if(!b)return null;return '+fields+'}catch(e){if(e instanceof Error)throw e;let detail="";try{detail=e&&typeof e==="object"?[e.code,e.causeCode,e.message||e.error].filter(Boolean).join(": ")||JSON.stringify(e):String(e);}catch{detail=String(e);}throw new Error("desktop bridge "+'+JSON.stringify(name)+'+" failed: "+detail);}})()';
 const buildProbe = bridge('appBuildInfo','({version:b.version,productVersion:b.productVersion,gitSha:b.gitSha,devMode:b.openworkDevMode})');
 const serverProbe = bridge('openworkServerInfo','({running:b.running,baseUrl:b.baseUrl,token:b.ownerToken||b.clientToken,hostToken:b.hostToken,registryEpoch:b.lease?.registryEpoch,serverInstanceId:b.serverInstanceId,identity:b.identity})');
 const deadlineSources = new WeakMap();

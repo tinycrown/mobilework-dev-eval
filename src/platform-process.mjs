@@ -131,9 +131,10 @@ export async function posixTcpListenerPids(port, signal, { platform = process.pl
   }
 }
 
-// Electron's Linux zygote can inherit the same listening FD. Never pick the
-// first PID: require a single listening main and a verified Electron parent
-// chain for every other listener. Keep ambiguous sets intact for callers.
+// Electron's Linux zygote/helpers and child sidecars (e.g. bun) can inherit
+// the same CDP listening FD. Never pick the first PID: require a unique
+// listening Electron main root and a verified /proc parent chain for every
+// other listener. Keep ambiguous sets intact for callers.
 function reachesMain(processes, child, mainPid) {
   const seen = new Set();
   while (child && !seen.has(child.pid)) {
@@ -145,29 +146,65 @@ function reachesMain(processes, child, mainPid) {
   return false;
 }
 
+function ancestorsInTree(processes, pid) {
+  const chain = [];
+  const seen = new Set();
+  let cur = processes.get(pid);
+  while (cur && !seen.has(cur.pid)) {
+    chain.push(cur.pid);
+    seen.add(cur.pid);
+    cur = processes.get(cur.ppid);
+  }
+  return chain;
+}
+
 export async function linuxElectronOwners(owners, signal, {
   execFn=exec, readlinkFn=readlink, readFileFn=readFile,
 }={}) {
   if (owners.length < 2) return owners;
   const ps = await execFn('ps', ['-axww','-o','pid=,ppid=,command='], {timeout:3000,maxBuffer:8*1024*1024,signal});
   const tree = new Map(parsePosixPsRows(ps.stdout).map(row=>[row.pid,row]));
-  const mains = owners.filter(pid=>tree.has(pid) && !parseSwitchValue(tree.get(pid).command,'type'));
-  if (mains.length!==1 || !owners.every(pid=>reachesMain(tree,tree.get(pid),mains[0]))) return owners;
-  const main=mains[0];
-  const proof=new Set([main]);
-  for (let pid of owners) {
-    while (!proof.has(pid)) {
-      proof.add(pid);
-      pid=tree.get(pid).ppid;
-    }
-  }
+  if (!owners.every(pid=>tree.has(pid))) return owners;
+  const ownerSet = new Set(owners);
+  const chains = new Map(owners.map(pid=>[pid,ancestorsInTree(tree,pid)]));
+  const roots = owners.filter(pid=>!chains.get(pid).slice(1).some(ancestor=>ownerSet.has(ancestor)));
+  if (roots.length !== 1) return owners;
+  const main = roots[0];
+  if (parseSwitchValue(tree.get(main).command,'type')) return owners;
   const exe = await lookupProcessExecutable(main,signal,{platform:'linux',readlinkFn});
   if (!isElectronExecutable(exe,'linux')) return owners;
+  const mainStat = parseLinuxProcStat(await readFileFn('/proc/'+main+'/stat','utf8'));
+  if (!mainStat || mainStat.ppid !== tree.get(main).ppid) return owners;
+  let mainStart;
+  try { mainStart = BigInt(mainStat.starttime); } catch { return owners; }
+  const proof = new Set([main]);
+  const intermediate = new Set();
+  for (const pid of owners) {
+    if (pid === main) continue;
+    const chain = chains.get(pid);
+    const idx = chain.indexOf(main);
+    if (idx < 0) return owners;
+    for (let i = 0; i < idx; i++) {
+      proof.add(chain[i]);
+      if (i > 0) intermediate.add(chain[i]);
+    }
+  }
   for (const pid of proof) {
+    if (pid === main) continue;
     signal?.throwIfAborted();
     const stat = parseLinuxProcStat(await readFileFn('/proc/'+pid+'/stat','utf8'));
-    if (!stat || stat.ppid!==tree.get(pid).ppid ||
-        await lookupProcessExecutable(pid,signal,{platform:'linux',readlinkFn})!==exe) return owners;
+    if (!stat || stat.ppid !== tree.get(pid).ppid) return owners;
+    let pidStart;
+    try { pidStart = BigInt(stat.starttime); } catch { return owners; }
+    if (pidStart < mainStart) return owners;
+    const pidExe = await lookupProcessExecutable(pid,signal,{platform:'linux',readlinkFn});
+    if (!pidExe) return owners;
+    const isElectronHelper = Boolean(parseSwitchValue(tree.get(pid).command,'type'));
+    if (isElectronHelper || intermediate.has(pid)) {
+      if (pidExe !== exe) return owners;
+    } else if (isElectronExecutable(pidExe,'linux') && pidExe !== exe) {
+      return owners;
+    }
   }
   return [main];
 }
@@ -253,15 +290,18 @@ export async function lookupPosixDesktop(cdpUrl, signal, {
     if (!main) throw Error('无法读取调试主进程命令行');
     if (platform==='linux' && parseSwitchValue(main.command,'type')) throw Error('调试端口未由可确认的 Electron 进程监听');
     const tree = new Map(rows.map(row=>[row.pid,row]));
-    const renderers = rows.filter(row =>
+    const helpers = rows.filter(row =>
       (row.ppid === owner || (platform==='linux' && reachesMain(tree,row,owner))) &&
+      Boolean(parseSwitchValue(row.command, 'type')));
+    const renderers = helpers.filter(row =>
       parseSwitchValue(row.command, 'type') === 'renderer' &&
       parseSwitchValue(row.command, 'remote-debugging-port') === String(port));
-    const profiles = [
+    const profiles = [...new Set([
       parseSwitchValue(main.command, 'user-data-dir'),
       ...renderers.map(child => parseSwitchValue(child.command, 'user-data-dir')),
-    ].filter(Boolean);
-    const appPaths = renderers.map(child => parseSwitchValue(child.command, 'app-path')).filter(Boolean);
+      ...(platform==='linux' ? helpers.map(child => parseSwitchValue(child.command, 'user-data-dir')) : []),
+    ].filter(Boolean))];
+    const appPaths = [...new Set(renderers.map(child => parseSwitchValue(child.command, 'app-path')).filter(Boolean))];
     const [currentOwners, recheckStartId, recheckExe] = await Promise.all([
       listeners(),
       lookupPosixProcessStartIdentity(owner, bounded, { platform, execFn, readFileFn }),

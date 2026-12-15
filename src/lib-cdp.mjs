@@ -76,12 +76,26 @@ export function connectSocket(url, onEvent, signal) {
   });
 }
 
+function formatCdpException(exceptionDetails) {
+  const {exception, text} = exceptionDetails ?? {};
+  const rawDesc = typeof exception?.description === 'string' ? exception.description.split(/\r?\n/,1)[0].slice(0,300) : '';
+  const isGenericObject = !rawDesc || rawDesc === 'Object' || /^\[object \w+\]$/.test(rawDesc);
+  if (isGenericObject && Array.isArray(exception?.preview?.properties) && exception.preview.properties.length) {
+    const summary = exception.preview.properties
+      .map(p => `${p.name}: ${p.value ?? p.type ?? ''}`)
+      .join(', ')
+      .slice(0, 300);
+    if (summary) return `{${summary}}`;
+  }
+  if (!isGenericObject) return rawDesc;
+  if (typeof exception?.value === 'string' && exception.value.trim()) return exception.value.slice(0,300);
+  return rawDesc || text || '渲染端表达式执行异常';
+}
+
 export async function evaluate(client, expression, {awaitPromise=false,timeoutMs=5000,signal}={}) {
-  const result = await client.send('Runtime.evaluate', {expression, awaitPromise,returnByValue:true,timeout:timeoutMs}, {timeoutMs,signal});
+  const result = await client.send('Runtime.evaluate', {expression, awaitPromise,returnByValue:true,generatePreview:true,timeout:timeoutMs}, {timeoutMs,signal});
   if (result.exceptionDetails) {
-    const {exception, text} = result.exceptionDetails;
-    const description = typeof exception?.description === 'string' && exception.description.split(/\r?\n/,1)[0].slice(0,300);
-    throw Object.assign(Error(description || text || '渲染端表达式执行异常'), {code:'CDP_EVALUATION_ERROR'});
+    throw Object.assign(Error(formatCdpException(result.exceptionDetails)), {code:'CDP_EVALUATION_ERROR'});
   }
   return result.result?.value;
 }
