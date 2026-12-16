@@ -149,7 +149,7 @@ async function removeSelected(client, selected, signal) {
   return {action, removed, failed, unverified, protectedCount, receipts, verificationError};
 }
 
-async function cleanup({client, config, signal, log, ask, isInteractive, scope, details}) {
+async function cleanup({client, config, signal, log, ask, isInteractive, scope, details, verifyRuntime}) {
   if (config?.cleanWorkspaces === false) return {...details, action:'skipped-by-flag'};
   if (!client?.listQaWorkspaces || !client?.removeQaWorkspace) return {...details, action:'unsupported'};
   let selected;
@@ -178,6 +178,8 @@ async function cleanup({client, config, signal, log, ask, isInteractive, scope, 
     }
   }
   if (!scope.runDir) details.source = config.cleanWorkspaces ? 'flag' : 'prompt';
+  // The process may have changed while waiting for the user's answer.
+  await verifyRuntime?.(signal);
   const result = await removeSelected(client, selected, signal);
   const label = scope.runDir ? '第 ' + details.completedDesktopCount + ' 个桌面用例后' : '启动前';
   log(label + '清理 QA 登记，确认移除 ' + result.removed + '，失败 ' + result.failed +
@@ -186,15 +188,15 @@ async function cleanup({client, config, signal, log, ask, isInteractive, scope, 
 }
 
 export function promptAndCleanWorkspaces({
-  client, config = {}, signal, log = console.log, ask = defaultAsk,
+  client, config = {}, signal, log = console.log, ask = defaultAsk, verifyRuntime,
   isInteractive = Boolean(process.stdin.isTTY && process.stdout.isTTY),
 } = {}) {
-  return cleanup({client,config,signal,log,ask,isInteractive,scope:{outputDir:config.outputDir},details:{}});
+  return cleanup({client,config,signal,log,ask,isInteractive,verifyRuntime,scope:{outputDir:config.outputDir},details:{}});
 }
 
 export function cleanPeriodicWorkspaces({
-  client, signal, runDir, rows = [], excludeIds = [], log = console.log, completedDesktopCount = 0, interval = 10,
+  client, signal, runDir, rows = [], excludeIds = [], log = console.log, completedDesktopCount = 0, interval = 10, verifyRuntime,
 } = {}) {
   if (!runDir) throw Error('周期清理需要本批目录');
-  return cleanup({client,signal,log,scope:{runDir,rows,excludeIds},details:{completedDesktopCount,interval,at:Date.now()}});
+  return cleanup({client,signal,log,verifyRuntime,scope:{runDir,rows,excludeIds},details:{completedDesktopCount,interval,at:Date.now()}});
 }

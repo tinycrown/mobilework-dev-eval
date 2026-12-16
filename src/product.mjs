@@ -99,11 +99,11 @@ async function resolveRuntimeProfile(config,lookup,signal,{platform=process.plat
     const resolved=await realpath(profile);
     if (!users.some(item=>path.relative(item,resolved)==='')) users.push(resolved);
   }
-  if (users.length>1 || (users.length===0 && !config.electronUserData)) {
+  if (users.length!==1) {
     throw Error('无法唯一确认当前调试进程的 Electron 用户目录');
   }
   const configured=config.electronUserData?await realpath(config.electronUserData):null;
-  const userDataDir=users[0] ?? configured;
+  const userDataDir=users[0];
   if (configured && path.relative(userDataDir,configured)!=='') {
     throw Error('配置的 Electron 用户目录与当前调试进程不一致');
   }
@@ -112,6 +112,35 @@ async function resolveRuntimeProfile(config,lookup,signal,{platform=process.plat
 }
 
 export const resolveBoundDesktop=(config,signal)=>resolveRuntimeProfile(config,lookupDesktop,signal);
+
+// Only a live listener can establish the binding. Paths derived for an offline
+// plan and a matching version string are not evidence of a running instance.
+export function requireDesktopRuntime(product) {
+  const runtime=product?.desktopRuntime;
+  if (product?.runtimeBindingError || !Number.isSafeInteger(runtime?.pid) || runtime.pid<=0 ||
+      !runtime.creationId || !runtime.userDataDir || !path.isAbsolute(runtime.userDataDir)) {
+    throw Object.assign(Error('无法绑定被测客户端：'+(product?.runtimeBindingError ??
+      '请确认已启动目标 dev 客户端，并核对调试端口和用户目录。')), {
+      code:'DESKTOP_RUNTIME_UNBOUND',blocked:true,
+    });
+  }
+  return runtime;
+}
+
+export async function verifyDesktopRuntime(config,product,signal,resolve=resolveBoundDesktop) {
+  const expected=requireDesktopRuntime(product);
+  try {
+    const current=await resolve(config,signal);
+    if (current?.pid===expected.pid && current.creationId===expected.creationId &&
+        current.userDataDir===expected.userDataDir) return;
+    throw Error('监听进程或用户目录已变化');
+  } catch (cause) {
+    signal?.throwIfAborted();
+    throw Object.assign(Error('无法确认原桌面实例：'+cause.message,{cause}),{
+      code:'DESKTOP_TARGET_CHANGED',blocked:true,
+    });
+  }
+}
 
 export async function inspectProduct(config,{live=true,signal,lookupDesktop:lookup=lookupDesktop,platform=process.platform}={}) {
   const root = config.clientRoot;

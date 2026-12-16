@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { runCampaign } from '../src/campaign.mjs';
+import { runCampaign } from './fixture-campaign.mjs';
 import { createCollector } from '../src/collector.mjs';
 import { observeFailedAttempt } from '../src/desktop-settlement.mjs';
 import { hasActiveLaterSessionTurn, turnProgressFingerprint } from '../src/dev-observation.mjs';

@@ -40,7 +40,7 @@ function promptsFor(c, job, config = {}) {
     prompts[0]+='\n请将处置复盘以 Markdown 格式保存到输出目录，文件名为「处置复盘.md」。';
     job.prompt_adjustment='OPS-C03 指定处置复盘.md';
   }
-  const webBaseUrl = config.webBaseUrl ?? process.env.MW_EVAL_WEB_BASE_URL ?? null;
+  const webBaseUrl = config.webBaseUrl || process.env.MW_EVAL_WEB_BASE_URL || null;
   return prompts.map(prompt => {
     const text = c.input.variant_prompt ? c.input.variant_prompt + '\n' + prompt : prompt;
     let resolved = text

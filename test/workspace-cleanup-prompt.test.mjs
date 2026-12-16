@@ -4,7 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { cleanPeriodicWorkspaces, filterRemovableQaWorkspaces, promptAndCleanWorkspaces } from '../src/workspace-cleanup-prompt.mjs';
-import { runCampaign } from '../src/campaign.mjs';
+import { runCampaign } from './fixture-campaign.mjs';
 
 const log = () => {};
 const qa = (id, name, folder) => ({id, name, workspaceType:'local', path:folder});
@@ -81,6 +81,16 @@ test('a negative startup answer protects historical IDs during periodic cleanup,
   assert.deepEqual(f.items.map(w=>w.id),['mine','HISTORY']);
   assert.equal((await f.start({ask:async()=>'y'})).removed,1);
   assert.deepEqual(f.items.map(w=>w.id),['mine']);
+});
+
+test('runtime change after confirmation or before periodic cleanup prevents every DELETE',async t=>{
+  const f=await fixture(t);
+  const verifyRuntime=async()=>{throw Object.assign(Error('replaced'),{code:'DESKTOP_TARGET_CHANGED'});};
+  await f.add('HISTORY',{past:true});
+  await assert.rejects(f.start({ask:async()=>'y',verifyRuntime}),{code:'DESKTOP_TARGET_CHANGED'});
+  await f.add('CURRENT');
+  await assert.rejects(f.periodic({verifyRuntime}),{code:'DESKTOP_TARGET_CHANGED'});
+  assert.deepEqual(f.deletes,[]);
 });
 
 test('noninteractive startup, keep and explicit cleanup preserve unrelated registrations', async t => {

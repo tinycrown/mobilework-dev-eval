@@ -4,12 +4,13 @@ import net from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { prepareCases, gradeCase } from './cases.mjs';
+import { prepareWebFixtures } from './web-fixtures.mjs';
 import { createCollector } from './collector.mjs';
 import { networkReport } from './network-report.mjs';
 import { desktopEvidence, startupEvidence } from './desktop-send-evidence.mjs';
 import { summarizeSends } from './perf-diagnostics.mjs';
 import { existingTiming } from './dev-service-timing.mjs';
-import { inspectProduct, compareBuild } from './product.mjs';
+import { inspectProduct, compareBuild, requireDesktopRuntime, verifyDesktopRuntime } from './product.mjs';
 import { alignResourceSamplesToCases } from './perf-align.mjs';
 import { appendPerfHistory } from './perf-compare.mjs';
 import { cleanPeriodicWorkspaces, promptAndCleanWorkspaces } from './workspace-cleanup-prompt.mjs';
@@ -112,7 +113,7 @@ function isLocalPortOpen(port, timeoutMs = 1000) {
 }
 
 export async function runCampaign(config, {mode='run', signal=new AbortController().signal, log=console.log,
-  connect, baseline, strict=false, approvalAssist=Boolean(config.approvalAssist), maxFlowErrors,
+  connect, inspect=inspectProduct, resolveRuntime, baseline, strict=false, approvalAssist=Boolean(config.approvalAssist), maxFlowErrors,
   lateRecoveryTimeoutMs=180_000, lateRecoveryMaxMs, lateRecoveryPollMs=2_000}={}) {
   if (maxFlowErrors !== undefined && (!Number.isSafeInteger(maxFlowErrors) || maxFlowErrors < 1)) {
     throw Error('流程错误上限须为正整数');
@@ -127,7 +128,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
     questionTimeoutSeconds:config.questionTimeoutSeconds ?? 60 };
   const rows = [];
   const persistReport = () => writeReport(runDir,state,rows,{plan:config.validationPlan,baseline});
-  let jobs = [], client, collector, release, finalReport, perfSampler;
+  let jobs = [], client, collector, release, finalReport, perfSampler, webFixtures;
   async function closeDesktop() {
     const closing = client;
     client = undefined;
@@ -135,8 +136,13 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
   }
   await persistReport();
   try {
-    state.product = await inspectProduct(config,{live:mode!=='plan',signal});
+    state.product = await inspect(config,{live:mode!=='plan',signal});
     if (mode !== 'probe') {
+      webFixtures=await prepareWebFixtures(config,mode);
+      if (webFixtures) {
+        config={...config,webBaseUrl:webFixtures.url};
+        log((mode==='plan'?'网页素材已检查，实跑时启动 ':'本批网页测试服务已启动 ')+webFixtures.url);
+      }
       if (!config.validationPlan || config.caseIds.length) jobs = orderDesktopJobs(await prepareCases(config,runDir));
       state.selected = jobs.map(job=>job.case_id);
       state.dataset_sha256 = jobs.find(job=>job.catalog_sha256)?.catalog_sha256 ?? null;
@@ -180,10 +186,12 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
       state.status='blocked';
       state.error={message:'所选用例均缺少专项驱动，详见逐题记录。'};
     } else {
+      const needsDesktop=jobs.some(job=>!job.blockedReason && usesDesktop(job));
+      if (mode==='probe' || needsDesktop) requireDesktopRuntime(state.product);
+      const verifyRuntime=scope=>verifyDesktopRuntime(config,state.product,scope,resolveRuntime);
       const logFiles=[...new Set([...state.product.traceFiles,...config.logFiles])];
       collector=createCollector(runDir,{desktopRuntime:state.product.desktopRuntime,logFiles,productTraceFiles:state.product.traceFiles,
         readMessageConflict:(id,origin)=>client?.readMessageConflict?.(id,origin)});
-      const needsDesktop=jobs.some(job=>!job.blockedReason && usesDesktop(job));
       perfSampler=createPerfSampler({
         runDir,
         enabled: mode === 'run' && Boolean(config.perf),
@@ -219,6 +227,8 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
           });
           attachSignal.throwIfAborted();
           if (client.healthy === false) throw Object.assign(Error('CDP 连接已断开'), {code:'CDP_CONNECTION_LOST'});
+          // Login may take minutes. Recheck the actual listener before trusting the window.
+          await verifyRuntime(attachSignal);
           const target = client.targetInfo;
           state.buildVerification = compareBuild(state.product, target?.build);
           if (Object.values(state.buildVerification).includes(false)) {
@@ -249,6 +259,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
             state.workspaceCleanup = await promptAndCleanWorkspaces({
               client,
               config,
+              verifyRuntime,
               signal: attachSignal,
               log,
             });
@@ -395,7 +406,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
           const details = {completedDesktopCount:completed.length, interval:periodicCleanupInterval};
           let entry;
           try {
-            entry = await cleanPeriodicWorkspaces({client, signal, log, runDir, rows:completed, ...details});
+            entry = await cleanPeriodicWorkspaces({client, signal, log, runDir, rows:completed, verifyRuntime, ...details});
           } catch (error) {
             signal.throwIfAborted();
             if (error.code !== 'DESKTOP_TARGET_CHANGED') throw error;
@@ -593,6 +604,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
       }
     }
     await closeDesktop();
+    await webFixtures?.close?.();
     let timeline,serverEvents;
     try {
       if (collector) {

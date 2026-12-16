@@ -1,3 +1,5 @@
+import {cleanText} from './storage.mjs';
+
 const localHosts = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
 const connectionLost = message => Object.assign(Error(message), {code:'CDP_CONNECTION_LOST'});
@@ -78,24 +80,24 @@ export function connectSocket(url, onEvent, signal) {
 
 function formatCdpException(exceptionDetails) {
   const {exception, text} = exceptionDetails ?? {};
-  const rawDesc = typeof exception?.description === 'string' ? exception.description.split(/\r?\n/,1)[0].slice(0,300) : '';
+  const rawDesc = typeof exception?.description === 'string' ? exception.description.split(/\r?\n/,1)[0] : '';
   const isGenericObject = !rawDesc || rawDesc === 'Object' || /^\[object \w+\]$/.test(rawDesc);
   if (isGenericObject && Array.isArray(exception?.preview?.properties) && exception.preview.properties.length) {
     const summary = exception.preview.properties
+      .filter(p=>['code','causeCode','message','diagnosticMessage','name'].includes(p.name))
       .map(p => `${p.name}: ${p.value ?? p.type ?? ''}`)
-      .join(', ')
-      .slice(0, 300);
+      .join(', ');
     if (summary) return `{${summary}}`;
   }
   if (!isGenericObject) return rawDesc;
-  if (typeof exception?.value === 'string' && exception.value.trim()) return exception.value.slice(0,300);
+  if (typeof exception?.value === 'string' && exception.value.trim()) return exception.value;
   return rawDesc || text || '渲染端表达式执行异常';
 }
 
 export async function evaluate(client, expression, {awaitPromise=false,timeoutMs=5000,signal}={}) {
   const result = await client.send('Runtime.evaluate', {expression, awaitPromise,returnByValue:true,generatePreview:true,timeout:timeoutMs}, {timeoutMs,signal});
   if (result.exceptionDetails) {
-    throw Object.assign(Error(formatCdpException(result.exceptionDetails)), {code:'CDP_EVALUATION_ERROR'});
+    throw Object.assign(Error(cleanText(formatCdpException(result.exceptionDetails)).slice(0,300)), {code:'CDP_EVALUATION_ERROR'});
   }
   return result.result?.value;
 }

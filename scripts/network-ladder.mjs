@@ -6,6 +6,7 @@ import os from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { inspectProduct } from '../src/product.mjs';
 import { connectSocket, evaluate, loopbackUrl } from '../src/lib-cdp.mjs';
+import { serverInfoExpression } from '../src/desktop-bridge.mjs';
 import { serverApi, sameServerBinding } from '../src/dev-client.mjs';
 import { createNetworkTimeline } from '../src/network-timeline.mjs';
 
@@ -35,6 +36,7 @@ const client=await connectSocket(tabs[0].webSocketDebuggerUrl,(method,p)=>{
     p.request.url.startsWith(expectedOrigin+'/workspace/')&&p.request.url.includes('/deliverables-summary'))
     lastWave=Date.now();
 },signal);
+const withServer=(fn,...args)=>evaluate(client,serverInfoExpression(fn,...args),{signal,timeoutMs:18000,awaitPromise:true});
 const evaluateHere=(fn,...args)=>evaluate(client,'('+fn.toString()+')(...'+JSON.stringify(args)+')',{signal,timeoutMs:18000,awaitPromise:true});
 const inventory=async api=>{
   const x=await api.request('GET','/workspaces');
@@ -73,8 +75,7 @@ try{
     if(qa.length!==size)throw Error('Workspace registration count mismatch');
     const ids=qa.map(w=>w.id);
     for(let attempt=0;attempt<60;attempt++){
-      const ready=await evaluateHere(async ids=>{
-        const a=await window.__MOBILEWORK_ELECTRON__.invokeDesktop('mobileworkServerInfo').catch(e=>/not implemented/i.test(String(e?.diagnosticMessage||e?.message||''))?window.__MOBILEWORK_ELECTRON__.invokeDesktop('openworkServerInfo'):Promise.reject(e));
+      const ready=await withServer(async (a,ids)=>{
         return ids.every(id=>a.lease?.workspaces?.some(w=>w.id===id));
       },ids);
       if(ready)break;
@@ -107,8 +108,7 @@ try{
         }
         const scheduled=Date.now()+300;
         const [renderer,direct]=await Promise.all([
-          evaluateHere(async(expected,origin,ids,scheduled)=>{
-            const b=await window.__MOBILEWORK_ELECTRON__.invokeDesktop('mobileworkServerInfo').catch(e=>/not implemented/i.test(String(e?.diagnosticMessage||e?.message||''))?window.__MOBILEWORK_ELECTRON__.invokeDesktop('openworkServerInfo'):Promise.reject(e));
+          withServer(async (b,expected,origin,ids,scheduled)=>{
             if(document.hidden||new URL(b.baseUrl).origin!==origin||localStorage.getItem('openwork.react.activeWorkspace')!==expected||
               document.querySelector('button[aria-label="停止"]')||!ids.every(id=>b.lease?.workspaces?.some(w=>w.id===id)))
               return {changed:true};
@@ -157,8 +157,7 @@ try{
       await delay(Math.max(0,due-Date.now()));
       const started=Date.now();
       const [browser,direct]=await Promise.all([
-        evaluateHere(async (expected,origin)=>{
-          const b=await window.__MOBILEWORK_ELECTRON__.invokeDesktop('mobileworkServerInfo').catch(e=>/not implemented/i.test(String(e?.diagnosticMessage||e?.message||''))?window.__MOBILEWORK_ELECTRON__.invokeDesktop('openworkServerInfo'):Promise.reject(e));
+        withServer(async (b,expected,origin)=>{
           if(document.hidden||new URL(b.baseUrl).origin!==origin||localStorage.getItem('openwork.react.activeWorkspace')!==expected||
             !b.lease?.workspaces?.some(w=>w.id===expected))return {changed:true};
           const headers={Authorization:'Bearer '+(b.ownerToken||b.clientToken),'X-MW-Registry-Epoch':b.lease.registryEpoch};

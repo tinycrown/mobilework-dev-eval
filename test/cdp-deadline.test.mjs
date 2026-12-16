@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {connectSocket,evaluate,evaluateReadOnly,isCdpUnavailable} from '../src/lib-cdp.mjs';
 import {connectDev} from '../src/dev-client.mjs';
-import {runCampaign} from '../src/campaign.mjs';
+import {runCampaign} from './fixture-campaign.mjs';
 
 function useFixtureSocket(t,answer,connect=()=>true) {
   const original=globalThis.WebSocket;

@@ -56,8 +56,8 @@ export function parseLsofListenerPids(stdout) {
   return [...owners];
 }
 
-export function parseSsListenerPids(stdout, port, addresses = desktopListenAddresses) {
-  const owners = new Set();
+function ssListeners(stdout, port, addresses = desktopListenAddresses) {
+  const sockets = [];
   const portText = ':' + port;
   const allowed = new Set(addresses.map(item => item.replace(/^\[|\]$/g, '')));
   for (const line of String(stdout ?? '').split(/\r?\n/)) {
@@ -67,12 +67,22 @@ export function parseSsListenerPids(stdout, port, addresses = desktopListenAddre
     if (!local) continue;
     const host = local.slice(0, -portText.length).replace(/^\[|\]$/g, '');
     if (host !== '*' && !allowed.has(host)) continue;
-    for (const match of line.matchAll(/pid=(\d+)/g)) {
+    const holders = [];
+    for (const match of line.matchAll(/\bpid=(\d+)(?:,fd=(\d+))?/g)) {
       const pid = Number(match[1]);
-      if (Number.isSafeInteger(pid) && pid > 0) owners.add(pid);
+      if (Number.isSafeInteger(pid) && pid > 0) holders.push({pid,fd:match[2]});
     }
+    sockets.push({holders,inode:line.match(/\bino:([1-9]\d*)\b/)?.[1]});
   }
-  return [...owners];
+  return sockets;
+}
+
+function listenerPids(sockets) {
+  return [...new Set(sockets.flatMap(s=>s.holders.map(h=>h.pid)))];
+}
+
+export function parseSsListenerPids(stdout, port, addresses = desktopListenAddresses) {
+  return listenerPids(ssListeners(stdout,port,addresses));
 }
 
 export function parsePosixPsRows(stdout) {
@@ -112,13 +122,23 @@ export async function windowsTcpListenerPids(port, signal, addresses = desktopLi
   return parseWindowsTcpListenerPids(stdout, port, addresses);
 }
 
-export async function posixTcpListenerPids(port, signal, { platform = process.platform, addresses = desktopListenAddresses, execFn = exec } = {}) {
+export async function posixTcpListenerPids(port, signal, options = {}) {
+  const {platform=process.platform,addresses=desktopListenAddresses,execFn=exec,electronTree}=options;
   if (platform === 'linux') {
+    let result;
     try {
-      const { stdout } = await execFn('ss', ['-H', '-ltnp', 'sport', '=', ':' + port], { timeout: 2500, maxBuffer: 2 * 1024 * 1024, signal });
-      return parseSsListenerPids(stdout, port, addresses);
+      result = await execFn('ss', ['-H', electronTree?'-ltnpe':'-ltnp', 'sport', '=', ':' + port], { timeout: 2500, maxBuffer: 2 * 1024 * 1024, signal });
     } catch (error) {
       if (error?.code !== 'ENOENT') throw error;
+    }
+    if (result) {
+      const sockets=ssListeners(result.stdout,port,addresses);
+      const owners=listenerPids(sockets);
+      if (!electronTree) return owners;
+      if (sockets.some(s=>!s.holders.length)) throw Error('无法确认监听套接字所属进程');
+      // Distinct LISTEN rows are distinct sockets, even for related PIDs.
+      if (owners.length<2 || sockets.length!==1) return owners;
+      return linuxElectronOwners(owners,signal,{...options,socket:sockets[0]});
     }
   }
   try {
@@ -159,9 +179,20 @@ function ancestorsInTree(processes, pid) {
 }
 
 export async function linuxElectronOwners(owners, signal, {
-  execFn=exec, readlinkFn=readlink, readFileFn=readFile,
+  execFn=exec, readlinkFn=readlink, readFileFn=readFile, socket,
 }={}) {
   if (owners.length < 2) return owners;
+  if (!socket?.inode || !owners.every(pid=>socket.holders.some(h=>h.pid===pid))) return owners;
+  for (const {pid,fd} of socket.holders) {
+    signal?.throwIfAborted();
+    if (!fd) return owners;
+    try {
+      if (await readlinkFn('/proc/'+pid+'/fd/'+fd)!=='socket:['+socket.inode+']') return owners;
+    } catch {
+      signal?.throwIfAborted();
+      return owners;
+    }
+  }
   const ps = await execFn('ps', ['-axww','-o','pid=,ppid=,command='], {timeout:3000,maxBuffer:8*1024*1024,signal});
   const tree = new Map(parsePosixPsRows(ps.stdout).map(row=>[row.pid,row]));
   if (!owners.every(pid=>tree.has(pid))) return owners;
@@ -212,8 +243,8 @@ export async function linuxElectronOwners(owners, signal, {
 export async function lookupTcpListenerPids(port, signal, options = {}) {
   const platform = options.platform ?? process.platform;
   if (platform === 'win32') return windowsTcpListenerPids(port, signal, options.addresses, options.execFn);
-  const owners = await posixTcpListenerPids(port, signal, { ...options, platform });
-  return platform==='linux' && options.electronTree ? linuxElectronOwners(owners,signal,options) : owners;
+  // A PID-only lsof result cannot prove shared socket ownership.
+  return posixTcpListenerPids(port, signal, { ...options, platform });
 }
 
 export async function lookupProcessExecutable(pid, signal, { platform = process.platform, execFn = exec, readlinkFn = readlink } = {}) {
@@ -290,9 +321,38 @@ export async function lookupPosixDesktop(cdpUrl, signal, {
     if (!main) throw Error('无法读取调试主进程命令行');
     if (platform==='linux' && parseSwitchValue(main.command,'type')) throw Error('调试端口未由可确认的 Electron 进程监听');
     const tree = new Map(rows.map(row=>[row.pid,row]));
-    const helpers = rows.filter(row =>
+    const candidates = rows.filter(row =>
       (row.ppid === owner || (platform==='linux' && reachesMain(tree,row,owner))) &&
-      Boolean(parseSwitchValue(row.command, 'type')));
+      Boolean(parseSwitchValue(row.command, 'type')) &&
+      (parseSwitchValue(row.command,'user-data-dir') || parseSwitchValue(row.command,'app-path')));
+    const helpers=[];
+    const verified=new Set([owner]);
+    for (const candidate of candidates) {
+      if (platform==='linux') {
+        // A command-line --type alone cannot vouch for a user profile. Verify
+        // every helper up to the owner, including non-listening zygotes.
+        let row=candidate;
+        while (row && !verified.has(row.pid)) {
+          bounded.throwIfAborted();
+          const binary=await lookupProcessExecutable(row.pid,bounded,{platform,readlinkFn});
+          if (binary!==exe) break;
+          let stat;
+          try {
+            stat=parseLinuxProcStat(await readFileFn('/proc/'+row.pid+'/stat','utf8'));
+          } catch (error) {
+            bounded.throwIfAborted();
+            // A helper can exit after the exe check. Discard this unverified chain.
+            if (error?.code==='ENOENT' || error?.code==='ESRCH') break;
+            throw error;
+          }
+          if (!stat || stat.ppid!==row.ppid || BigInt(stat.starttime)<BigInt(startId)) break;
+          row=tree.get(row.ppid);
+        }
+        if (!row || !verified.has(row.pid)) continue;
+        verified.add(candidate.pid);
+      }
+      helpers.push(candidate);
+    }
     const renderers = helpers.filter(row =>
       parseSwitchValue(row.command, 'type') === 'renderer' &&
       parseSwitchValue(row.command, 'remote-debugging-port') === String(port));

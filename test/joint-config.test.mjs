@@ -17,14 +17,19 @@ test('联合基线按原顺序运行基础 13 题和 WorkBuddy 9 题，保留 MO
   assert.equal(caseIds.some(id => id.startsWith('MEM-')), false);
 });
 
-test('联合配置按配置文件位置解析相对路径，开启审批接管和 60 秒首项追问策略', async () => {
+test('联合配置沿用本地客户端目录或 Linux 包的固定路径，数据和输出目录相对配置解析', async () => {
   const raw = JSON.parse(await readFile(file, 'utf8'));
   const config = await loadConfig(file);
-  for (const key of ['clientRoot', 'datasetRoot', 'outputDir']) {
+  for (const key of ['datasetRoot', 'outputDir']) {
     assert.equal(path.win32.isAbsolute(raw[key]), false);
     assert.equal(config[key], path.resolve(path.dirname(file), raw[key]));
   }
-  assert.equal(path.basename(config.clientRoot), 'MW-V1.0.1');
+  assert.equal(config.clientRoot, path.resolve(path.dirname(file),raw.clientRoot));
+  for (const name of ['config.json','config.coverage-100.json']) {
+    const other=await loadConfig(path.join(projectRoot,name));
+    assert.equal(other.clientRoot,config.clientRoot);
+  }
+  if (path.posix.isAbsolute(raw.clientRoot)) assert.equal(raw.clientRoot,'/home/huawei/Desktop/mw/client');
   assert.equal(path.basename(config.datasetRoot), 'MobileWork-联合基线-v1.0-24题');
   assert.equal(config.electronUserData, undefined);
   assert.equal(config.approvalAssist, true);

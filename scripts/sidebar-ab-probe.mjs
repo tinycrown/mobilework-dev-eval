@@ -8,6 +8,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { connectSocket, evaluate, loopbackUrl } from '../src/lib-cdp.mjs';
 import { inspectProduct } from '../src/product.mjs';
+import { serverInfoExpression } from '../src/desktop-bridge.mjs';
 import { serverApi } from '../src/dev-client.mjs';
 import { createEventLoopLagMonitor, summarizeSidebarAB } from '../src/mainthread-trace.mjs';
 import { expectedWorkspaces, leftSidebarState, withSidebarRestored } from '../src/sidebar-probe-checks.mjs';
@@ -40,6 +41,9 @@ const client = await connectSocket(tab.webSocketDebuggerUrl, (method, p) => {
   }
 }, signal);
 
+const withServer = (fn, ...args) => evaluate(client, serverInfoExpression(fn, ...args), {
+  signal, timeoutMs: 15000, awaitPromise: true,
+});
 const evalFn = (fn, ...args) => evaluate(client, `(${fn.toString()})(...${JSON.stringify(args)})`, {
   signal,
   timeoutMs: 15000,
@@ -61,12 +65,7 @@ try {
     const elMonitor = createEventLoopLagMonitor({ resolutionMs: 20 });
     let nodeEventLoopLag;
     elMonitor.start();
-    const probe = await evalFn(async (origin, probeTag, expectedIds, desired) => {
-      const b = await window.__MOBILEWORK_ELECTRON__.invokeDesktop('mobileworkServerInfo').catch(e =>
-        /not implemented/i.test(String(e?.diagnosticMessage || e?.message || ''))
-          ? window.__MOBILEWORK_ELECTRON__.invokeDesktop('openworkServerInfo')
-          : Promise.reject(e)
-      );
+    const probe = await withServer(async (b, origin, probeTag, expectedIds, desired) => {
       if (document.hidden || new URL(b.baseUrl).origin !== origin) {
         return { valid: false, error: 'window-hidden-or-origin-mismatch' };
       }

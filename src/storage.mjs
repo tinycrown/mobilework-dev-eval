@@ -5,12 +5,12 @@ import path from 'node:path';
 export function cleanText(text) {
   return String(text)
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9_.+/=-]+/gi, '$1 [REDACTED]')
-    .replace(/([?&](?:access_token|refresh_token|api_key|token|code|password|secret|client_secret)=)[^&#\s]*/gi, '$1[REDACTED]')
-    .replace(/((?:authorization|set-cookie|cookie|api[-_]?key|access[-_]?token|refresh[-_]?token|host[-_]?token|client[-_]?secret|secret|password)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^,\s;}"']+)/gi, '$1[REDACTED]');
+    .replace(/([?&](?:access_token|refresh_token|api_key|(?:client|owner|host)[-_]?token|token|code|password|secret|client_secret)=)[^&#\s]*/gi, '$1[REDACTED]')
+    .replace(/((?:authorization|set-cookie|cookie|api[-_]?key|access[-_]?token|refresh[-_]?token|(?:host|owner|client)[-_]?token|client[-_]?secret|\btoken|secret|password)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^,\s;}"']+)/gi, '$1[REDACTED]');
 }
 
 function redactValue(key, value) {
-  const sensitive = /^(authorization|proxy-authorization|set-cookie|cookie|password|secret|api[-_]?key|access[-_]?token|refresh[-_]?token|host[-_]?token|client[-_]?secret)$/i.test(key);
+  const sensitive = /^(authorization|proxy-authorization|set-cookie|cookie|password|secret|api[-_]?key|access[-_]?token|refresh[-_]?token|(?:host|owner|client)[-_]?token|client[-_]?secret)$/i.test(key);
   if (sensitive || (key.toLowerCase() === 'token' && typeof value === 'string')) return '[REDACTED]';
   return typeof value === 'string' ? cleanText(value) : value;
 }

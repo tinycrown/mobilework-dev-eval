@@ -9,7 +9,7 @@ import {mkdtemp,mkdir,writeFile,readFile,rm} from 'node:fs/promises';
 import {runInNewContext} from 'node:vm';
 import os from 'node:os';
 import path from 'node:path';
-import {runCampaign} from '../src/campaign.mjs';
+import {runCampaign} from './fixture-campaign.mjs';
 import {createNetworkObserver,desktopTransitionGuard,observeEngine,reconcileCapturedPromptReceipts} from '../src/dev-observation.mjs';
 import {canAttachDesktop,followupReadRecoveryRoute,serverApi} from '../src/dev-client.mjs';
 
@@ -44,6 +44,24 @@ test('serverApi supports both mobileworkServerInfo and legacy openworkServerInfo
     assert.deepEqual(called, supported==='mobileworkServerInfo'
       ? ['mobileworkServerInfo']
       : ['mobileworkServerInfo','openworkServerInfo']);
+  }
+});
+
+test('serverApi falls back only for the named missing IPC method and redacts failures',async()=>{
+  for(const [error,expected] of [
+    [{diagnosticMessage:'store backend not implemented'},'store backend'],
+    [{message:'Electron desktop bridge method is not implemented yet: otherMethod'},'otherMethod'],
+    [{code:'MW1',causeCode:'execution_identity_stale',ownerToken:'DEMO_OWNER'},'execution_identity_stale'],
+    [{diagnosticMessage:'oops ownerToken=DEMO_OWNER clientToken: DEMO_CLIENT'},'oops'],
+    [{ownerToken:'DEMO_OWNER',clientToken:'DEMO_CLIENT'},'IPC error'],
+  ]) {
+    const calls=[];
+    const client={send:async(_,p)=>({result:{value:await runInNewContext(p.expression,{
+      window:{__MOBILEWORK_ELECTRON__:{async invokeDesktop(name){calls.push(name);throw error;}}},
+    })}})};
+    await assert.rejects(serverApi(client,new AbortController().signal,1000),
+      e=>e.message.includes(expected)&&!e.message.includes('DEMO_'));
+    assert.deepEqual(calls,['mobileworkServerInfo']);
   }
 });
 

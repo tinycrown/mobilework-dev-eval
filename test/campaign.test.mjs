@@ -4,7 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { appendFile, mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
-import {runCampaign} from '../src/campaign.mjs';
+import {runCampaign} from './fixture-campaign.mjs';
 import {lockClient} from '../src/lock.mjs';
 
 async function fixture(t,caseIds=['SES-02']) {
@@ -41,7 +41,7 @@ test('two identical pre-submit renderer failures stop subsequent desktop cases w
   assert.equal(attempts,2);
   assert.deepEqual(result.rows.map(r=>r.status),['blocked','blocked','cancelled','blocked']);
   assert.equal(result.rows[3].error.code,'MODEL_PROXY_RUNTIME_UNBOUND');
-  assert.equal(result.state.preflightWarnings[0].code,'MODEL_PROXY_PREFLIGHT_UNBOUND');
+  assert.equal(result.state.preflightWarnings[0].code,'MODEL_PROXY_PREFLIGHT_MISSING');
   assert.equal(result.rows[2].error.code,'DESKTOP_CIRCUIT_OPEN');
   assert.equal(result.state.desktopCircuit.cancelledBeforeStart,1);
   assert.equal(result.state.status,'stopped');

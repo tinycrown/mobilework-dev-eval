@@ -45,8 +45,8 @@ test('Linux shared CDP fd binds only a proven Electron family and rechecks the l
     let snapshots=0;
     return lookupPosixDesktop('http://127.0.0.1:9223',undefined,{
       platform:'linux',
-      execFn:async name=>({stdout:name==='ps'?ps:'LISTEN 0 10 127.0.0.1:9223 0.0.0.0:* users:(("electron",pid=12,fd=22),("electron",pid='+(++snapshots>1&&change?21:10)+',fd=22))'}),
-      readlinkFn:async file=>wrong&&file.includes('/11/')?'/other/electron':'/opt/electron',
+      execFn:async name=>({stdout:name==='ps'?ps:'LISTEN 0 10 127.0.0.1:9223 0.0.0.0:* users:(("electron",pid=12,fd=22),("electron",pid='+(++snapshots>1&&change?21:10)+',fd=22)) ino:4721'}),
+      readlinkFn:async file=>file.includes('/fd/')?'socket:[4721]':wrong&&file.includes('/11/')?'/other/electron':'/opt/electron',
       readFileFn:async file=>{const id=Number(file.split('/')[2]);return id+' (electron) S '+(id===10?1:id-1)+time;}
     });
   }
@@ -59,19 +59,60 @@ test('Linux shared CDP fd binds only a proven Electron family and rechecks the l
   await assert.rejects(lookup({change:true}),/已更换/);
 });
 
+test('Linux skips a vanished helper or its ancestor without trusting its profile or hiding other errors',async()=>{
+  const ps=[
+    '10 1 /opt/electron',
+    '11 10 /opt/electron --type=zygote',
+    '12 11 /opt/electron --type=renderer --remote-debugging-port=9223 --user-data-dir=/stale --app-path=/stale-app',
+    '13 10 /opt/electron --type=utility --user-data-dir=/active',
+  ].join('\n');
+  function lookup(failedPid,code,controller){
+    return lookupPosixDesktop('http://127.0.0.1:9223',controller?.signal,{
+      platform:'linux',
+      execFn:async name=>({stdout:name==='ps'?ps:'LISTEN 0 10 127.0.0.1:9223 0.0.0.0:* users:(("electron",pid=10,fd=22))'}),
+      readlinkFn:async()=>'/opt/electron',
+      readFileFn:async file=>{
+        const pid=Number(file.split('/')[2]);
+        if(pid===failedPid){
+          controller?.abort();
+          throw Object.assign(Error(file),{code});
+        }
+        const parent=pid===10?1:pid===12?11:10;
+        return pid+' (electron) S '+parent+' 0'.repeat(17)+' '+(150+pid);
+      },
+    });
+  }
+  for (const [pid,code] of [[12,'ENOENT'],[11,'ESRCH']]){
+    const bound=await lookup(pid,code);
+    assert.equal(bound.pid,10);
+    assert.deepEqual(bound.profiles,['/active']);
+    assert.deepEqual(bound.appPaths,[]);
+  }
+  await assert.rejects(lookup(12,'EACCES'),error=>error.cause?.code==='EACCES');
+  await assert.rejects(lookup(10,'ENOENT'),error=>error.cause?.code==='ENOENT');
+  await assert.rejects(lookup(12,'ENOENT',new AbortController()),{name:'AbortError'});
+});
+
 test('Linux shared CDP fd accepts inherited-FD child sidecar (e.g. bun) under Electron main',async()=>{
   const ps=[
     '3728054 3728037 /opt/mw/electron ./electron/main.mjs',
     '3728359 3728054 /proc/self/exe --type=utility --utility-sub-type=network.mojom.NetworkService --user-data-dir=/home/u/.mobilework_dev/electron-dev',
     '3730181 3728054 /opt/mw/sidecars/bun /opt/mw/serve.ts --port 33731',
   ].join('\n')+'\n';
-  function lookup({bunStart=200,bunExe='/opt/mw/sidecars/bun',bunPpid=3728054}={}){
+  const shared='LISTEN 0 10 127.0.0.1:9223 0.0.0.0:* users:(("bun",pid=3730181,fd=77),("electron",pid=3728054,fd=66)) ino:97531';
+  function lookup({bunStart=200,bunExe='/opt/mw/sidecars/bun',bunPpid=3728054,ss=shared,
+    helperExe='/opt/mw/electron',bunFd='socket:[97531]'}={}){
     return lookupPosixDesktop('http://127.0.0.1:9223',undefined,{
       platform:'linux',
-      execFn:async name=>({stdout:name==='ps'?ps:'LISTEN 0 10 127.0.0.1:9223 0.0.0.0:* users:(("bun",pid=3730181,fd=66),("electron",pid=3728054,fd=66))'}),
-      readlinkFn:async file=>file.includes('/3730181/')?bunExe:'/opt/mw/electron',
+      execFn:async name=>({stdout:name==='ps'?ps:ss}),
+      readlinkFn:async file=>{
+        if(file.includes('/fd/'))return file.endsWith('/77')?bunFd:'socket:[97531]';
+        if(file.includes('/3728359/'))return helperExe;
+        return file.includes('/3730181/')?bunExe:'/opt/mw/electron';
+      },
       readFileFn:async file=>{
         if(file.includes('/3728054/')) return '3728054 (electron) S 3728037'+' 0'.repeat(17)+' 155';
+        if(file.includes('/3728359/')) return '3728359 (electron) S 3728054'+' 0'.repeat(17)+' 161';
         return '3730181 (bun) S '+bunPpid+' 0'.repeat(17)+' '+bunStart;
       },
     });
@@ -82,6 +123,13 @@ test('Linux shared CDP fd accepts inherited-FD child sidecar (e.g. bun) under El
   await assert.rejects(lookup({bunStart:100}),/多个监听/);
   await assert.rejects(lookup({bunExe:'/other/electron'}),/多个监听/);
   await assert.rejects(lookup({bunPpid:1}),/多个监听/);
+  await assert.rejects(lookup({bunFd:'socket:[123]'}),/多个监听/);
+  await assert.rejects(lookup({ss:shared.replace(' ino:97531','')}),/多个监听/);
+  await assert.rejects(lookup({ss:shared.replace(',fd=77','')}),/多个监听/);
+  const split=shared.replace('("bun",pid=3730181,fd=77),','')+
+    '\nLISTEN 0 10 [::1]:9223 [::]:* users:(("bun",pid=3730181,fd=77)) ino:123';
+  await assert.rejects(lookup({ss:split}),/多个监听/);
+  assert.deepEqual((await lookup({helperExe:'/opt/unrelated'})).profiles,[]);
 });
 
 test('CDP evaluate formats plain thrown object previews instead of bare Object',async()=>{
@@ -100,6 +148,8 @@ test('CDP evaluate formats plain thrown object previews instead of bare Object',
                 {name:'code',type:'string',value:'MW100000001'},
                 {name:'causeCode',type:'string',value:'execution_identity_stale'},
                 {name:'message',type:'string',value:'身份已变更'},
+                {name:'ownerToken',type:'string',value:'DEMO_OWNER'},
+                {name:'diagnosticMessage',type:'string',value:'clientToken=DEMO_CLIENT'},
               ],
             },
           },
@@ -112,6 +162,7 @@ test('CDP evaluate formats plain thrown object previews instead of bare Object',
     error=>error.code==='CDP_EVALUATION_ERROR' &&
       error.message.includes('MW100000001') &&
       error.message.includes('execution_identity_stale') &&
+      !error.message.includes('DEMO_') &&
       error.message !== 'Object'
   );
 });
