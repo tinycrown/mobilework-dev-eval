@@ -13,7 +13,7 @@ import { existingTiming } from './dev-service-timing.mjs';
 import { inspectProduct, compareBuild, requireDesktopRuntime, verifyDesktopRuntime } from './product.mjs';
 import { alignResourceSamplesToCases } from './perf-align.mjs';
 import { appendPerfHistory } from './perf-compare.mjs';
-import { cleanPeriodicWorkspaces, promptAndCleanWorkspaces } from './workspace-cleanup-prompt.mjs';
+import { checkStartupWorkspaceCount, cleanPeriodicWorkspaces, promptAndCleanWorkspaces } from './workspace-cleanup-prompt.mjs';
 import { createPerfSampler } from './perf-sampler.mjs';
 import { startWorkerSampler, finishWorkerPerf } from './worker-perf.mjs';
 import { startKernelController, collectKernelFiles } from './worker-kernel.mjs';
@@ -280,6 +280,10 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
               signal: attachSignal,
               log,
             });
+          } else if (mode === 'probe' && !workspaceCleanupChecked) {
+            workspaceCleanupChecked = true;
+            const summary = await checkStartupWorkspaceCount({ client, config, signal: attachSignal, log });
+            if (summary) state.workspaceInventory = { total: summary.total, qaCount: summary.qaTotal };
           }
           return client;
         } catch (error) {

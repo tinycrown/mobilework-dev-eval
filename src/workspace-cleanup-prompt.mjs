@@ -4,8 +4,21 @@ import path from 'node:path';
 import { cleanText } from './storage.mjs';
 
 const YES_ANSWERS = new Set(['y', 'yes', '是', '1']);
+export const WORKSPACE_WARN_THRESHOLD = 10;
 const samePath = (a,b) => path.relative(a,b) === '';
 const errorMessage = error => cleanText(error?.message ?? error);
+
+function formatExcessWorkspaceWarning({ total, qaTotal, removable, threshold }) {
+  if (!Number.isFinite(total) || total <= threshold) return null;
+  const unownedQa = Math.max(0, qaTotal - removable);
+  if (removable > 0) {
+    const extra = unownedQa > 0
+      ? `；另有 ${unownedQa} 个来自其他目录或未结算批次的 QA 工作空间，不会自动删除，建议在客户端手动清理。`
+      : '。';
+    return `提示：当前客户端共登记 ${total} 个工作空间（超过建议上限 ${threshold} 个，其中 QA 前缀 ${qaTotal} 个，本目录已核验可自动清理 ${removable} 个），过多工作空间会导致轮询拥塞和卡顿${extra}`;
+  }
+  return `提示：当前客户端共登记 ${total} 个工作空间（超过建议上限 ${threshold} 个，其中 QA 前缀 ${qaTotal} 个，本目录可自动清理 0 个）。过多工作空间会导致轮询拥塞和卡顿，建议先在客户端清理历史工作空间或重置 dev 用户目录后再跑全量。`;
+}
 
 export function qaWorkspaceName(row, peer = false) {
   return 'QA ' + row.case_id + (peer ? ' B ' : ' ') + row.run_id.slice(0, 8);
@@ -150,12 +163,34 @@ async function removeSelected(client, selected, signal) {
 }
 
 async function cleanup({client, config, signal, log, ask, isInteractive, scope, details, verifyRuntime}) {
-  if (config?.cleanWorkspaces === false) return {...details, action:'skipped-by-flag'};
+  const threshold = Number.isInteger(config?.workspaceWarnThreshold) && config.workspaceWarnThreshold > 0
+    ? config.workspaceWarnThreshold : WORKSPACE_WARN_THRESHOLD;
+  const isStartup = !scope.runDir;
+  if (config?.cleanWorkspaces === false) {
+    if (isStartup && client?.listQaWorkspaces) {
+      try {
+        const items = await inventory(client, signal);
+        const qaTotal = filterRemovableQaWorkspaces(items).length;
+        details.total = items.length;
+        details.qaTotal = qaTotal;
+        const warning = formatExcessWorkspaceWarning({ total: items.length, qaTotal, removable: 0, threshold });
+        if (warning) {
+          details.excessWarning = warning;
+          log(warning);
+        }
+      } catch (error) {
+        checkInterrupt(error, signal);
+      }
+    }
+    return {...details, action:'skipped-by-flag'};
+  }
   if (!client?.listQaWorkspaces || !client?.removeQaWorkspace) return {...details, action:'unsupported'};
-  let selected;
+  let selected, qaTotal = 0;
   try {
     const items = await inventory(client, signal);
     details.total = items.length;
+    qaTotal = filterRemovableQaWorkspaces(items).length;
+    details.qaTotal = qaTotal;
     selected = await ownedWorkspaces(items, scope, signal);
     details.qaCount = selected.length;
   } catch (error) {
@@ -163,15 +198,24 @@ async function cleanup({client, config, signal, log, ask, isInteractive, scope, 
     log('读取 QA 工作区或核验归属失败，跳过清理。' + errorMessage(error));
     return {...details, action:'list-failed', error:errorMessage(error)};
   }
+  if (isStartup) {
+    const warning = formatExcessWorkspaceWarning({ total: details.total, qaTotal, removable: selected.length, threshold });
+    if (warning) {
+      details.excessWarning = warning;
+      log(warning);
+    }
+  }
   if (!selected.length) return {...details, action:'none'};
 
-  if (!scope.runDir && config.cleanWorkspaces !== true) {
+  if (isStartup && config.cleanWorkspaces !== true) {
     if (!isInteractive) {
       log('当前为非交互终端，保留历史 QA 工作区。可用 --clean-workspaces 清理已核验的历史登记。');
       return {...details, action:'skipped-noninteractive'};
     }
-    log('检测到 ' + selected.length + ' 个已核验的历史 QA 工作区，过多工作区可能导致轮询拥塞。');
-    const answer = await ask('是否取消这些历史登记？磁盘文件会保留。[y/N] ', signal);
+    if (!details.excessWarning) {
+      log('检测到 ' + selected.length + ' 个已核验的历史 QA 工作区，过多工作区可能导致轮询拥塞。');
+    }
+    const answer = await ask('是否取消这 ' + selected.length + ' 个历史 QA 登记？磁盘文件会保留。[y/N] ', signal);
     if (!YES_ANSWERS.has(String(answer ?? '').trim().toLowerCase())) {
       log('已保留历史 QA 工作区，继续开始测试。');
       return {...details, action:'kept'};
@@ -185,6 +229,24 @@ async function cleanup({client, config, signal, log, ask, isInteractive, scope, 
   log(label + '清理 QA 登记，确认移除 ' + result.removed + '，失败 ' + result.failed +
     '，未确认 ' + result.unverified + '，受保护 ' + result.protectedCount + '。');
   return {...details, ...result};
+}
+
+export async function checkStartupWorkspaceCount({
+  client, config = {}, signal, log = console.log,
+} = {}) {
+  if (!client?.listQaWorkspaces) return null;
+  const threshold = Number.isInteger(config?.workspaceWarnThreshold) && config.workspaceWarnThreshold > 0
+    ? config.workspaceWarnThreshold : WORKSPACE_WARN_THRESHOLD;
+  try {
+    const items = await inventory(client, signal);
+    const qaTotal = filterRemovableQaWorkspaces(items).length;
+    const warning = formatExcessWorkspaceWarning({ total: items.length, qaTotal, removable: 0, threshold });
+    if (warning) log(warning);
+    return { total: items.length, qaTotal, ...(warning ? { excessWarning: warning } : {}) };
+  } catch (error) {
+    checkInterrupt(error, signal);
+    return null;
+  }
 }
 
 export function promptAndCleanWorkspaces({

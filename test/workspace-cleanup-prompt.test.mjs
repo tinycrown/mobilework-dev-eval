@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import os from 'node:os';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
-import { cleanPeriodicWorkspaces, filterRemovableQaWorkspaces, promptAndCleanWorkspaces } from '../src/workspace-cleanup-prompt.mjs';
+import { checkStartupWorkspaceCount, cleanPeriodicWorkspaces, filterRemovableQaWorkspaces, promptAndCleanWorkspaces } from '../src/workspace-cleanup-prompt.mjs';
 import { runCampaign } from './fixture-campaign.mjs';
 
 const log = () => {};
@@ -177,6 +177,35 @@ test('changed identity and cancellation cannot be swallowed as ordinary cleanup 
   await assert.rejects(f.periodic(),{code:'DESKTOP_TARGET_CHANGED'});
   await assert.rejects(f.periodic({signal:AbortSignal.abort()}),{name:'AbortError'});
   assert.equal(count,1);
+});
+
+test('startup warns clearly when total workspaces exceed threshold even with zero removable items or --keep-workspaces', async t => {
+  const f = await fixture(t);
+  for (let i = 1; i <= 12; i++) {
+    f.items.push(qa('ext-' + i, 'QA EXT-' + i + ' deadbeef', path.join(f.root, 'other-bundle', 'w' + i)));
+  }
+  const messages = [];
+  const resNone = await f.start({ log: msg => messages.push(msg), ask: () => assert.fail('must not ask') });
+  assert.equal(resNone.action, 'none');
+  assert.equal(resNone.total, 13);
+  assert.equal(resNone.qaTotal, 13);
+  assert.match(resNone.excessWarning, /共登记 13 个工作空间[\s\S]*建议先在客户端清理历史工作空间/);
+  assert.ok(messages.some(m => m.includes('共登记 13 个工作空间')));
+
+  const keepMsgs = [];
+  const resKeep = await f.start({
+    log: msg => keepMsgs.push(msg),
+    config: { outputDir: f.outputDir, cleanWorkspaces: false },
+  });
+  assert.equal(resKeep.action, 'skipped-by-flag');
+  assert.equal(resKeep.total, 13);
+  assert.ok(keepMsgs.some(m => m.includes('共登记 13 个工作空间')));
+
+  const probeMsgs = [];
+  const probeSummary = await checkStartupWorkspaceCount({ client: f.client, log: msg => probeMsgs.push(msg) });
+  assert.equal(probeSummary.total, 13);
+  assert.equal(probeSummary.qaTotal, 13);
+  assert.ok(probeMsgs.some(m => m.includes('共登记 13 个工作空间')));
 });
 
 async function batch(t,{n=11,config={},stop=false,changeIdentity=false,failRemoval=false,unresolved=false}={}) {
