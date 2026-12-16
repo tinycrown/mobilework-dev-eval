@@ -681,7 +681,7 @@ export async function connectDev(config,{signal=new AbortController().signal,att
         const reply = await client.send('Performance.getMetrics', {}, { signal: scoped, timeoutMs });
         return Array.isArray(reply?.metrics) ? reply.metrics : null;
       },
-      async run(job,row,{signal:caseSignal,save,exercise=exerciseDesktopJob}){
+      async run(job,row,{signal:caseSignal,save,exercise=exerciseDesktopJob,beforeFirstSubmission}){
         if(job.blockedReason)throw blocked(job.blockedReason);
         const local=AbortSignal.any([signal,caseSignal]);
         const firstSend=config.captureFirstSend ? firstSendCapture({socketUrl,targetInfo,product:config.product,row}) : null;
@@ -815,7 +815,7 @@ export async function connectDev(config,{signal=new AbortController().signal,att
                 api=current;
               }});
           }
-          await exercise({job,row,ws,peer,reloadWorkspace,client:boundedClient,cleanupClient,signal:local,campaignSignal:signal,interact,
+          await exercise({job,row,ws,peer,reloadWorkspace,client:boundedClient,cleanupClient,signal:local,campaignSignal:signal,interact,beforeFirstSubmission,
             beginFirstSend:()=>firstSend?.start(local,api.binding[1]),
             endFirstSend:()=>firstSend?.finish(),
             approvalAssist:Boolean(config.approvalAssist),

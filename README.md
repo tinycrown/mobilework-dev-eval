@@ -158,6 +158,31 @@ $env:MOBILEWORK_ENV = 'prod'
 
 ## 性能复测
 
+Windows x64 可按需在桌面用例加 `--worker-perf`（配置项 `workerPerf: true`），独立于常规 `--perf`。例如
+
+```powershell
+node src/main.mjs --config config.coverage-100.json --case OPS-C02,OPS-C04 --worker-perf --perf --keep-workspaces
+```
+
+- 采集器由一个常驻 Windows PowerShell 进程加载本地 C#，需要系统允许 Add-Type。按已核验的 Electron PID、创建时间和后代关系筛选候选，空闲约 100 ms 探测一次，进程出生后前 45 秒内约 50 ms 采样一次。仅保留本批会话、管理器 PID 和启动区间一致的记录。采集失败或平台不支持时不改变业务结果。
+- `worker-samples.ndjson` 记录 epoch 毫秒、进程 CPU 时间（100 ns 单位）、周期数、缺页、进程读写计数/字节和最早存活线程的状态、优先级及切换次数。state 1/7 表示就绪或延迟就绪，2 表示运行，5 表示等待。ioPending 与 throttled 的 -1 表示未取得标志或无显式策略。状态样本比例不能换算为精确的调度等待毫秒。
+- `worker-phases.json` 按会话和进程对齐启动到首日志、实例、插件、预热和 READY，marks 包含 SDK 记录的文件写入。启动耗时按管理器 spawn 日志计算。进程 I/O 含文件、设备和管道，不能将读字节直接解释为物理磁盘读取。相邻插件区间包含加载、注册及等待。少于两个样本时标记 insufficient_samples，比较时检查 observedMs、maxGapMs 和采样覆盖。报告只列摘要。
+
+#### Windows 内核跟踪（可选）
+
+仅用于 Windows 本机桌面普通题的首发窗口。用 `--worker-kernel` 或 `workerKernel: true` 同时开启 `--worker-perf`，默认关闭。仅录制控制器需要 Windows 管理员确认，客户端和自测程序保持原权限。
+
+```sh
+node src/main.mjs --config config.coverage-100.json --case OPS-C02,OPS-C04 --worker-kernel --perf --keep-workspaces
+node scripts/analyze-worker-kernel.mjs "<本机批次目录>"
+```
+
+- 依赖 Windows Performance Recorder 和 Windows PowerShell。每批使用独立的录制名称，普通题首发前启动，每题录制最多 48 秒，单批上限 12 个窗口、40 分钟。不会停止其他录制。未授权、未覆盖或采集异常时查看 `run.json` 的 `workerKernel`，业务验收独立结算。
+- 结算时用 .NET 6 SDK 和 Microsoft.Diagnostics.Tracing.TraceEvent 离线解码。本机已验证 VS 2022 Build Tools 的 `Common7/IDE/PrivateAssemblies`。也可将 `MW_EVAL_TRACEEVENT_DIR` 指向含 TraceEvent 与 FastSerialization DLL 的可信目录。解码环境缺失时仍可在装好依赖后用第二条命令重算，无需重发。旧批次没有 CPU 分组信息时仅在同一机器上加 `--local-topology`。
+- `worker-kernel.json` 按进程、首个线程及阶段输出 CPU 栈（模块名 + 相对地址）、运行/就绪/等待时长、核分布、同机负载与文件热点。`worker-*-events.ndjson` 保存过滤后时间线（epoch 微秒），`worker-*-files.ndjson` 按文件和操作汇总（耗时微秒，路径标识含短哈希）。分类依据为系统 EfficiencyClass，需结合具体处理器型号解释。多处理器组不推断核型。
+- 文件操作按 IRP 从开始匹配到结束，存在重叠。入口线程的 mainUnionMs 对区间取并集，mainOverlapMs 统计其与各调度状态的交集。文件区间不能作为额外等待加到总耗时上。丢事件、PID 复用、启动窗外、线程无法确认、无栈等情况需看覆盖标识。ETW 采样不等于逐指令计时。
+- **隐私与空间**：WPR 会临时采集全系统元数据，可能包含其他进程路径和命令行。原始 `private-kernel/*.etl` 仅供本机分析，每题可能占用数 GB。分享时选择核验过的摘要，避免直接发送整个批次目录。
+
 联合基线中的 OPS-C03 原题面可能没有写明复盘文件名。若该题的验收清单明确要求 `处置复盘.md`，驱动会在发题时补上这个交付要求。数据集原题面保存在 `case.json`，实际发题内容保存在 `job.json`，`run.json` 的 `promptAdjustments` 会记录补充内容。两次运行的交付要求有差异时，对比表只列原值。
 
 ```sh

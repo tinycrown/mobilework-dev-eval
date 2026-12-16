@@ -52,6 +52,8 @@ export function buildEnvironmentFingerprint(run) {
       promptAdjustments: [...(run?.promptAdjustments ?? [])].sort().join('、'),
       historicalQaWorkspaces: run?.workspaceInventory?.qaCount ?? null,
       perfIntervalMs: run?.performance?.intervalMs ?? null,
+      workerProbeMs: run?.workerPerf?.intervalMs ?? null,
+      workerKernel: Boolean(run?.workerKernel?.capture?.length),
     },
   };
 }
@@ -127,6 +129,12 @@ export function compareRuns(current, baseline) {
   if (baseFp.testEnvironment.perfIntervalMs && curFp.testEnvironment.perfIntervalMs &&
       baseFp.testEnvironment.perfIntervalMs !== curFp.testEnvironment.perfIntervalMs) {
     environmentDiffs.push({ field: 'perfIntervalMs', before: baseFp.testEnvironment.perfIntervalMs, after: curFp.testEnvironment.perfIntervalMs });
+  }
+  if (Boolean(baseFp.testEnvironment.workerKernel)!==Boolean(curFp.testEnvironment.workerKernel)) {
+    environmentDiffs.push({field:'workerKernel',before:Boolean(baseFp.testEnvironment.workerKernel),after:Boolean(curFp.testEnvironment.workerKernel)});
+  }
+  if ((baseFp.testEnvironment.workerProbeMs??null) !== (curFp.testEnvironment.workerProbeMs??null)) {
+    environmentDiffs.push({ field: 'workerProbeMs', before: baseFp.testEnvironment.workerProbeMs, after: curFp.testEnvironment.workerProbeMs });
   }
   const bQa = baseFp.testEnvironment.historicalQaWorkspaces;
   const aQa = curFp.testEnvironment.historicalQaWorkspaces;

@@ -37,6 +37,8 @@ try {
     'question-mode': { type: 'string' },
     'question-timeout-seconds': { type: 'string' },
     perf: { type: 'boolean' },
+    'worker-perf': { type: 'boolean' },
+    'worker-kernel': { type: 'boolean' },
     'perf-interval': { type: 'string' },
     'perf-cooldown': { type: 'string' },
     'clean-workspaces': { type: 'boolean' },
@@ -55,6 +57,8 @@ try {
     console.log('  --perf 启用独立资源采样（进程树 + CDP Performance.getMetrics），采样失败不影响业务验收。');
     console.log('  桌面首发自动采集。工作区梯度与冷解压独立执行，参见 npm run perf:all 和 docs/发送与解压专项.md。');
     console.log('  --perf-interval <毫秒> 资源采样周期，默认 5000（精细采样可设 1000）。');
+    console.log('  --worker-perf 额外记录 Windows 桌面 Coder worker 启动期的线程调度、进程读写和阶段日志。');
+    console.log('  --worker-kernel 含 --worker-perf。Windows 桌面题首发前申请 WPR 内核录制，需本机确认。');
     console.log('  --perf-cooldown <秒列表> 批次结束后资源回落观测时间点，如 30,60（不计入业务耗时）。');
     console.log('  --clean-workspaces 启动前清理当前输出目录下已核验的历史测试登记。交互终端默认询问。');
     console.log('  --keep-workspaces 同时禁用启动清理和周期清理。');
@@ -72,6 +76,8 @@ try {
     if (values['question-timeout-seconds'] !== undefined) overrides.questionTimeoutSeconds = Number(values['question-timeout-seconds']);
     if (values['approval-assist'] !== undefined) overrides.approvalAssist = values['approval-assist'];
     if (values.perf !== undefined) overrides.perf = values.perf;
+    if (values['worker-perf']) overrides.workerPerf = true;
+    if (values['worker-kernel']) overrides.workerKernel = true;
     if (values['perf-interval'] !== undefined) {
       overrides.perf = true;
       overrides.perfIntervalMs = Number(values['perf-interval']);

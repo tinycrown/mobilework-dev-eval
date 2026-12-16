@@ -973,6 +973,7 @@ export async function exerciseDesktopJob(context){
   await measureDesktopStage(row,"attachments",()=>addFiles(client,job,signal,row.scenario_evidence,draftRoute,ws.id));
   if(job.attachments.length)await onCheckpoint?.("attachments-staged",{workspaceId:ws.id,files:row.scenario_evidence.in_draft});
   await measureDesktopStage(row,"permission",()=>setDraftPermission(client,job.permission_mode,signal,draftRoute,context.workspaceServiceOrigin ? row.scenario_evidence : null));
+  await context.beforeFirstSubmission?.(job.case_id,signal);
   let priorSession;
   let prompts=job.prompts;
   if(approval)prompts=[approvalPrompt(job)];

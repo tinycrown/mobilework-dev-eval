@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WindowsPerformanceRecorder Version="1.0">
+<Profiles>
+<SystemCollector Id="MW24System" Name="MW24Kernel">
+<BufferSize Value="256"/><Buffers Value="512"/>
+</SystemCollector>
+<SystemProvider Id="MW24Provider">
+<Keywords>
+<Keyword Value="ProcessThread"/><Keyword Value="Loader"/><Keyword Value="CSwitch"/>
+<Keyword Value="ReadyThread"/><Keyword Value="SampledProfile"/><Keyword Value="FileIO"/>
+<Keyword Value="FileIOInit"/><Keyword Value="DiskIO"/>
+</Keywords>
+<Stacks><Stack Value="SampledProfile"/></Stacks>
+</SystemProvider>
+<Profile Id="MW24.Verbose.File" Name="MW24" Description="Worker startup only" LoggingMode="File" DetailLevel="Verbose">
+<Collectors><SystemCollectorId Value="MW24System"><SystemProviderId Value="MW24Provider"/></SystemCollectorId></Collectors>
+</Profile>
+</Profiles>
+</WindowsPerformanceRecorder>

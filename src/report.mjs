@@ -1,4 +1,6 @@
 import path from 'node:path';
+import { renderWorkerPerf } from './worker-perf.mjs';
+import { kernelLines } from './worker-kernel-analysis.mjs';
 import { atomicWrite, cleanText, saveJson } from './storage.mjs';
 import { renderNetworkReport } from './network-report.mjs';
 import { compareValidation, summarizeValidation } from './validation.mjs';
@@ -596,6 +598,8 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
   if(result.diagnosticWarning)lines.push('',result.diagnosticWarning);
   lines.push(...renderDiagnostics(result.diagnostics),...renderPerfAndCompareMarkdown(result));
   lines.push(...renderStageResources(result.performance?.stageAlignment));
+  lines.push(...renderWorkerPerf(result.workerPerf));
+  if(result.workerKernel)lines.push(...kernelLines(result.workerKernel.analysis??result.workerKernel));
   if(rows.some(r=>r.special)) {
     lines.push('', '## 专项验收', '');
     for(const r of rows.filter(row=>row.special)) {

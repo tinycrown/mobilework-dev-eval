@@ -15,6 +15,9 @@ import { alignResourceSamplesToCases } from './perf-align.mjs';
 import { appendPerfHistory } from './perf-compare.mjs';
 import { cleanPeriodicWorkspaces, promptAndCleanWorkspaces } from './workspace-cleanup-prompt.mjs';
 import { createPerfSampler } from './perf-sampler.mjs';
+import { startWorkerSampler, finishWorkerPerf } from './worker-perf.mjs';
+import { startKernelController, collectKernelFiles } from './worker-kernel.mjs';
+import { recordCpuTopology, decodeKernel } from './worker-kernel-analysis.mjs';
 import { lockClient } from './lock.mjs';
 import { isCdpUnavailable } from './lib-cdp.mjs';
 import { cleanText, errorDetail, saveJson } from './storage.mjs';
@@ -129,6 +132,8 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
   const rows = [];
   const persistReport = () => writeReport(runDir,state,rows,{plan:config.validationPlan,baseline});
   let jobs = [], client, collector, release, finalReport, perfSampler, webFixtures;
+  let workerObserver,kernel;
+  const workerSince=Date.now();
   async function closeDesktop() {
     const closing = client;
     client = undefined;
@@ -202,6 +207,17 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
         isCdpBusy: () => Boolean(client?.interacting),
       });
       try { await perfSampler.start(); } catch { /* perf never blocks business run */ }
+      if (needsDesktop && mode==='run' && config.workerPerf) {
+        try { workerObserver=await startWorkerSampler(state.product.desktopRuntime); }
+        catch { state.workerPerf={status:'sampler-unavailable'}; }
+        if(config.workerKernel && jobs.some(j=>!j.blockedReason && !j.special_driver)) {
+          kernel=await startKernelController({signal,log}).catch(()=>({status:'controller-error'}));
+          state.workerKernel={status:kernel.status};
+          log('Windows WPR '+kernel.status);
+          if(kernel.status==='ready')await recordCpuTopology(runDir).catch(()=>log('未取得处理器分组，逻辑核仅按编号统计'));
+          else log('未能开启内核录制，仅保留其余采集通道。');
+        }
+      }
       let permanentDesktopError, lastConnectError, originalDesktop, workspaceCleanupChecked = false;
       async function getDesktop(attachSignal=signal) {
         attachSignal.throwIfAborted();
@@ -253,6 +269,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
             rendererBundle: target?.rendererBundle,
           };
           state.target = target;
+          if (workerObserver) workerObserver.accountId=binding?.[3];
           lastConnectError = undefined;
           if (mode === 'run' && !workspaceCleanupChecked) {
             workspaceCleanupChecked = true;
@@ -496,7 +513,9 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
                 getDesktop:()=>getDesktop(scope)});
             } else {
               const desktop=await getDesktop(scope);
-              await desktop.run(job,row,{signal:scope,save});
+              try {
+                await desktop.run(job,row,{signal:scope,save,beforeFirstSubmission:kernel?.begin});
+              } finally {kernel?.end?.();}
             }
             if (scope.aborted && desktopFlowConfirmed(job,row)) signal.throwIfAborted();
             else scope.throwIfAborted();
@@ -588,6 +607,12 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
     // Freeze business end time BEFORE cooldown so cooldown wait never inflates business duration,
     // while keeping desktop CDP connection and lock alive during cooldown observation.
     state.ended_at = Date.now();
+    const kernelSummary=kernel?.finish?.().then(summary=>collectKernelFiles(summary,runDir))
+      .catch(()=>({status:'capture-error'}));
+    // Stop sampling at the business boundary. Scanning SDK logs must not delay batch-end or cooldown.
+    const workerSummary=workerObserver && finishWorkerPerf({observer:workerObserver,product:state.product,
+      accountId:workerObserver.accountId,runDir,rows,since:workerSince,until:state.ended_at})
+      .catch(()=>({status:'capture-error'}));
     if (perfSampler?.enabled) {
       try {
         if (!signal.aborted && (config.perfCooldownSeconds?.length ?? 0) > 0) {
@@ -603,6 +628,8 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
         state.performance = { status: 'failed', samples: 0, skipped: 0, errors: 1, coverage: 0, error: cleanText(error?.message || String(error)) };
       }
     }
+    if (workerSummary) state.workerPerf=await workerSummary;
+    if (kernelSummary) state.workerKernel=await kernelSummary;
     await closeDesktop();
     await webFixtures?.close?.();
     let timeline,serverEvents;
@@ -637,6 +664,18 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
         state.diagnostics={groups:[summarizeSends(samples)],samples,startup};
         for(const [i,row] of rows.entries())if(row.first_send)await saveJson(jobs[i].result_path,row);
       }catch{state.diagnosticWarning='首发采集未能完整结算，原始业务记录保留。'}
+    }
+    if (state.workerKernel?.capture?.some(v=>v.file)) {
+      try {
+        const summary=await decodeKernel(runDir,state.workerKernel);
+        state.workerKernel.analysis={status:summary.status,workers:summary.workers.map(w=>({
+          pid:w.pid,caseId:w.caseId,status:w.status,firstLogMs:w.firstLogMs,stat:w.stat,
+          sections:w.sections?.slice(0,1).map(s=>({schedule:s.schedule,main:{samples:s.main?.samples,withStack:s.main?.withStack},io:s.io}))
+        }))};
+      } catch {
+        state.workerKernel.analysis={status:'analysis-unavailable'};
+        log('内核跟踪尚未解码。请检查 .NET SDK 和 TraceEvent 依赖，原始 ETL 可离线复查。');
+      }
     }
     try { await release?.(); } finally {
       finalReport = await persistReport();
