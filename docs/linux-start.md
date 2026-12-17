@@ -52,6 +52,24 @@ npm run joint
 npm run coverage100
 ```
 
+## 彻底清理历史 QA 工作区
+
+登录后看到工作区过多时，先结束测试并完全退出开发客户端。工作区服务会把内存里的登记写回磁盘。以下命令在自测项目根目录执行，清理前先核对账号和预览清单。
+
+```bash
+node scripts/clean-qa-workspaces.mjs --config config.coverage-100.json --purge --dry-run
+node scripts/clean-qa-workspaces.mjs --config config.coverage-100.json --purge
+node scripts/clean-qa-workspaces.mjs --config config.coverage-100.json --verify-only
+```
+
+第二条命令确认后会**永久删除**所列工作区的 `workspace` 和 `workspace-B` 目录，包含输入、生成产物和里面的其他文件。请先另存需要保留的产物。批次目录的 `run.json`、`报告.md`、网络与事件日志、用例 `result.json` 和 `turns/` 等目录外证据保留。仅在已核对过清单的非交互环境使用 `--yes`。
+
+脚本按开发客户端路径查找 `users/<账号>/config/server.json`。有多个账号时，在三条命令中都加上 `--server-config "/绝对路径/users/账号/config/server.json"`。若之前换过自测包，要查找已经取消登记的旧文件夹，可再加 `--runs-dir "/旧包/mobilework-dev-eval/runs"`，多个旧目录可重复传入。工作区服务仍在线、其他批次占用客户端、或确认期间登记变化时停止清理。
+
+清理范围包括可见及已标记删除的历史 QA 登记、与目录精确匹配的授权和当前账号的属主记录。脚本核对批次已结束、用例回执、工作区 ID 及路径后才删除目录。若旧包连同批次记录都已移走，只有名称、批次路径和路径生成的 ID 均匹配且目录不存在时才移除失效登记。默认工作区、其他账号的登记、指向其他位置的链接和无法验证归属的目录受到保护。
+
+脚本在清理后重新读取 `server.json` 和 `workdir-ownership.json`，核对其余字段、目录及日志文件。独立复查使用相同范围的 `--verify-only`。退出码 0 表示通过，2 表示取消、仍有残留或有待核验项，1 表示执行错误。目录删除失败时，先处理占用或权限问题，再按提示附加旧的 `--runs-dir` 重新预览、清理并复查。普通启动和未指定 `--purge` 的在线清理不会物理删除文件。
+
 ## 排查连接失败
 
 - 普通用例只请求刷新工作区列表。100 题最后三项依次为 WS-ABA-LIVE、SES-RELOAD-LIVE 和 SES-SSE-LIVE。后两项会重载页面，可用 `--case` 单独复测。

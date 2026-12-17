@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 /**
- * 显式清理客户端里遗留的历史 QA 工作区登记（跨目录、只取消登记、不删除磁盘文件）。
- * 用法：
- *   node scripts/clean-qa-workspaces.mjs --config config.coverage-100.json [--dry-run] [--yes]
+ * 默认仅调用在线取消登记接口。--purge 在桌面退出后清理历史登记及目录。
  */
 import { createInterface } from 'node:readline/promises';
+import { parseArgs } from 'node:util';
+import { lockClient } from '../src/lock.mjs';
+import { resolvePurgeTarget } from '../src/qa-purge-target.mjs';
+import { purgeQaWorkspaces } from '../src/qa-purge.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { inspectProduct, requireDesktopRuntime, verifyDesktopRuntime } from '../src/product.mjs';
 import { connectDev } from '../src/dev-client.mjs';
@@ -13,21 +15,12 @@ import { filterRemovableQaWorkspaces } from '../src/workspace-cleanup-prompt.mjs
 const YES = new Set(['y', 'yes', '是', '1']);
 const qaPattern = /^QA [\w-]+(?: B)? [\da-f]{8}$/;
 
-function parseArgs(argv) {
-  const opts = { config: 'config.json', clientRoot: null, yes: false, dryRun: false };
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === '--config' && argv[i + 1]) opts.config = argv[++i];
-    else if (arg === '--client-root' && argv[i + 1]) opts.clientRoot = argv[++i];
-    else if (arg === '--yes' || arg === '-y') opts.yes = true;
-    else if (arg === '--dry-run') opts.dryRun = true;
-    else if (arg === '--help' || arg === '-h') {
-      console.log('用法: node scripts/clean-qa-workspaces.mjs [--config config.coverage-100.json] [--client-root <dir>] [--dry-run] [--yes]');
-      process.exit(0);
-    }
-  }
-  return opts;
-}
+const usage = `node scripts/clean-qa-workspaces.mjs [--config config.coverage-100.json] [--client-root <dir>]
+  默认在线取消历史 QA 登记，文件保留。--dry-run 仅预览，--yes 跳过确认。
+  --purge        客户端退出后，永久清除历史 QA 登记、授权、属主和目录
+  --verify-only  只读核验彻底清理结果，有残留时退出码为 2
+  --server-config <账号的 config/server.json>  多个账号时需指定
+  --runs-dir <旧包的 runs 目录>  同时查找取消登记后遗留的工作区，可重复`;
 
 async function askConfirm(promptText) {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
@@ -39,9 +32,30 @@ async function askConfirm(promptText) {
 }
 
 async function main() {
-  const opts = parseArgs(process.argv.slice(2));
-  const config = await loadConfig(opts.config);
-  if (opts.clientRoot) config.clientRoot = opts.clientRoot;
+  const {values} = parseArgs({options:{
+    config:{type:'string',default:'config.json'},'client-root':{type:'string'},
+    yes:{type:'boolean',short:'y'},help:{type:'boolean',short:'h'},
+    'dry-run':{type:'boolean'},purge:{type:'boolean'},'verify-only':{type:'boolean'},
+    'server-config':{type:'string'},'runs-dir':{type:'string',multiple:true},
+  }});
+  if (values.help) return console.log(usage);
+  const opts={yes:values.yes,dryRun:values['dry-run']};
+  const config=await loadConfig(values.config,values['client-root']?{clientRoot:values['client-root']}:{});
+  if (values.purge || values['verify-only']) {
+    if (values['verify-only'] && opts.dryRun) throw Error('--verify-only 与 --dry-run 只能选一个');
+    const release=await lockClient(config.cdpUrl);
+    try {
+      const target=await resolvePurgeTarget(config,values['server-config']);
+      const result=await purgeQaWorkspaces(config,target,{
+        dryRun:opts.dryRun,verifyOnly:values['verify-only'],runsDirs:values['runs-dir'],
+        confirm:async prompt=>opts.yes || (process.stdin.isTTY && process.stdout.isTTY &&
+          YES.has((await askConfirm(prompt)).trim().toLowerCase())),
+      });
+      if (!result.ok) process.exitCode=2;
+      return;
+    } finally {await release();}
+  }
+  if (values['server-config'] || values['runs-dir']) throw Error('指定清理范围需用 --purge 或 --verify-only');
   const controller = new AbortController();
   const { signal } = controller;
 
@@ -92,7 +106,8 @@ async function main() {
     const after = await client.listQaWorkspaces(signal);
     const remaining = new Set(after.items.map(w => w.id));
     const stillPresent = candidates.filter(w => remaining.has(w.id)).length;
-    console.log(`清理完成：尝试移除 ${removed}，接口报错 ${failed}，复查仍残留 ${stillPresent}，当前剩余工作空间总数 ${after.items.length}。`);
+    console.log(`在线清理完成，尝试移除 ${removed}，接口报错 ${failed}，可见列表仍残留 ${stillPresent}，当前剩余工作空间总数 ${after.items.length}。磁盘目录保留。`);
+    if (failed || stillPresent) process.exitCode=2;
   } finally {
     await client.close();
   }
