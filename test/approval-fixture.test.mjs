@@ -177,3 +177,55 @@ test('retry recovery preserves business success and rules out strict success',()
   assert.equal(passesStrictCase(row),false);
   assert.equal(row.grading.business,'passed');
 });
+
+test('approval panel clicks via pattern fallback when client omits data-permission-request-id', async t => {
+  const f = await fixture(t, 'INT-03');
+  const visible = { getClientRects: () => [{}], closest: () => null };
+  const clicked = [];
+  const makeDom = spanText => {
+    const buttons = ['拒绝', '允许一次'].map(label => ({
+      ...visible, innerText: label, disabled: false, click: () => clicked.push(label),
+    }));
+    const span = { ...visible, innerText: spanText, children: [] };
+    const card = {
+      ...visible,
+      querySelectorAll: sel => sel === 'button' ? buttons : sel === 'span' ? [span] : [],
+    };
+    span.parentElement = card;
+    card.parentElement = null;
+    return {
+      body: {},
+      documentElement: {},
+      querySelectorAll: sel => sel === 'span' ? [span] : [],
+    };
+  };
+  let dom = makeDom('/other/unrelated/file.md');
+  const readEngine = async route => {
+    const url = new URL(route, 'http://localhost');
+    if (url.pathname.endsWith('/children')) return [{ id: 'ses_child', parentID: 'ses_parent', directory: f.job.workspace }];
+    if (url.pathname === '/permission') return [f.request];
+    return [{ info: { id: 'msg_child', sessionID: 'ses_child' }, parts: f.childParts }];
+  };
+  const client = {
+    send: async (_method, { expression }) => ({
+      result: { value: runInNewContext(expression, { document: dom, location: { hash: '#/workspace/ws_case/session/ses_parent' } }) },
+    }),
+  };
+  const messages = [{ info: { id: 'msg_assistant', sessionID: 'ses_parent', parentID: 'msg_user' }, parts: [
+    { type: 'tool', tool: 'subagent', callID: 'call_task', state: { metadata: { sessionId: 'ses_child' } } },
+  ] }];
+  const ctx = { job: f.job, row: f.row, ws: { id: 'ws_case', path: f.job.workspace }, network: [],
+    signal: new AbortController().signal, save: async () => {}, client, readEngine };
+
+  // Mismatched path must NOT click.
+  await maybeApprove(ctx, 'ses_parent', f.turn, messages);
+  assert.deepEqual(clicked, []);
+  assert.equal(f.row.scenario_evidence.approval_ui?.status, 'request-id-unavailable');
+
+  // Exact pending pattern without data-permission-request-id must click 拒绝.
+  dom = makeDom(f.file);
+  await maybeApprove(ctx, 'ses_parent', f.turn, messages);
+  assert.deepEqual(clicked, ['拒绝']);
+  assert.equal(f.row.scenario_evidence.approval?.match_mode, 'pattern-fallback');
+  assert.equal(f.row.scenario_evidence.approval?.visible_target, f.file);
+});

@@ -71,21 +71,48 @@ function clickMatchingPanel(route, requestId, label, patterns, userId) {
     const users = [...document.querySelectorAll('[data-session-messages="true"] [data-message-role="user"][data-message-id]')].filter(visible);
     if (users.at(-1)?.dataset.messageId !== userId) return {status:"wrong-user-turn"};
   }
+  const normalize = value => value.replaceAll("\\","/").toLowerCase();
+  const excluded = '[data-testid="sandbox-approval-panel"],[data-session-messages]';
   const cards = [...document.querySelectorAll('[data-permission-request-id]')].filter(card =>
-    visible(card) && !card.closest('[data-testid="sandbox-approval-panel"],[data-session-messages]'));
-  const matching = cards.filter(card => card.getAttribute("data-permission-request-id") === requestId);
-  if (matching.length !== 1) return {status:matching.length ? "ambiguous-request-id" : cards.length ? "other-request" : "request-id-unavailable"};
-  const card = matching[0];
+    visible(card) && !card.closest(excluded));
+  let card, scopedCheck = true;
+  if (cards.length) {
+    const matching = cards.filter(c => c.getAttribute("data-permission-request-id") === requestId);
+    if (matching.length !== 1) return {status:matching.length ? "ambiguous-request-id" : "other-request"};
+    card = matching[0];
+  } else {
+    // Newer builds may omit data-permission-request-id; require an unambiguous card outside
+    // chat/sandbox containing both standard approval buttons and the exact pending target span.
+    const targetSet = new Set(patterns.map(value => normalize(String(value ?? "").trim())).filter(Boolean));
+    if (!targetSet.size) return {status:"request-id-unavailable"};
+    const matchedCards = new Set();
+    for (const span of document.querySelectorAll("span")) {
+      if (!visible(span) || span.children?.length || span.closest(excluded)) continue;
+      if (!targetSet.has(normalize(String(span.innerText ?? "").trim()))) continue;
+      let cur = span.parentElement;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        if (cur.closest?.(excluded)) { cur = null; break; }
+        const btns = [...(cur.querySelectorAll?.("button") ?? [])].filter(b => visible(b));
+        const hasAllow = btns.some(b => String(b.innerText ?? "").trim() === "允许一次");
+        const hasDeny = btns.some(b => String(b.innerText ?? "").trim() === "拒绝");
+        if (hasAllow && hasDeny) { matchedCards.add(cur); break; }
+        cur = cur.parentElement;
+      }
+    }
+    if (matchedCards.size !== 1) return {status:matchedCards.size > 1 ? "ambiguous-request-id" : "request-id-unavailable"};
+    card = [...matchedCards][0];
+    scopedCheck = false;
+  }
   const buttons = [...card.querySelectorAll("button")].filter(button =>
     visible(button) && !button.disabled && button.innerText.trim() === label &&
-    button.closest('[data-permission-request-id]') === card);
+    (!scopedCheck || button.closest('[data-permission-request-id]') === card));
   if (buttons.length !== 1) return {status:"action-unavailable"};
-  const normalize = value => value.replaceAll("\\","/").toLowerCase();
   const visibleTarget = [...card.querySelectorAll("span")].find(el =>
-    visible(el) && !el.children.length && patterns.some(value => normalize(value) === normalize(el.innerText.trim())));
+    visible(el) && !el.children?.length && patterns.some(value => normalize(value) === normalize(el.innerText.trim())));
   const clickedAt = Date.now();
   buttons[0].click();
-  return {status:"clicked", label, visible_target:visibleTarget?.innerText.trim() ?? null, clicked_at:clickedAt};
+  return {status:"clicked", label, visible_target:visibleTarget?.innerText.trim() ?? null, clicked_at:clickedAt,
+    ...(scopedCheck ? {} : {match_mode:"pattern-fallback"})};
 }
 
 export async function maybeApprove(context, sid, turn, messages) {
