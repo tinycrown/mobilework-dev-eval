@@ -179,6 +179,16 @@ test('recovery runs last and only recurring renderer failures open a circuit',()
   track({status:'completed'}); // no UI probe
   assert.deepEqual(track({...fail,case_id:'three'}).caseIds,['two','three']);
   assert.equal(track({...fail,turns:[{}]}),undefined);
+
+  const probeTrack=trackDesktopFailures();
+  const probeFail={error:{code:'CDP_CONNECT_TIMEOUT',connectionPhase:'renderer-probe'},turns:[]};
+  assert.equal(probeTrack({case_id:'OTHER',error:{code:'CDP_CONNECT_TIMEOUT',connectionPhase:'target-list'},turns:[]}),undefined);
+  assert.equal(probeTrack({...probeFail,case_id:'FIL-18'}),undefined);
+  probeTrack({renderer_workspace:{ready:true}});
+  assert.equal(probeTrack({...probeFail,case_id:'FIL-20'}),undefined);
+  assert.deepEqual(probeTrack({...probeFail,case_id:'FIL-21'}),{
+    reason:'renderer-probe-timeout',caseIds:['FIL-20','FIL-21'],cancelledBeforeStart:0,
+  });
 });
 
 function fixture(connectedAfterReload) {

@@ -8,6 +8,9 @@ export function orderDesktopJobs(jobs) {
 export function connectionFailure(row) {
   const code = row.error?.code;
   if (code==='DESKTOP_RELOAD_UNREADY') return 'reload-' + (row.reload_readiness?.phase ?? 'unknown');
+  if (code==='CDP_CONNECT_TIMEOUT' && row.error?.connectionPhase==='renderer-probe' && !row.turns?.length) {
+    return 'renderer-probe-timeout';
+  }
   if (code!=='DESKTOP_WORKSPACE_ROUTE_UNREADY' || row.turns?.length) return null;
   const s = row.renderer_workspace;
   if (!s) return code;

@@ -37,7 +37,7 @@ node src/main.mjs --config config.coverage-100.json --probe &&
   node src/main.mjs --config config.coverage-100.json --plan
 ```
 
-探活和桌面实跑会核验监听进程、启动标识及用户目录。配置的 `electronUserData` 只用于与实测路径比对，无法从运行进程确认目录时停止。启动清理只会取消归属已核实的历史 QA 登记，选择 N 可保留。若还需关闭周期清理，可用 `npm run coverage100 -- --keep-workspaces`。
+探活和桌面实跑会核验监听进程、启动标识及用户目录。配置的 `electronUserData` 只用于与实测路径比对，无法从运行进程确认目录时停止。每次探活与启动都会检查工作空间总数，超过 10 个会直接预警。启动清理只会取消归属当前 `runs/` 目录的已核实历史 QA 登记，选择 N 可保留；如需一次性清理旧包残留的历史 QA 登记（不删磁盘文件），可运行 `node scripts/clean-qa-workspaces.mjs --config config.coverage-100.json`。若还需关闭周期清理，可用 `npm run coverage100 -- --keep-workspaces`。
 
 Linux 包的 100 题配置会为 OPS-C17、WB-WEB-01 和 WB-WEB-02 自动提供网页素材。计划阶段只检查四个 HTML 文件，实跑时在 127.0.0.1:18080 启动临时服务，缺失页返回 404，批次结束后关闭。使用已有服务时可先设置 `export MW_EVAL_WEB_BASE_URL=http://127.0.0.1:18080`，并自行确认四个页面及缺失页可从客户端访问。
 
