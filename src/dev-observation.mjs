@@ -206,7 +206,7 @@ export function pendingDesktopReplyRecovery(job, row) {
 // Executed in the renderer. Use the visible transcript for the owned session and
 // keep the ordinary readback selectors so hidden copies do not count as replies.
 export function readLateDesktopReply(route, workspaceId, userId, assistantId, checkApproval = false) {
-  if (location.hash.split('?')[0] !== route || localStorage.getItem('openwork.react.activeWorkspace') !== workspaceId) return null;
+  if (location.hash.split('?')[0] !== route || (localStorage.getItem('mobilework.react.activeWorkspace') ?? localStorage.getItem('openwork.react.activeWorkspace')) !== workspaceId) return null;
   const visible = el => el.getClientRects().length > 0 && !el.closest('[aria-hidden="true"]');
   if ([...document.querySelectorAll('button[aria-label="停止"]')].some(visible)) return null;
   if ([...document.querySelectorAll('div[class*="--mw-question-panel-border"]')].some(visible)) return null;

@@ -4,8 +4,8 @@ import { evaluate, evaluateReadOnly } from "./lib-cdp.mjs";
 import { errorDetail } from "./storage.mjs";
 import { validOperationId } from "./submission-receipt.mjs";
 
-const activeWorkspaceKey = "openwork.react.activeWorkspace";
-const draftWorkspaceKey = "openwork.react.newTaskDraftWorkspace";
+const activeWorkspaceKeys = ["mobilework.react.activeWorkspace", "openwork.react.activeWorkspace"];
+const draftWorkspaceKeys = ["mobilework.react.newTaskDraftWorkspace", "openwork.react.newTaskDraftWorkspace"];
 
 function expression(fn, args) {
   return "(" + fn.toString() + ")(" + args.map(arg => JSON.stringify(arg)).join(",") + ")";
@@ -49,16 +49,18 @@ function clickWorkspaceEntry(current, workspaceId, sessionId) {
   return true;
 }
 
-function boundWorkspace(route, workspaceId, draft, activeKey, draftKey) {
-  return location.hash.split("?")[0] === route && localStorage.getItem(activeKey) === workspaceId &&
-    (!draft || (localStorage.getItem(draftKey) === workspaceId &&
+function boundWorkspace(route, workspaceId, draft, activeKeys, draftKeys) {
+  const readKey = keys => { for (const k of keys) { const v = localStorage.getItem(k); if (v != null) return v; } return null; };
+  return location.hash.split("?")[0] === route && readKey(activeKeys) === workspaceId &&
+    (!draft || (readKey(draftKeys) === workspaceId &&
       !!document.querySelector('[data-home-guide="composer"] [contenteditable="true"][data-lexical-editor="true"]')));
 }
 
-function peerView(route, workspaceId, parentId, answerId, activeKey, draftKey) {
+function peerView(route, workspaceId, parentId, answerId, activeKeys, draftKeys) {
+  const readKey = keys => { for (const k of keys) { const v = localStorage.getItem(k); if (v != null) return v; } return null; };
   const actual = location.hash.split("?")[0];
-  const matches = actual === route && localStorage.getItem(activeKey) === workspaceId &&
-    localStorage.getItem(draftKey) === workspaceId;
+  const matches = actual === route && readKey(activeKeys) === workspaceId &&
+    readKey(draftKeys) === workspaceId;
   const panel = '[data-session-messages="true"]:not([aria-hidden="true"])';
   const visible = (id, role) => {
     const exact = panel+' [data-message-role="'+role+'"][data-message-id="'+CSS.escape(id)+'"]';
@@ -91,7 +93,7 @@ async function activate(context, target, fromRoute, targetRoute, evidence, sessi
     action.navigation_reply_error = errorDetail(error);
   }
   await wait(context, "等待产品绑定目标工作区超时", () => readPage(context,
-    boundWorkspace, targetRoute, target.id, !sessionId, activeWorkspaceKey, draftWorkspaceKey), Date.now()+15000);
+    boundWorkspace, targetRoute, target.id, !sessionId, activeWorkspaceKeys, draftWorkspaceKeys), Date.now()+15000);
   action.entered_at = Date.now();
   await save();
   return {action, since};
@@ -179,7 +181,7 @@ export async function switchWhileRunning(context, turn, draftRoute) {
       background_text:(answer.parts ?? []).filter(p => p.type === "text" && !p.synthetic && !p.ignored).map(p => p.text).join("")});
     try {
       evidence.peer_view = await readPage(context, peerView, peerRoute, peer.id, turn.messageID, answer.info.id,
-        activeWorkspaceKey, draftWorkspaceKey);
+        activeWorkspaceKeys, draftWorkspaceKeys);
     } catch (error) {
       signal.throwIfAborted();
       evidence.peer_view_error = errorDetail(error);

@@ -7,7 +7,7 @@ const events = new Set(['endpoint-unresolved','prepare-not-ready','first-send-fa
 const tags = [
   ['model-readiness',/\[model-readiness\]/i],
   ['route-refresh-failed',/refreshRouteState.*fail/i],
-  ['connection-settings',/openwork-server-settings-changed/],
+  ['connection-settings',/(?:mobilework|openwork)-server-settings-changed/],
   ['restart-required',/需要重启软件|restart.required/i],
   ['network-check',/\[network-check\]/i],
   ['instance-preparation',/\[instance-preparation\]/i],

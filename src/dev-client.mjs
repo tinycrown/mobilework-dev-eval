@@ -540,7 +540,7 @@ export async function connectDev(config,{signal=new AbortController().signal,att
               !verifyRoute.sessionId || !verifyRoute.messageID) return false;
           const route='#/workspace/'+encodeURIComponent(row.workspaceId)+'/session/'+encodeURIComponent(verifyRoute.sessionId);
           const verified=await evaluateReadOnly(client,'('+function(expected,workspaceId,userId,checkApproval) {
-            if(location.hash.split('?')[0]!==expected || localStorage.getItem('openwork.react.activeWorkspace')!==workspaceId)
+            if(location.hash.split('?')[0]!==expected || (localStorage.getItem('mobilework.react.activeWorkspace') ?? localStorage.getItem('openwork.react.activeWorkspace'))!==workspaceId)
               return false;
             const visible=el=>el.getClientRects().length && !el.closest('[aria-hidden="true"]');
             if([...document.querySelectorAll('button[aria-label="停止"]')].some(visible)) return false;

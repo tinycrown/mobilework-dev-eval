@@ -10,6 +10,9 @@ import {linuxSandboxTarget,checkLinuxSandbox} from '../src/linux-sandbox.mjs';
 import {orderDesktopJobs,trackDesktopFailures} from '../src/desktop-batch.mjs';
 import {reloadAndVerify,reloadPhase} from '../src/reload-readiness.mjs';
 import {createCollector} from '../src/collector.mjs';
+import {diagnosticFields} from '../src/client-diagnostics.mjs';
+import {classifyProcessRole} from '../src/perf-sampler.mjs';
+import {readLateDesktopReply} from '../src/dev-observation.mjs';
 
 test('Linux defaults to public prod, checks service and port, only suggests install for missing units',async()=>{
   const target=linuxSandboxTarget({},'arm64');
@@ -259,4 +262,23 @@ test('client diagnostics read only the bound profile delta and never persist raw
   assert.doesNotMatch(rows,/PRIVATE|await-start/);
   const other=createCollector(path.join(root,'unbound'));
   assert.equal((await other.close()).clientDiagnostics.profileBound,false);
+});
+
+test('runtime rename compatibility: mobilework and legacy openwork storage keys, events, and server process names',()=>{
+  assert.equal(diagnosticFields('2026-12-17T00:00:00.000Z mobilework-server-settings-changed')?.kind,'connection-settings');
+  assert.equal(diagnosticFields('2026-12-17T00:00:00.000Z openwork-server-settings-changed')?.kind,'connection-settings');
+  assert.equal(classifyProcessRole({pid:2,rootPid:1,name:'bun',command:'bun mobilework-server.mjs --port 8787'}),'workspace-server');
+  assert.equal(classifyProcessRole({pid:2,rootPid:1,name:'bun',command:'bun openwork-server.mjs --port 8787'}),'workspace-server');
+  for (const key of ['mobilework.react.activeWorkspace','openwork.react.activeWorkspace']) {
+    const store=new Map([[key,'ws_1']]);
+    const userNode={dataset:{messageId:'msg_u'},getClientRects:()=>[1],closest:()=>null};
+    const asstNode={innerText:'hello',getClientRects:()=>[1],closest:()=>null};
+    const res=runInNewContext('('+readLateDesktopReply.toString()+')("#/workspace/ws_1/session/ses_1","ws_1","msg_u","msg_a",false)',{
+      location:{hash:'#/workspace/ws_1/session/ses_1'},
+      localStorage:{getItem:k=>store.get(k)??null},
+      CSS:{escape:s=>s},
+      document:{querySelectorAll:sel=>sel.includes('user')?[userNode]:sel.includes('assistant')?[asstNode]:[]},
+    });
+    assert.deepEqual({...res},{userId:'msg_u',assistantId:'msg_a',text:'hello',stopped:true});
+  }
 });

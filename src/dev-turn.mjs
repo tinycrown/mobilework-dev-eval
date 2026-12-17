@@ -99,7 +99,7 @@ export function draftAttachments(sel,record,operation){
   });
   const names=chips.map(chip=>chip.name).sort();
   if(!operation)return names;
-  if(location.hash.split("?")[0]!==record.route || localStorage.getItem("openwork.react.newTaskDraftWorkspace")!==record.workspaceId)
+  if(location.hash.split("?")[0]!==record.route || (localStorage.getItem("mobilework.react.newTaskDraftWorkspace") ?? localStorage.getItem("openwork.react.newTaskDraftWorkspace"))!==record.workspaceId)
     return {status:"preserved",reason:"draft-target-changed"};
   if(!root?.matches('[data-home-guide="composer"]') || document.querySelectorAll(sel).length!==1 ||
     JSON.stringify(names)!==JSON.stringify(record.names))
@@ -159,7 +159,7 @@ async function openWorkspaceDraft(client, workspaceId, route, signal, network) {
   if(!listed){
     assert(await evaluateReadOnly(client,safeInCurrentRoute,{signal}),"当前桌面有草稿或任务正在运行，不能刷新工作区列表");
     // Refresh the workspace list without destroying the current document or its SSE.
-    await inRoute(client,before,()=>{window.dispatchEvent(new Event('openwork-server-settings-changed'));});
+    await inRoute(client,before,()=>{window.dispatchEvent(new Event('mobilework-server-settings-changed'));window.dispatchEvent(new Event('openwork-server-settings-changed'));});
     await expandList();
   }
   const workspaceAction=(id,click)=>{
@@ -182,7 +182,7 @@ async function openWorkspaceDraft(client, workspaceId, route, signal, network) {
   assert(draftResult && draftResult?.ok!==false,"桌面状态已变化，未打开本题草稿"+(draftResult?.reasons?.length ? "（"+draftResult.reasons.join("、")+"）" : ""));
   await until(signal,()=>readPage(client,signal,(id,h,s)=>{
     const editor=document.querySelector(s);
-    return location.hash.split("?")[0]===h && localStorage.getItem("openwork.react.newTaskDraftWorkspace")===id &&
+    return location.hash.split("?")[0]===h && (localStorage.getItem("mobilework.react.newTaskDraftWorkspace") ?? localStorage.getItem("openwork.react.newTaskDraftWorkspace"))===id &&
       !!editor && !editor.innerText.trim();
   },workspaceId,route,input),"新任务草稿尚未绑定本题工作区");
   return navigation;
@@ -280,9 +280,12 @@ export async function waitForRendererWorkspace({client,signal,row,ws,network,wor
         const pending=requests.some(request=>request.finished_at==null && !request.error);
         if(!refreshWorkspace || !pending){
           await inRoute(client,route,(id,scoped)=>{
-            const event=scoped ? new CustomEvent('mobilework:workspace-sessions-changed',{detail:{workspaceId:id}})
-              : new Event('openwork-server-settings-changed');
-            window.dispatchEvent(event);
+            if(scoped){
+              window.dispatchEvent(new CustomEvent('mobilework:workspace-sessions-changed',{detail:{workspaceId:id}}));
+            }else{
+              window.dispatchEvent(new Event('mobilework-server-settings-changed'));
+              window.dispatchEvent(new Event('openwork-server-settings-changed'));
+            }
           },ws.id,refreshWorkspace);
           refreshRequested=true;
         }
@@ -460,7 +463,7 @@ function draftTextOrSubmit(selector,expected,submit,clearWorkspace,phase){
     value=value.slice(0,-1);
   if(clearWorkspace){
     const route="#/workspace/"+encodeURIComponent(clearWorkspace)+"/session";
-    if(location.hash.split("?")[0]!==route || localStorage.getItem("openwork.react.newTaskDraftWorkspace")!==clearWorkspace)
+    if(location.hash.split("?")[0]!==route || (localStorage.getItem("mobilework.react.newTaskDraftWorkspace") ?? localStorage.getItem("openwork.react.newTaskDraftWorkspace"))!==clearWorkspace)
       return {status:"preserved",reason:"draft-target-changed"};
     if(document.querySelectorAll(selector).length!==1 || document.activeElement!==editor ||
         editor.querySelector('[contenteditable=false]') || document.querySelector('[role=dialog],button[aria-label="停止"]'))
@@ -507,7 +510,7 @@ export async function clearFailedDraft(client,row,turn,ownedWorkspaces){
     return {status:"preserved",reason:"input-ownership-unconfirmed"};
   if(rejectedBeforeCreate){
     const returned=await page(client,(expectedRoute,id,reason,findFailures)=>{
-      if(location.hash.split("?")[0]!==expectedRoute || localStorage.getItem("openwork.react.newTaskDraftWorkspace")!==id)return false;
+      if(location.hash.split("?")[0]!==expectedRoute || (localStorage.getItem("mobilework.react.newTaskDraftWorkspace") ?? localStorage.getItem("openwork.react.newTaskDraftWorkspace"))!==id)return false;
       const failures=findFailures();
       if(failures.length!==1 || failures[0].reason!==reason)return false;
       const actions=[...failures[0].alert.querySelectorAll("button")].filter(button=>{
@@ -556,7 +559,7 @@ export async function clearFailedDraft(client,row,turn,ownedWorkspaces){
   if(result.status!=="attempted")return result;
   const verified=await page(client,(selector,h,id)=>{
     const editor=document.querySelector(selector);
-    return location.hash.split("?")[0]===h && localStorage.getItem("openwork.react.newTaskDraftWorkspace")===id &&
+    return location.hash.split("?")[0]===h && (localStorage.getItem("mobilework.react.newTaskDraftWorkspace") ?? localStorage.getItem("openwork.react.newTaskDraftWorkspace"))===id &&
       !!editor && !editor.textContent && !editor.innerText.replace(/\n/g,"");
   },input,route,row.workspaceId);
   if(verified && attachments){
@@ -865,7 +868,7 @@ async function observeSubmittedUser({client,signal,readEngine,save,ws,network=[]
         const user=ambiguous ? null : expectedId ? nodes.find(el=>el.dataset.messageId===expectedId)
           : nodes.length===1 && nodes[0].innerText.replace(/\s+/g," ").includes(needle) ? nodes[0] : null;
         const draftMatches=route===routePrefix &&
-          localStorage.getItem("openwork.react.newTaskDraftWorkspace")===decodeURIComponent(routePrefix.split("/")[2]);
+          (localStorage.getItem("mobilework.react.newTaskDraftWorkspace") ?? localStorage.getItem("openwork.react.newTaskDraftWorkspace"))===decodeURIComponent(routePrefix.split("/")[2]);
         const failures=draftMatches ? findPreparationFailures() : [];
         const preparationFailure=failures.length===1 ? failures[0].reason : null;
         return {id:user?.dataset.messageId,route,rejected,preparationFailure,state:user ? "matched" : "user-not-visible"};

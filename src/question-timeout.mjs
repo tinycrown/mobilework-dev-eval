@@ -44,7 +44,7 @@ export function questionDeadline(turn,parent,seconds=60) {
 export function questionSurface(route,workspaceId,userId,questions) {
   const visible=selector=>[...document.querySelectorAll(selector)].filter(el=>
     el.getClientRects().length && !el.closest('[aria-hidden="true"],[hidden],[inert]'));
-  if (location.hash.split('?')[0]!==route || localStorage.getItem('openwork.react.activeWorkspace')!==workspaceId ||
+  if (location.hash.split('?')[0]!==route || (localStorage.getItem('mobilework.react.activeWorkspace') ?? localStorage.getItem('openwork.react.activeWorkspace'))!==workspaceId ||
       visible('[data-session-messages="true"] [data-message-role="user"][data-message-id]').at(-1)?.dataset.messageId!==userId ||
       visible('[data-permission-request-id],[data-sandbox-approval-id],[data-testid="sandbox-approval-panel"],[role="dialog"],dialog[open]').length)
     return 'unverified';

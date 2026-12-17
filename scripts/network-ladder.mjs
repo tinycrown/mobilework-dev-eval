@@ -109,7 +109,7 @@ try{
         const scheduled=Date.now()+300;
         const [renderer,direct]=await Promise.all([
           withServer(async (b,expected,origin,ids,scheduled)=>{
-            if(document.hidden||new URL(b.baseUrl).origin!==origin||localStorage.getItem('openwork.react.activeWorkspace')!==expected||
+            if(document.hidden||new URL(b.baseUrl).origin!==origin||(localStorage.getItem('mobilework.react.activeWorkspace')??localStorage.getItem('openwork.react.activeWorkspace'))!==expected||
               document.querySelector('button[aria-label="停止"]')||!ids.every(id=>b.lease?.workspaces?.some(w=>w.id===id)))
               return {changed:true};
             const headers={Authorization:'Bearer '+(b.ownerToken||b.clientToken),'X-MW-Registry-Epoch':b.lease.registryEpoch};
@@ -158,7 +158,7 @@ try{
       const started=Date.now();
       const [browser,direct]=await Promise.all([
         withServer(async (b,expected,origin)=>{
-          if(document.hidden||new URL(b.baseUrl).origin!==origin||localStorage.getItem('openwork.react.activeWorkspace')!==expected||
+          if(document.hidden||new URL(b.baseUrl).origin!==origin||(localStorage.getItem('mobilework.react.activeWorkspace')??localStorage.getItem('openwork.react.activeWorkspace'))!==expected||
             !b.lease?.workspaces?.some(w=>w.id===expected))return {changed:true};
           const headers={Authorization:'Bearer '+(b.ownerToken||b.clientToken),'X-MW-Registry-Epoch':b.lease.registryEpoch};
           const at=Date.now(),tick=performance.now();

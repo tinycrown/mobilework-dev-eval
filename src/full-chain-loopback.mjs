@@ -235,12 +235,15 @@ try {
         models: { chat: { name: 'local chain fixture', tool_call: true, limit: { context: 20000, output: 2048 } } } } },
     }));
     // Seed the product's bundled plugin dependency into this isolated engine before its health probe.
-    const bundledZod = path.join(checkout, 'apps/desktop/resources/opencode-plugin-seed/node_modules/zod');
-    if ((await stat(bundledZod).catch(error => {
-      if (error.code !== 'ENOENT') throw error;
-    }))?.isDirectory()) {
-      await cp(bundledZod, path.join(workRoot, 'runtime/config/mobile-coder/node_modules/zod'),
-        { recursive: true, dereference: true });
+    for (const seedDir of ['mobilecoder-plugin-seed', 'opencode-plugin-seed']) {
+      const bundledZod = path.join(checkout, 'apps/desktop/resources', seedDir, 'node_modules/zod');
+      if ((await stat(bundledZod).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      }))?.isDirectory()) {
+        await cp(bundledZod, path.join(workRoot, 'runtime/config/mobile-coder/node_modules/zod'),
+          { recursive: true, dereference: true });
+        break;
+      }
     }
     const profile = await engineProfile({ MW_EVAL_BUN: process.execPath, MW_EVAL_ENGINE_CONFIG: configFile });
     engine = await connect(profile, { workspace: directory }, workRoot, { protocolFixture: true });

@@ -40,7 +40,7 @@ export function classifyProcessRole({ pid, rootPid, name = '', command = '' }) {
   if (electronType === 'renderer') return 'electron-renderer';
   if (electronType === 'gpu-process') return 'electron-gpu';
   if (electronType === 'utility' || electronType === 'zygote' || electronType === 'crashpad-handler') return 'electron-utility';
-  if (lowerCmd.includes('openwork-server') || lowerCmd.includes('apps/server') || lowerCmd.includes('apps\\server')) {
+  if (lowerCmd.includes('mobilework-server') || lowerCmd.includes('openwork-server') || lowerCmd.includes('apps/server') || lowerCmd.includes('apps\\server')) {
     return 'workspace-server';
   }
   if (lowerName.includes('opencode') || lowerName.includes('mobile-coder') ||
