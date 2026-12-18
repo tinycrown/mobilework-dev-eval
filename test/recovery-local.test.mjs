@@ -2,6 +2,25 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { scoreMemoryReceipt, scoreSseNamedCases, scoreSseProcess, scoreStopReceipt } from '../src/recovery-local.mjs';
 
+test('Bun 1.3.14 needs both EOF cases, the reset, the correct source matrix and an intact suite',()=>{
+  const src='test.each([{mode:"eof", lastStatus:"completed"},{mode:"socket-reset",lastStatus:"completed"},{mode:"eof",lastStatus:"pending"},])("$mode 后恢复服务端的最后一步 $lastStatus，补齐正文及审批", fn)';
+  const scenarios=['eof','socket-reset'].map(m=>[m,[m+' 后恢复服务端的最后一步 completed，补齐正文及审批']]);
+  const rows=['eof','socket-reset','eof'].map(m=>'(pass) '+m+' 后恢复服务端的最后一步 $lastStatus�补齐正文及审批 [105ms]');
+  const check=(parts=rows,source=src,exitCode=0)=>{
+    const stderr=['','scripts\\session-sync-http-reconnect.test.ts:',...parts,
+      'scripts\\session-sync-orchestration.test.ts:', '(pass) extra',' 4 pass',' 0 fail','Ran 4 tests across 2 files.'].join('\n');
+    return scoreSseNamedCases({stderr,stdout:'',exitCode},scenarios,source).map(r=>r.status);
+  };
+  const unknown=['unverified','unverified'];
+  assert.deepEqual(check(),['passed','passed']);
+  assert.deepEqual(check(rows.slice(0,2)),unknown);
+  assert.deepEqual(check([...rows,rows[0]]),unknown);
+  assert.deepEqual(check(rows,src.replace('pending','completed')),unknown);
+  assert.deepEqual(check(rows,src,1),unknown);
+  assert.deepEqual(check([rows[0],rows[1],rows[2].replace('pass','fail')]),['failed','unverified']);
+  assert.deepEqual(check([rows[0],rows[1],'scripts/other.test.ts:',rows[2]]),unknown);
+});
+
 const stopChecks = {
   stoppedTextFrozen: true,
   nextTextPreserved: true,

@@ -72,8 +72,9 @@ node scripts/clean-qa-workspaces.mjs --config config.coverage-100.json --verify-
 
 ## 排查连接失败
 
-- 普通用例只请求刷新工作区列表。100 题最后三项依次为 WS-ABA-LIVE、SES-RELOAD-LIVE 和 SES-SSE-LIVE。后两项会重载页面，可用 `--case` 单独复测。
-- 重载后核对新文档、原会话与工作区、连接和令牌状态、工作区租约、模型目录。检查失败时看用例 result.json 的 `reload_readiness` 和 `renderer_workspace`。不会因为后端 HTTP 200 就认定 UI 已恢复。
+- 普通用例正常切题时只刷新工作区列表。若工作区就绪超时，或首发等待模型超时且客户端确认尚未创建会话，脚本保留该题失败记录，不重发题面。返回编辑后按段落逐行核对本题草稿，发现真实改动或提交状态不明时保留现场。
+- 脚本确认本批工作区绑定正确、草稿和附件已清空、没有运行中的任务后，最多重载一次测试页面，释放旧页面的长连接。重载与验证共限时 15 秒。查看用例 `result.json` 的 `draft_cleanup` 和 `workspace_recovery`。后者的 `recovered` 表示已核对新页面、工作区、登录身份和租约，`skipped` 表示未执行，`unverified` 表示恢复未确认。下一题仍须通过正常的草稿与工作区检查。
+- 100 题最后三项依次为 WS-ABA-LIVE、SES-RELOAD-LIVE 和 SES-SSE-LIVE。后两项会主动重载页面，可用 `--case` 单独复测。专项重载后还会核对原会话和模型目录，检查失败时查看 `reload_readiness` 和 `renderer_workspace`。
 - 连续两次相同桌面就绪故障后，后续桌面题记为取消、未启动。独立专项仍可运行，显式配置的全批错误上限仍优先。先检查 run.json 的 `desktopCircuit`，恢复连接后再复测。
 - 日志保存在 runs 的批次目录。采到可识别的连接诊断时生成 client-diagnostics.ndjson。只从已核实的客户端目录读取本批日志增量，每个文件至多 4 MiB。CDP 和日志可能观测到同一事件。
 - 多个 PID 仅在共享同一监听套接字且能核验 Electron 进程树时合并。用 `ss -H -ltnpe 'sport = :9223'` 查看监听信息。需要当前用户可读取对应的 /proc 进程信息。

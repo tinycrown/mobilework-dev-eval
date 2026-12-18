@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { prepareCases, gradeCase } from './cases.mjs';
 import { prepareWebFixtures } from './web-fixtures.mjs';
 import { createCollector } from './collector.mjs';
+import { startCleanupTrace, auditCleanupStreams } from './cleanup-sse.mjs';
 import { networkReport } from './network-report.mjs';
 import { desktopEvidence, startupEvidence } from './desktop-send-evidence.mjs';
 import { summarizeSends } from './perf-diagnostics.mjs';
@@ -133,6 +134,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
   const persistReport = () => writeReport(runDir,state,rows,{plan:config.validationPlan,baseline});
   let jobs = [], client, collector, release, finalReport, perfSampler, webFixtures;
   let workerObserver,kernel;
+  let finishCleanupTrace, cleanupTrace, captureGap=false;
   const workerSince=Date.now();
   async function closeDesktop() {
     const closing = client;
@@ -262,6 +264,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
               code:'DESKTOP_TARGET_CHANGED',
             });
           }
+          if (originalDesktop) captureGap=true;
           originalDesktop ??= {
             binding: Array.isArray(binding) && binding.length && binding.every(value => value != null && value !== '')
               ? [...binding] : null,
@@ -273,6 +276,16 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
           lastConnectError = undefined;
           if (mode === 'run' && !workspaceCleanupChecked) {
             workspaceCleanupChecked = true;
+            if (config.cleanupNetlog && config.cleanWorkspaces!==false && config.cleanWorkspaceEvery!==0) {
+              try {
+                finishCleanupTrace=await startCleanupTrace(config,state.product.desktopRuntime,
+                  client.workspaceServiceOrigin,attachSignal);
+                log('已开始工作区 SSE 连接占用采集。');
+              } catch {
+                state.cleanupNetlog={status:'unavailable'};
+                log('工作区 NetLog 不可用，仅记录 CDP 事件。请检查 QA 实例和 Tracing 会话。');
+              }
+            }
             state.workspaceCleanup = await promptAndCleanWorkspaces({
               client,
               config,
@@ -634,6 +647,14 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
     }
     if (workerSummary) state.workerPerf=await workerSummary;
     if (kernelSummary) state.workerKernel=await kernelSummary;
+    const observationEnd=Date.now();
+    captureGap ||= client?.healthy !== true;
+    if (finishCleanupTrace) {
+      try {
+        cleanupTrace=await finishCleanupTrace(runDir);
+        state.cleanupNetlog=cleanupTrace.meta;
+      } catch {state.cleanupNetlog={status:'incomplete'};}
+    }
     await closeDesktop();
     await webFixtures?.close?.();
     let timeline,serverEvents;
@@ -644,6 +665,13 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
         const timing=await networkReport(runDir,state.capture.networkTimeline,{serverLog,
           onRecords:(events,server)=>{timeline=events;serverEvents=server}});
         if(timing)state.networkAnalysis=timing;
+        if (state.workspaceCleanupHistory?.length) {
+          const s=state.capture.networkTimeline;
+          try {
+            auditCleanupStreams(state.workspaceCleanupHistory,timeline,cleanupTrace,observationEnd,
+              captureGap || !!(s?.dropped || s?.evicted || s?.observerErrors || s?.writeErrors || state.capture.observerErrors));
+          } catch { state.cleanupSseError='无法核验 SSE 释放，请检查网络时间线。'; }
+        }
         if (state.capture.writeErrors || state.capture.observerErrors) {
           state.captureError={message:'采集异常：写入错误 '+state.capture.writeErrors+' 次，事件解析错误 '+state.capture.observerErrors+' 次。'};
         }

@@ -107,12 +107,37 @@ export function scoreSseProcess(processResult, label, expectedFiles) {
   return { label, status: 'passed', detail: passed[1] + ' 项通过，覆盖 ' + files[1] + ' 个测试文件' };
 }
 
-export function scoreSseNamedCases(processResult, scenarios) {
+// Bun 1.3.14 can leave "$lastStatus" unexpanded next to the full-width comma.
+// In that case only the whole parameter matrix can prove coverage. Never pick
+// one of the two indistinguishable EOF rows or infer the outcome from its order.
+export function scoreReconnectMatrix(run, source) {
+  const matrix = /test\.each\(\s*\[([\s\S]*?)\]\s*\)\(\s*["']\$mode 后恢复服务端的最后一步 \$lastStatus，补齐正文及审批["']/g;
+  const groups = [...source.matchAll(matrix)];
+  if (groups.length !== 1) return;
+  const shape = groups[0][1].replace(/[\s'"]/g,'').replace(/,$/,'');
+  if (shape !== '{mode:eof,lastStatus:completed},{mode:socket-reset,lastStatus:completed},{mode:eof,lastStatus:pending}') return;
+  const files = run.stderr.split(/\r?\n(?=[^\r\n]+\.test\.ts:\s*(?:\r?\n|$))/);
+  const sections = files.filter(x=>/^(?:.*[\\/])?session-sync-http-reconnect\.test\.ts:\s*$/m.test(x));
+  if (sections.length !== 1) return;
+  const lines = sections[0].split(/\r?\n/).filter(line=>/^\(\w+\) (?:eof|socket-reset) 后恢复服务端的最后一步 /.test(line));
+  const entries = lines.map(line=>line.match(/^\((pass|fail)\) (eof|socket-reset) 后恢复服务端的最后一步 \$lastStatus(?:，|\uFFFD)补齐正文及审批(?: \[[^\]]+\])?\s*$/));
+  if (entries.length !== 3 || entries.some(m=>!m) || entries.filter(m=>m[2]==='eof').length!==2) return;
+  const allPassed = scoreSseProcess(run,'',2).status==='passed' && entries.every(m=>m[1]==='pass');
+  return mode => ({
+    status: allPassed ? 'passed' : entries.some(m=>m[2]===mode && m[1]==='fail') ? 'failed' : 'unverified',
+    detail: 'Bun 未展开 lastStatus，按源文件参数表及同文件全组结果核验（EOF 两项、TCP reset 一项），不按顺序推断单项',
+  });
+}
+
+export function scoreSseNamedCases(processResult, scenarios, source = '') {
   const output = processResult.stdout + "\n" + processResult.stderr;
   const lines = output.split(/\r?\n/).filter(line => /^\((pass|fail)\)\s/.test(line));
+  const matrix = source && scoreReconnectMatrix(processResult, source);
   return scenarios.map(([label, titleOrAliases]) => {
     const titles = Array.isArray(titleOrAliases) ? titleOrAliases : [titleOrAliases];
-    const matches = lines.filter(line => titles.some(title => line.includes(title)));
+    const matches = lines.filter(line => titles.some(title => line.replace(/(completed|pending)\s+，/g,'$1，').includes(title)));
+    const mode = titles[0].match(/^(eof|socket-reset) 后恢复服务端的最后一步 completed，/)?.[1];
+    if (mode && !matches.length && matrix) return {label,...matrix(mode)};
     if (matches.length !== 1) {
       return { label, status: 'unverified', detail: '未采到唯一的具名 Bun 测试结果' };
     }
@@ -201,7 +226,9 @@ async function runSse(config, job, out, signal, special) {
     special.artifacts.push(path.relative(job.folder, file));
     const run = await runBun(bun, ['test', ...suite.options, ...suite.files],
       path.join(config.clientRoot, suite.workspace), signal, file);
-    special.checks.push(scoreSseProcess(run, suite.label, suite.files.length), ...scoreSseNamedCases(run, suite.scenarios));
+    const source = suite.name === 'renderer' && run.stderr.includes('$lastStatus')
+      ? await readFile(path.join(config.clientRoot,suite.workspace,suite.files[0]),'utf8').catch(()=> '') : '';
+    special.checks.push(scoreSseProcess(run, suite.label, suite.files.length), ...scoreSseNamedCases(run, suite.scenarios, source));
   }
 }
 

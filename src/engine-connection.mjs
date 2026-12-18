@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomBytes, createHash } from 'node:crypto';
+import { probeProxyHealth } from './proxy-health.mjs';
 import { mkdir, readFile, stat, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -98,8 +99,9 @@ export function createEngineConnection(clientRoot) {
         const port = Number((await readFile(proxyPortFile, 'utf8')).trim());
         if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('Invalid desktop proxy port');
         const host = 'http://127.0.0.1:' + port;
-        const health = await fetch(host + '/p/health', { signal: AbortSignal.timeout(2000) }).then(r => r.json());
-        if (!health.ok || !health.providers?.includes(model.providerID)) {
+        const health = await probeProxyHealth(host,model.providerID,AbortSignal.timeout(2000));
+        if (!health.ok) throw Error('Desktop model proxy health HTTP ' + health.status);
+        if (!health.available) {
           throw Error('Provider is not registered: ' + model.providerID);
         }
         return { bun, release, host, model, source: 'desktop-proxy' };

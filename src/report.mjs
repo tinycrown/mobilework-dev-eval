@@ -234,6 +234,23 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
     }
     lines.push('');
   }
+  if (state.cleanupSseError) lines.push('',state.cleanupSseError);
+  const observations=cleanups.flatMap(entry=>(entry.sse??[]).map(item=>({entry,item})));
+  if (observations.length) {
+    lines.push('', '### 周期清理后的工作区事件流', '',
+      '只统计本批已确认移除登记、返回 HTTP 200 的工作区 GET 事件流。数量来自 CDP，连接归还以 NetLog 的 SOCKET_IN_USE 结束事件为准。未观测到流或采集不完整时保留未知。', '',
+      '| 完成题数 | 工作区 | 清理前 → 核验后 → 观测结束 | 核验后新建 | 连接 ID | 连接占用 | 从清理请求开始到归还 ms | 后续观测 |',
+      '|---:|---|---|---:|---|---|---:|---:|');
+    for (const {entry,item} of observations) {
+      const counts=[item.before,item.after,item.atStop].map(n=>n??'—').join(' → ');
+      const slots={released:'已归还','held-at-stop':'观测结束仍占用',unknown:'未知'};
+      lines.push('| '+[entry.completedDesktopCount,item.workspaceId,counts,item.reopened,
+        item.streams.map(r=>r.connectionId??'—').join('、')||'—',slots[item.state],
+        item.streams.map(r=>r.slot==='released'?r.releaseFromDeleteMs:'—').join('、')||'—',
+        (item.observedMs/1000).toFixed(1)+' 秒'].join(' | ')+' |');
+    }
+    lines.push('');
+  }
   if (state.target?.rendererBundle === 'compiled') lines.push('', '使用编译后的客户端前端。');
   if (state.promptAdjustments?.length) lines.push('', '补充交付要求 · '+state.promptAdjustments.join('、'));
   if (state.target?.rendererBundle === 'vite-dev') lines.push('', '使用 Vite 开发前端。');

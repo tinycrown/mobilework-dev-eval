@@ -27,12 +27,14 @@ test('createEngineConnection resolves engine under explicit clientRoot and accep
     JSON.stringify({ name: '@mobile-coder/engine', version: '0.1.3' }),
   );
 
+  let status=200,providers=['mw-auto'],followed=false;
   const server = createServer((req, res) => {
     if (req.url === '/p/health') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, providers: ['mw-auto'] }));
+      res.writeHead(status, { 'content-type': 'application/json', location:'/redirected' });
+      res.end(JSON.stringify({ ok: true, providers }));
       return;
     }
+    followed=true;
     res.writeHead(404).end();
   });
   await new Promise((resolve, reject) => {
@@ -59,4 +61,12 @@ test('createEngineConnection resolves engine under explicit clientRoot and accep
   assert.equal(profile.host, 'http://127.0.0.1:' + server.address().port);
   assert.equal(profile.release.version, '0.1.3');
   assert.equal(profile.release.archive_sha256, tarSha);
+  const probe=()=>conn.engineProfile({MW_EVAL_PROXY_PORT_FILE:portFile,MW_EVAL_PROXY_WAIT_S:'0'});
+  for (status of [503,401]) await assert.rejects(probe(),e=>e.blocked && e.message.includes('HTTP '+status));
+  status=302;
+  await assert.rejects(probe(),e=>e.blocked);
+  assert.equal(followed,false);
+  status=200;
+  providers='other-mw-auto';
+  await assert.rejects(probe(),e=>e.blocked);
 });

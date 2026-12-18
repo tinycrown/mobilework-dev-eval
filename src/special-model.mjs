@@ -2,6 +2,7 @@ import path from 'node:path';
 import { realpath, readFile } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { inspectProduct } from './product.mjs';
+import { probeProxyHealth } from './proxy-health.mjs';
 import { isElectronExecutable, lookupProcessExecutable, lookupTcpListenerPids } from './platform-process.mjs';
 const blocked = (message,code,cause) => Object.assign(Error(message,{cause}),{code,blocked:true});
 const starting = (message,code,cause) => Object.assign(blocked(message,code,cause),{starting:true});
@@ -37,7 +38,7 @@ async function probeModelProxy(config,signal,product) {
     const origin='http://127.0.0.1:'+port;
     const timeout=AbortSignal.timeout(5000);
     let r;
-    try { r=await fetch(origin+'/p/health',{redirect:'error',signal:AbortSignal.any([signal,timeout])}); }
+    try { r=await probeProxyHealth(origin,'mw-auto',AbortSignal.any([signal,timeout])); }
     catch (error) {
       signal.throwIfAborted();
       if (timeout.aborted || ['ECONNREFUSED','ECONNRESET','UND_ERR_SOCKET'].includes(error.cause?.code)) {
@@ -47,8 +48,7 @@ async function probeModelProxy(config,signal,product) {
     }
     if (r.status >= 500) throw starting('本机模型代理健康检查 HTTP '+r.status,'MODEL_PROXY_UNREADY');
     if (!r.ok) throw blocked('本机模型代理健康检查 HTTP '+r.status,'MODEL_PROXY_UNREADY');
-    const health=await r.json();
-    if (!health.ok || !health.providers?.includes('mw-auto')) throw starting('内置 mw-auto 模型尚未就绪','MODEL_PROXY_UNREADY');
+    if (!r.available) throw starting('内置 mw-auto 模型尚未就绪','MODEL_PROXY_UNREADY');
     return {origin,baseURL:origin+'/p/mw-auto',providerID:'mw-auto',modelID:'auto'};
 }
 

@@ -19,6 +19,7 @@ export async function loadConfig(file = path.join(projectRoot, 'config.json'), o
   if (config.workerKernel) config.workerPerf=true;
   if (config.captureFirstSend !== undefined && typeof config.captureFirstSend!=='boolean') throw Error('captureFirstSend 应为布尔值');
   if (config.cleanWorkspaces !== undefined && typeof config.cleanWorkspaces!=='boolean') throw Error('cleanWorkspaces 应为布尔值');
+  if (config.cleanupNetlog !== undefined && typeof config.cleanupNetlog!=='boolean') throw Error('cleanupNetlog 应为布尔值');
   if (!Number.isSafeInteger(config.cleanWorkspaceEvery) || config.cleanWorkspaceEvery < 0 || config.cleanWorkspaceEvery > 1000) {
     throw Error('cleanWorkspaceEvery 应为 0 到 1000 之间的整数（0 表示关闭周期清理）');
   }

@@ -2,7 +2,7 @@ import path from 'node:path';
 import {realpath,writeFile} from 'node:fs/promises';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {connectSocket,evaluate,evaluateReadOnly,isCdpUnavailable,loopbackUrl} from './lib-cdp.mjs';
-import {clearFailedDraft,exerciseDesktopJob,inventory} from './dev-turn.mjs';
+import {clearFailedDraft,exerciseDesktopJob,inventory,recoverStalledWorkspace,rejectedBeforeSession} from './dev-turn.mjs';
 import {createNetworkObserver,desktopTransitionGuard,exactDesktopTerminal,hasActiveLaterSessionTurn,measureDesktopStage,observeEngine,operationIdHeader,pendingDesktopNavigation,pendingDesktopReplyRecovery,readLateDesktopReply,readSubmissionOperationId,reconcileDesktopReply,recordDesktopPromptRequest,recordResultVerification,turnProgressFingerprint} from './dev-observation.mjs';
 import {cleanText,errorDetail} from './storage.mjs';
 import {findPromptReceipt} from './submission-receipt.mjs';
@@ -646,6 +646,7 @@ export async function connectDev(config,{signal=new AbortController().signal,att
       reconcileTransition,
       get interacting(){return interactions>0;},
       get healthy(){return !closed && client.healthy;},
+      get workspaceServiceOrigin(){return api.origin;},
       get connectionBinding(){return [targetInfo.targetId,targetInfo.origin,...api.binding];},
       probeHealth:({signal:probeSignal=signal,timeoutMs=1500}={})=>evaluate(client,healthProbe,{signal:probeSignal,timeoutMs}),
       async listQaWorkspaces(listSignal = signal) {
@@ -686,7 +687,7 @@ export async function connectDev(config,{signal=new AbortController().signal,att
         const local=AbortSignal.any([signal,caseSignal]);
         const firstSend=config.captureFirstSend ? firstSendCapture({socketUrl,targetInfo,product:config.product,row}) : null;
         const rows=[];
-        let reconcileDesktopSubmission;
+        let reconcileDesktopSubmission,registeredWorkspace;
         const boundedClient=scopedClient(()=>client,local,async(error,readSignal,{afterSubmit=false}={})=>{
           local.throwIfAborted();
           if(closed)return false;
@@ -750,6 +751,7 @@ export async function connectDev(config,{signal=new AbortController().signal,att
           await save();
           const workspaceIds=[ws.id,peer?.id].filter(Boolean);
           for(const id of workspaceIds)createdWorkspaces.add(id);
+          registeredWorkspace=ws;
           await measureDesktopStage(row,'workspace-lease',()=>awaitPublishedWorkspaces(boundedClient,workspaceIds,local));
           network.scope(api.origin,workspaceIds,rows);
           const engineBase='/workspace/'+encodeURIComponent(ws.id)+'/mobilecoder';
@@ -835,7 +837,7 @@ export async function connectDev(config,{signal=new AbortController().signal,att
             e=Object.assign(Error('桌面目标已关闭，原轮状态须保留待核对',{cause:e}),{code:'DESKTOP_TARGET_CLOSED'});
           }
           const unavailable=!client.healthy || isCdpUnavailable(e) || e.code==='DESKTOP_TARGET_CHANGED';
-          const diagnosticClient=()=>scopedClient(()=>client,deadline(3000,signal));
+          const diagnosticClient=(timeoutMs=3000)=>scopedClient(()=>client,deadline(timeoutMs,signal));
           if(unavailable){
             const submitted=turn?.submitted_at!=null;
             row.desktop_failure={stage:submitted?'after-submit':'before-submit',code:e.code,method:e.method};
@@ -844,8 +846,30 @@ export async function connectDev(config,{signal=new AbortController().signal,att
             row.draft_cleanup={status:'preserved',reason:'desktop-unavailable'};
           }else{
             try{await captureFailure(diagnosticClient(),job,row);}catch(err){diagnostics.push('renderer: '+cleanText(err.message));}
-            try{row.draft_cleanup=await clearFailedDraft(diagnosticClient(),row,turn,createdWorkspaces);}
+            const firstSendStalled=e.code==='DESKTOP_WORKSPACE_MODEL_RUNTIME_STALLED' && rejectedBeforeSession(turn);
+            const routeStalled=!turn && (e.code==='DESKTOP_WORKSPACE_ROUTE_UNREADY' ||
+              (e.name==='TimeoutError' && ['draft-route','renderer-workspace'].includes(row.desktop_stages?.at(-1)?.name)));
+            try{
+              row.draft_cleanup=await clearFailedDraft(diagnosticClient(rejectedBeforeSession(turn)?8500:3000),
+                row,turn,createdWorkspaces,reconcileDesktopSubmission);
+            }
             catch(err){row.draft_cleanup={status:'unverified',reason:'cleanup-error'};diagnostics.push('draft cleanup: '+cleanText(err.message));}
+            if((firstSendStalled || routeStalled) && !signal.aborted && registeredWorkspace && createdWorkspaces.has(registeredWorkspace.id)){
+              // The case may have expired, but user cancellation must still win.
+              // Never replay the failed prompt or replace its original verdict.
+              try{
+                await recoverStalledWorkspace({client,row,ws:registeredWorkspace,origin:api.origin,
+                  signal:deadline(15000,signal),reconcile:reconcileDesktopSubmission,
+                  async verifyBinding(scope){
+                    const current=await serverApi(client,signal,config.connectTimeoutMs,scope);
+                    if(!sameServerBinding(api,current))throw blocked('工作区超时恢复时窗口身份或服务已变化','DESKTOP_TARGET_CHANGED');
+                    await awaitPublishedWorkspaces(client,[registeredWorkspace.id],scope);
+                  }});
+              }catch(err){
+                row.workspace_recovery.error=errorDetail(err);
+                diagnostics.push('工作区超时恢复: '+cleanText(err.message));
+              }
+            }
           }
           if(turn?.status==='running'){
             turn.status=e.blocked?'blocked':local.aborted||e.name==='TimeoutError'?'timeout':'failed';turn.ended_at=Date.now();

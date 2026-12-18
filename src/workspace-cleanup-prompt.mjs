@@ -128,9 +128,10 @@ async function removeSelected(client, selected, signal) {
         receipts.push({id, status:'protected'});
         continue;
       }
+      const deleteStartedAt = Date.now();
       const response = await client.removeQaWorkspace(id, signal);
       items = Array.isArray(response?.items) ? response.items : undefined;
-      receipts.push({id, deleted:response?.deleted, persisted:response?.persisted,
+      receipts.push({id, deleteStartedAt, deleteReturnedAt:Date.now(), deleted:response?.deleted, persisted:response?.persisted,
         status:response?.ok === false || response?.deleted === false ? 'failed' : 'unverified'});
     } catch (error) {
       checkInterrupt(error, signal);
@@ -228,7 +229,7 @@ async function cleanup({client, config, signal, log, ask, isInteractive, scope, 
   const label = scope.runDir ? '第 ' + details.completedDesktopCount + ' 个桌面用例后' : '启动前';
   log(label + '清理 QA 登记，确认移除 ' + result.removed + '，失败 ' + result.failed +
     '，未确认 ' + result.unverified + '，受保护 ' + result.protectedCount + '。');
-  return {...details, ...result};
+  return {...details, ...result, verifiedAt:Date.now()};
 }
 
 export async function checkStartupWorkspaceCount({
@@ -257,7 +258,7 @@ export function promptAndCleanWorkspaces({
 }
 
 export function cleanPeriodicWorkspaces({
-  client, signal, runDir, rows = [], excludeIds = [], log = console.log, completedDesktopCount = 0, interval = 10, verifyRuntime,
+  client, signal, runDir, rows = [], excludeIds = [], log = console.log, completedDesktopCount = 0, interval = 2, verifyRuntime,
 } = {}) {
   if (!runDir) throw Error('周期清理需要本批目录');
   return cleanup({client,signal,log,verifyRuntime,scope:{runDir,rows,excludeIds},details:{completedDesktopCount,interval,at:Date.now()}});

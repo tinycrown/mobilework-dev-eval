@@ -109,12 +109,35 @@ export function draftAttachments(sel,record,operation){
     [...document.querySelectorAll('[role="dialog"][aria-modal="true"],button[aria-label="停止"]')].some(visible))
     return {status:"preserved",reason:"draft-not-empty-or-active"};
   const key=Symbol.for("mobilework.eval.draft-attachment-claim");
+  // Returning from the first-send failure card can remount the chip. In that
+  // case only the very same File instance, still keyed to that chip, is proof
+  // of ownership. Do not identify a user's replacement by its filename.
+  function ownedFile(chip){
+    if(typeof File!=="function" || !chip.remove.matches?.("[data-attachment-remove]"))return;
+    const property=Object.keys(chip.remove).find(k=>k.startsWith("__reactFiber$"));
+    let node=property && chip.remove[property];
+    const keys=new Set();
+    for(let depth=0;node && depth<32;depth++,node=node.return){
+      if(typeof node.key==="string")keys.add(node.key);
+      const list=node.memoizedProps?.attachments;
+      if(!Array.isArray(list))continue;
+      const matches=list.filter(a=>a?.name===chip.name && keys.has(a.id) && a.file instanceof File);
+      if(matches.length===1)return matches[0].file;
+    }
+  }
   if(operation==="claim"){
-    window[key]={token:record.token,buttons:new WeakSet(chips.map(chip=>chip.remove))};
+    const identities=chips.map(chip=>[chip.remove,ownedFile(chip)]);
+    window[key]={token:record.token,buttons:new WeakSet(chips.map(chip=>chip.remove)),
+      fileByButton:new WeakMap(identities),files:new WeakSet(identities.map(p=>p[1]).filter(Boolean))};
     return {status:"claimed"};
   }
   const claim=window[key];
-  if(claim?.token!==record.token || !chips.every(chip=>claim.buttons.has(chip.remove) && !chip.remove.disabled))
+  if(claim?.token!==record.token || !chips.every(chip=>{
+    if(chip.remove.disabled)return false;
+    const file=ownedFile(chip);
+    if(claim.buttons.has(chip.remove))return !claim.fileByButton || claim.fileByButton.get(chip.remove)===file;
+    return !!file && claim.files?.has(file);
+  }))
     return {status:"preserved",reason:"attachment-ownership-unconfirmed"};
   const next=chips[0];
   if(!next?.remove.isConnected)return {status:"preserved",reason:"attachment-ownership-unconfirmed"};
@@ -468,7 +491,24 @@ function draftTextOrSubmit(selector,expected,submit,clearWorkspace,phase){
     if(document.querySelectorAll(selector).length!==1 || document.activeElement!==editor ||
         editor.querySelector('[contenteditable=false]') || document.querySelector('[role=dialog],button[aria-label="停止"]'))
       return {status:"preserved",reason:"editor-not-exclusively-active"};
+    // Back to edit rebuilds one Lexical paragraph per line. Chromium's
+    // innerText inserts TWO breaks between paragraphs. Only reconstruct
+    // plain paragraphs, never collapse whitespace or actual blank lines.
+    const blocks=[...(editor.childNodes??[])];
+    if(blocks.length>1 && blocks.every(node=>node.nodeName==="P")){
+      const lines=[];
+      for(const block of blocks){
+        const nodes=[...block.childNodes];
+        if(nodes.length===1 && nodes[0].nodeName==="BR"){lines.push("");continue;}
+        if(!nodes.every(node=>node.nodeType===3 || (node.nodeName==="SPAN" &&
+          node.hasAttribute("data-lexical-text") && !node.childElementCount)))
+          return {status:"preserved",reason:"unknown-draft-structure"};
+        lines.push(block.textContent);
+      }
+      value=lines.join("\n");
+    }
     if(!expected || value!==expected)return {status:"preserved",reason:"text-changed"};
+    if(phase==="check")return {status:"matched"};
     const selection=document.getSelection(), range=document.createRange();
     if(!selection)return {status:"preserved",reason:"selection-unavailable"};
     range.selectNodeContents(editor);
@@ -496,19 +536,108 @@ function draftTextOrSubmit(selector,expected,submit,clearWorkspace,phase){
   return value;
 }
 
-export async function clearFailedDraft(client,row,turn,ownedWorkspaces){
+export function rejectedBeforeSession(turn){
+  return turn?.desktop_submit_state==="not-submitted" && turn.desktop_rejection?.stage==="before-session-create" &&
+    !turn.desktop_rejection.contradictory_http_observed_at && !turn.messageID && !turn.sessionId &&
+    !turn.operationId && !turn.submit_request_id && turn.submission_http_status==null &&
+    turn.submission_correlation!=="ambiguous-http";
+}
+
+// A healthy Node-side engine probe cannot establish that Chromium has a
+// free connection. Replace the stalled document once, only on an empty,
+// bound QA draft. Keep the last safety check and reload in one renderer task.
+function inspectStalledDraft(state,id,selector,attachments,previous){
+  const before=previous===null;
+  const timeOrigin=performance.timeOrigin;
+  if(!Number.isFinite(timeOrigin) || (!before && timeOrigin===previous) || document.readyState!=="complete")
+    return {reason:"document"};
+  if(!state.sameRoute || !state.sameOrigin || !state.connected || !state.tokenPresent ||
+     !state.workspaceMatches || !state.bound || state.routeError ||
+     (localStorage.getItem("mobilework.react.newTaskDraftWorkspace") ?? localStorage.getItem("openwork.react.newTaskDraftWorkspace"))!==id)
+    return {reason:"workspace-binding"};
+  const editors=document.querySelectorAll(selector);
+  const editor=editors[0];
+  if(editors.length!==1 || !editor.getClientRects().length || editor.closest('[aria-hidden="true"]') ||
+     editor.textContent || editor.innerText.replace(/\n/g,"") || editor.querySelector('[contenteditable=false]') ||
+     attachments.length || document.querySelector('[role=dialog],button[aria-label="停止"],[data-mw-unsubmitted-prompt],[data-mw-first-send-terminal]'))
+    return {reason:"draft-not-empty-or-active"};
+  if(!before){
+    if(state.loading || !document.querySelector('[data-testid="workspace-section-header"]'))return {reason:"loading"};
+    return {ready:true};
+  }
+  // A same-origin reload can itself queue behind six live event streams.
+  // Cancel this document's loads first, after the ownership/empty checks.
+  window.stop();
+  location.reload();
+  return {timeOrigin};
+}
+
+export async function recoverStalledWorkspace({client,row,ws,origin,signal,verifyBinding,reconcile}){
+  const proof=row.workspace_recovery={status:"skipped",started_at:Date.now()};
+  const turn=row.turns.at(-1);
+  const route="#/workspace/"+encodeURIComponent(ws.id)+"/session";
+  const state=pageExpression(rendererWorkspaceState,[ws.id,ws.path,origin,route,path.sep==="\\"]);
+  const inspect=previous=>evaluate(client,"("+inspectStalledDraft.toString()+")("+[
+    state,JSON.stringify(ws.id),JSON.stringify(input),pageExpression(draftAttachments,[fileInput]),JSON.stringify(previous)
+  ].join(",")+")",{signal,timeoutMs:2500});
+  const safe=()=>{
+    reconcile?.();
+    return row.workspaceId===ws.id && (row.turns.length===0 ||
+      (row.turns.length===1 && rejectedBeforeSession(turn) && row.draft_cleanup?.status==="cleared"));
+  };
+  try{
+    if(!safe()){proof.reason="submission-or-draft-unconfirmed";return;}
+    await verifyBinding(signal);
+    signal.throwIfAborted();
+    if(!safe()){proof.reason="late-submission";return;}
+    const before=await inspect(null);
+    if(!Number.isFinite(before?.timeOrigin)){proof.reason=before?.reason??"reload-unconfirmed";return;}
+    proof.reload_at=Date.now();
+    proof.status="unverified";
+    proof.reason="document";
+    while(true){
+      await sleep(300,undefined,{signal});
+      if(!safe()){proof.reason="late-submission";return;}
+      let view;
+      try{view=await inspect(before.timeOrigin);}
+      catch(error){
+        if(error.code==="CDP_EVALUATION_ERROR" || error.code==="CDP_TIMEOUT" || /execution context/i.test(error.message))continue;
+        throw error;
+      }
+      if(!view?.ready){proof.reason=view?.reason??"document";continue;}
+      proof.reason="lease";
+      await verifyBinding(signal);
+      if(!safe()){proof.reason="late-submission";return;}
+      const confirmed=await inspect(before.timeOrigin);
+      if(!confirmed?.ready){proof.reason=confirmed?.reason??"document";continue;}
+      proof.status="recovered";
+      delete proof.reason;
+      return;
+    }
+  }finally{
+    proof.ended_at=Date.now();
+  }
+}
+
+export async function clearFailedDraft(client,row,turn,ownedWorkspaces,reconcile){
   const inputRecord=turn?.draft_input;
   const attachments=row.scenario_evidence?.draft_attachments;
   if(!ownedWorkspaces.has(row.workspaceId) || (!inputRecord && !attachments))return {status:"preserved",reason:"no-owned-input"};
   const rejected=turn?.desktop_rejection;
-  const rejectedBeforeCreate=turn?.desktop_submit_state==="not-submitted" && rejected?.stage==="before-session-create" &&
-    !rejected.contradictory_http_observed_at;
+  const rejectedBeforeCreate=rejectedBeforeSession(turn);
+  const lateSubmission=()=>{
+    if(!rejectedBeforeCreate)return false;
+    reconcile?.();
+    return !rejectedBeforeSession(turn);
+  };
+  const uncertain={status:"preserved",reason:"send-attempted-or-session"};
   if((turn?.submitted_at!=null && !rejectedBeforeCreate) || turn?.messageID || turn?.sessionId)
-    return {status:"preserved",reason:"send-attempted-or-session"};
+    return uncertain;
   const route="#/workspace/"+encodeURIComponent(row.workspaceId)+"/session";
   if(inputRecord && (inputRecord.route!==route || !inputRecord.started_empty || !inputRecord.input_completed_at))
     return {status:"preserved",reason:"input-ownership-unconfirmed"};
   if(rejectedBeforeCreate){
+    if(lateSubmission())return uncertain;
     const returned=await page(client,(expectedRoute,id,reason,findFailures)=>{
       if(location.hash.split("?")[0]!==expectedRoute || (localStorage.getItem("mobilework.react.newTaskDraftWorkspace") ?? localStorage.getItem("openwork.react.newTaskDraftWorkspace"))!==id)return false;
       const failures=findFailures();
@@ -523,18 +652,19 @@ export async function clearFailedDraft(client,row,turn,ownedWorkspaces){
       return true;
     },route,row.workspaceId,rejected.reason,firstSendPreparationFailures);
     if(!returned)return {status:"preserved",reason:"first-send-return-unconfirmed"};
-    await until(AbortSignal.timeout(2000),()=>inRoute(client,route,(findFailures,selector,needsEditor)=>{
+    await until(AbortSignal.timeout(3000),()=>inRoute(client,route,(findFailures,selector,needsEditor)=>{
       if(findFailures().length)return false;
       if(!needsEditor)return true;
       const editor=document.querySelector(selector);
       return !!editor && document.activeElement===editor;
-    },firstSendPreparationFailures,input,Boolean(inputRecord)),"桌面尚未回到本题首发草稿");
+    },firstSendPreparationFailures,input,Boolean(inputRecord)),"桌面尚未回到本题首发草稿",3000,()=>120);
   }
   const clearAttachments=async()=>{
     if(attachments.route!==route || attachments.workspaceId!==row.workspaceId)
       return {status:"preserved",reason:"attachment-ownership-unconfirmed"};
     const names=[...attachments.names],removed=[];
     while(names.length){
+      if(lateSubmission())return uncertain;
       const result=await page(client,draftAttachments,fileInput,{...attachments,names},"remove");
       const index=names.indexOf(result?.attachment);
       if(result?.status!=="attempted" || index<0){
@@ -553,15 +683,38 @@ export async function clearFailedDraft(client,row,turn,ownedWorkspaces){
   };
   if(!inputRecord)return clearAttachments();
   const expected=turn.prompt.replace(/\r\n/g,"\n");
+  if(rejectedBeforeCreate){
+    // Focus can be restored before React has rehydrated the draft.
+    const end=Date.now()+2000;
+    let matches=0;
+    do{
+      if(lateSubmission())return uncertain;
+      const check=await page(client,draftTextOrSubmit,input,expected,false,row.workspaceId,"check");
+      if(check.status==="matched"){
+        if(++matches===2)break;
+      }else{
+        if(check.reason!=="text-changed" || matches || Date.now()>=end)return check;
+      }
+      await sleep(120);
+    }while(true);
+  }
+  if(lateSubmission())return uncertain;
   const selected=await page(client,draftTextOrSubmit,input,expected,false,row.workspaceId,"select");
   if(selected.status!=="selected")return selected;
+  if(lateSubmission())return uncertain;
   const result=await page(client,draftTextOrSubmit,input,expected,false,row.workspaceId,"delete");
   if(result.status!=="attempted")return result;
-  const verified=await page(client,(selector,h,id)=>{
+  const empty=()=>page(client,(selector,h,id)=>{
     const editor=document.querySelector(selector);
     return location.hash.split("?")[0]===h && (localStorage.getItem("mobilework.react.newTaskDraftWorkspace") ?? localStorage.getItem("openwork.react.newTaskDraftWorkspace"))===id &&
-      !!editor && !editor.textContent && !editor.innerText.replace(/\n/g,"");
+      !!editor && !editor.textContent && !editor.innerText.replace(/\n/g,"") && !editor.querySelector('[contenteditable=false]');
   },input,route,row.workspaceId);
+  let verified=await empty();
+  if(rejectedBeforeCreate){
+    const end=Date.now()+1200;
+    while(!verified && Date.now()<end){await sleep(100);verified=await empty();}
+    if(verified){await sleep(150);verified=await empty();}
+  }
   if(verified && attachments){
     const removed=await clearAttachments();
     return {...result,status:removed.status==="cleared"?"cleared":"unverified",attachments:removed};

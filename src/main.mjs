@@ -44,6 +44,7 @@ try {
     'clean-workspaces': { type: 'boolean' },
     'keep-workspaces': { type: 'boolean' },
     'clean-workspace-every': { type: 'string' },
+    'cleanup-netlog': { type: 'boolean' },
     plan: { type: 'boolean' }, probe: { type: 'boolean' }, help: { type: 'boolean' },
   } });
   if (values.help) {
@@ -63,6 +64,7 @@ try {
     console.log('  --clean-workspaces 启动前清理当前输出目录下已核验的历史测试登记。交互终端默认询问。');
     console.log('  --keep-workspaces 同时禁用启动清理和周期清理。');
     console.log('  --clean-workspace-every <整数> 每完成 N 个桌面用例，在下道桌面题启动前清理本批已结算登记，默认 2，0 仅关闭周期清理。');
+    console.log('  --cleanup-netlog 在独立 QA 窗口采集工作区 SSE 连接归还证据，适合短批复测。');
   } else if (values.list) {
     listContracts();
   } else {
@@ -71,6 +73,7 @@ try {
     const overrides = {};
     if (values['clean-workspaces']) overrides.cleanWorkspaces = true;
     if (values['keep-workspaces']) overrides.cleanWorkspaces = false;
+    if (values['cleanup-netlog']) overrides.cleanupNetlog = true;
     if (values['clean-workspace-every'] !== undefined) overrides.cleanWorkspaceEvery = Number(values['clean-workspace-every']);
     if (values['question-mode'] !== undefined) overrides.questionMode = values['question-mode'];
     if (values['question-timeout-seconds'] !== undefined) overrides.questionTimeoutSeconds = Number(values['question-timeout-seconds']);

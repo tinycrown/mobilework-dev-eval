@@ -103,6 +103,7 @@ function responseFields(response, cached) {
   const protocol = response.protocol;
   return {
     httpStatus: numeric(response.status),
+    eventStream: response.mimeType ? response.mimeType==='text/event-stream' : undefined,
     protocol: /^(?:http\/[\d.]+|h[23](?:-[\d]+)?|quic|http\+quic|unknown)$/i.test(protocol) ? protocol : undefined,
     connectionId: numeric(response.connectionId),
     connectionReused: flag(response.connectionReused),

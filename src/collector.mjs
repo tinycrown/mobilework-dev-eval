@@ -140,6 +140,7 @@ export function createCollector(runDir, { desktopRuntime, logFiles = [], product
   const traceIndex = createTraceIndex(runDir);
   const clientLogs = createClientDiagnostics(runDir,desktopRuntime);
   const timeline = createNetworkTimeline({ dir: runDir, readMessageConflict });
+  const pendingWorkspaceStreams = new Set();
   const owners = new Map(), requests = new Map(), known = new Map();
   const productRegistries = new Set(productTraceFiles.map(file => path.resolve(file)));
   const turnTraceRecords = new Map();
@@ -413,11 +414,13 @@ export function createCollector(runDir, { desktopRuntime, logFiles = [], product
         const ids = { ...rm.ids, ...headers(r.headers) };
         const meta = { route: rm.route, ids, cdpRequestId: safeId(p.requestId),
           method: safeName(r.method), startTick: safeNumber(p.timestamp), observedAt, startedMs: Date.now() };
-        if (rm.route === "/workspace/:id/mobilecoder/event") {
-          openWorkspaceSse.add(p.requestId);
-          if (openWorkspaceSse.size > health.maxConcurrentWorkspaceSSE) {
-            health.maxConcurrentWorkspaceSSE = openWorkspaceSse.size;
-          }
+        if (p.redirectResponse) {
+          pendingWorkspaceStreams.delete(p.requestId);
+          openWorkspaceSse.delete(p.requestId);
+        }
+        if (rm.route === "/workspace/:id/mobilecoder/event" && r.method === "GET") {
+          if (pendingWorkspaceStreams.size >= 4096) pendingWorkspaceStreams.delete(pendingWorkspaceStreams.values().next().value);
+          pendingWorkspaceStreams.add(p.requestId);
         }
         if (isBackgroundWorkspaceTraffic(rm, ids)) {
           health.backgroundTraffic.requests++;
@@ -447,7 +450,13 @@ export function createCollector(runDir, { desktopRuntime, logFiles = [], product
           handle({ ...eventMeta, kind: "request", observedAt });
         }
       } else if (["Network.responseReceived", "Network.loadingFailed", "Network.loadingFinished"].includes(method)) {
+        const candidate = pendingWorkspaceStreams.delete(p.requestId);
         if (method !== "Network.responseReceived") openWorkspaceSse.delete(p.requestId);
+        else if (candidate && p.response.status===200 && !p.response.fromDiskCache &&
+                 !p.response.fromServiceWorker && (!p.response.mimeType || p.response.mimeType==='text/event-stream')) {
+          openWorkspaceSse.add(p.requestId);
+          health.maxConcurrentWorkspaceSSE = Math.max(health.maxConcurrentWorkspaceSSE,openWorkspaceSse.size);
+        }
         const bg = bgRequests.get(p.requestId);
         if (bg) {
           const elapsedMs = Number.isFinite(p.timestamp) && Number.isFinite(bg.startTick)

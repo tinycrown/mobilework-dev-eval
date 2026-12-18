@@ -302,6 +302,10 @@ test('collector skips OPTIONS from request map/pending, tracks networkHealth, an
     requestId: 'sse_2', timestamp: 201,
     request: { url: 'http://127.0.0.1:64529/workspace/ws_2/mobilecoder/event', method: 'GET', headers: {} },
   });
+  assert.equal(collector.snapshotHealth().openWorkspaceSSE,0);
+  for(const requestId of ['sse_1','sse_2']) collector.onEvent('Network.responseReceived',{
+    requestId,timestamp:201.5,response:{status:200,mimeType:'text/event-stream',headers:{}},
+  });
   collector.onEvent('Network.requestWillBeSent', {
     requestId: 'req_409', timestamp: 202,
     request: { url: 'http://127.0.0.1:64529/workspace/ws_1/skills', method: 'GET', headers: {} },

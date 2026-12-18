@@ -7,6 +7,9 @@ import os from 'node:os';
 import path from 'node:path';
 import {connectSocket,evaluate,evaluateReadOnly,isCdpUnavailable} from '../src/lib-cdp.mjs';
 import {connectDev} from '../src/dev-client.mjs';
+import {exerciseDesktopJob} from '../src/dev-turn.mjs';
+import {runInNewContext} from 'node:vm';
+import {rejectedDraft} from './fixture-rejected-draft.mjs';
 import {runCampaign} from './fixture-campaign.mjs';
 
 function useFixtureSocket(t,answer,connect=()=>true) {
@@ -62,6 +65,70 @@ function fixtureProbe(origin,method,{expression}={}) {
   assert.notEqual(value,undefined);
   return {result:{value}};
 }
+
+test('INT-05 timeout keeps the original failure, releases the QA page and allows FIL-01 to open its own draft',async t=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),'mw-stalled-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const origin='http://127.0.0.1:39427';
+  const items=[{id:'ws_fixture',path:path.join(root,'INT-05')},{id:'ws_next',path:path.join(root,'FIL-01')}];
+  for(const item of items)await mkdir(item.path);
+  t.mock.method(globalThis,'fetch',async url=>Response.json(new URL(url).pathname==='/json/list'?
+    [target(origin,'healthy')]:{items}));
+  const {turn,dom,actions}=rejectedDraft({prompt:'加载 qa-receipt 技能\n读取工单',delay:true});
+  const state={baseUrl:origin,connected:true,tokenPresent:true,loading:true,selectedWorkspaceId:items[0].id,workspaces:items};
+  Object.assign(dom,{window:{__openwork:{slice:()=>state},stop:()=>actions.push('stop-loads')},URL,performance:{timeOrigin:100}});
+  dom.location.reload=()=>{
+    actions.push('reload');
+    dom.performance.timeOrigin++;
+    state.loading=false;
+  };
+  dom.localStorage.getItem=()=>state.selectedWorkspaceId;
+  const button={getClientRects:()=>[1],click(){
+    actions.push('open-next');
+    state.selectedWorkspaceId=items[1].id;
+    dom.location.hash='#/workspace/ws_next/session';
+  }};
+  const query=dom.document.querySelector;
+  Object.assign(dom.document,{readyState:'complete',
+    querySelector:s=>s.includes('workspace-section-header')||s.includes('workspace-scroll')?{}:query(s),
+    getElementById:id=>id===items[1].id?{closest:()=>({}),querySelectorAll:()=>[button]}:null,
+  });
+  useFixtureSocket(t,(method,params)=>{
+    const expr=params.expression;
+    if(method!=='Runtime.evaluate'||/bridge:typeof|appBuildInfo|state:document.readyState|registryEpoch:b.lease/.test(expr))
+      return fixtureProbe(origin,method,params);
+    if(expr.includes('info?.lease?.workspaces'))return {result:{value:true}};
+    if(expr.includes('dedicatedWorkspace:own'))return {result:{value:{dedicatedWorkspace:true}}};
+    return {result:{value:runInNewContext(expr,dom)}};
+  });
+  const desktop=await connectDev({cdpUrl:origin,connectTimeoutMs:1500,loginTimeoutMs:1000,runDir:root});
+  t.after(()=>desktop.close());
+  const options={signal:AbortSignal.timeout(6000),save:async()=>{}};
+  const first={turns:[]},code='DESKTOP_WORKSPACE_MODEL_RUNTIME_STALLED';
+  await assert.rejects(desktop.run({case_id:'INT-05',run_id:'fixture',workspace:items[0].path},first,{
+    ...options,async exercise(){
+      first.turns.push({...turn,status:'running'});
+      throw Object.assign(Error('模型准备超时'),{code,blocked:true});
+    }
+  }),{code});
+  assert.equal(first.turns[0].status,'blocked');
+  assert.equal(first.draft_cleanup.status,'cleared');
+  assert.equal(first.workspace_recovery.status,'recovered',JSON.stringify(first.diagnostic_errors));
+  assert.equal(first.desktop_transition_guard,undefined);
+  const second={turns:[]};
+  await desktop.run({case_id:'FIL-01',run_id:'fixture',workspace:items[1].path},second,{
+    ...options,async exercise(ctx){
+      const ready=Error('next draft ready');
+      await assert.rejects(exerciseDesktopJob({...ctx,onCheckpoint(stage){
+        assert.equal(stage,'workspace-ready');
+        throw ready;
+      }}),error=>error===ready);
+    }
+  });
+  assert.equal(second.renderer_workspace.ready,true);
+  assert.equal(dom.location.hash,'#/workspace/ws_next/session');
+  assert.deepEqual(actions,['back-to-edit','a','Delete','stop-loads','reload','open-next']);
+});
 
 test('one stale target does not mask a qualified window or suppress multiple-window detection',async t=>{
   const origin='http://127.0.0.1:39427';
