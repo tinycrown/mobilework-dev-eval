@@ -62,7 +62,7 @@ try {
     console.log('  --perf-cooldown <秒列表> 批次结束后资源回落观测时间点，如 30,60（不计入业务耗时）。');
     console.log('  --clean-workspaces 启动前清理当前输出目录下已核验的历史测试登记。交互终端默认询问。');
     console.log('  --keep-workspaces 同时禁用启动清理和周期清理。');
-    console.log('  --clean-workspace-every <整数> 每完成 N 个桌面用例，在下道桌面题启动前清理本批已结算登记，默认 10，0 仅关闭周期清理。');
+    console.log('  --clean-workspace-every <整数> 每完成 N 个桌面用例，在下道桌面题启动前清理本批已结算登记，默认 2，0 仅关闭周期清理。');
   } else if (values.list) {
     listContracts();
   } else {

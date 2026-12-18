@@ -243,8 +243,17 @@ async function batch(t,{n=11,config={},stop=false,changeIdentity=false,failRemov
   return {r,started,before,attempts,report,history:disk.workspaceCleanupHistory??[]};
 }
 
+test('campaign defaults periodic cleanup to every 2 completed desktop jobs',async t=>{
+  const result=await batch(t,{n:5});
+  assert.equal(result.started,5);
+  assert.deepEqual(result.before[2],['mine']);
+  assert.deepEqual(result.before[4],['mine']);
+  assert.deepEqual(result.history.map(x=>[x.completedDesktopCount,x.removed]),[[2,2],[4,2]]);
+  assert.equal(result.r.rows.every(x=>x.status==='completed'),true);
+});
+
 test('campaign records cleanups before desktop jobs 11 and 21, never dropping a personal QA name',async t=>{
-  const result=await batch(t,{n:21});
+  const result=await batch(t,{n:21,config:{cleanWorkspaceEvery:10}});
   assert.equal(result.started,21);
   assert.deepEqual(result.before[10],['mine']);
   assert.deepEqual(result.before[20],['mine']);
@@ -254,7 +263,7 @@ test('campaign records cleanups before desktop jobs 11 and 21, never dropping a 
 });
 
 test('reaching maxFlowErrors on job 10 cancels job 11 with no cleanup',async t=>{
-  const result=await batch(t,{stop:true});
+  const result=await batch(t,{stop:true,config:{cleanWorkspaceEvery:10}});
   assert.equal(result.started,10);
   assert.equal(result.r.state.status,'stopped');
   assert.equal(result.r.rows[10].status,'cancelled');

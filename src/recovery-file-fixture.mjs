@@ -100,6 +100,10 @@ async function upload(file) {
 async function attachmentRetry() {
   const { buildAttachmentParts, AttachmentUploadError, createAttachmentUploadReuse, extractAttachmentFilePaths } =
     await load('apps/app/src/react-app/domains/session/sync/prompt-attachment-parts.ts');
+  if (typeof createAttachmentUploadReuse !== 'function') {
+    report.blocked = true;
+    throw Error('当前被测客户端分支未导出 createAttachmentUploadReuse，附件上传复用能力尚未合入');
+  }
   const files = [new File(['keep ' + runId], 'a.txt', { type: 'text/plain' }),
     new File(['large ' + runId + ' '.repeat(64)], 'b.txt', { type: 'text/plain' })];
   const attachments = files.map(file => ({ id: file.name, kind: 'file', name: file.name, file, mimeType: file.type }));
@@ -256,8 +260,9 @@ try {
     report.cleanupError = error.message ?? String(error);
   }
   report.finishedAt = new Date().toISOString();
-  report.status = report.error || report.cleanupError ? 'error' :
-    Object.values(report.checks).every(check => check.passed) ? 'passed' : 'failed';
+  report.status = report.blocked ? 'blocked' :
+    report.error || report.cleanupError ? 'error' :
+      Object.values(report.checks).every(check => check.passed) ? 'passed' : 'failed';
   await writeFile(join(evidenceRoot, 'file-recovery.json'), JSON.stringify(report, null, 2) + '\n', { flag: 'wx' });
   process.exitCode = report.status === 'passed' ? 0 : 1;
 }

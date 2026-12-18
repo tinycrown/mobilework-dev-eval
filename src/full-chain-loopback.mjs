@@ -200,8 +200,9 @@ async function terminal(messageId) {
 
 try {
   await requireCheck(0, async () => {
-    const [{ engineProfile, connect }, { createMobileCoderClient }, { Identifier }] = await Promise.all([
-      load('evals/unified/engine-connection.mjs'),
+    const { createEngineConnection } = await import('./engine-connection.mjs');
+    const { engineProfile, connect } = createEngineConnection(checkout);
+    const [{ createMobileCoderClient }, { Identifier }] = await Promise.all([
       load('vendor/mobile-coder-runtime/node_modules/@mobile-coder/sdk/dist/v2/client.js'),
       load('vendor/mobile-coder-runtime/node_modules/@mobile-coder/engine/src/id/id.ts'),
     ]);

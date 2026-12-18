@@ -1,12 +1,12 @@
 // Windows diagnostic. Local empty sessions only. No prompts, model calls or product patches.
 import fs from 'node:fs';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {createEngineConnection} from '../src/engine-connection.mjs';
 import {resolveBun} from '../src/runtime-tools.mjs';
 const [client,dest]=process.argv.slice(2);
 if(process.platform!=='win32')throw Error('Windows path semantics required');
 const clientRoot=fs.realpathSync(client),out=path.resolve(dest);
-const {connect,engineProfile}=await import(pathToFileURL(path.join(clientRoot,'evals/unified/engine-connection.mjs')));
+const {connect,engineProfile}=createEngineConnection(clientRoot);
 fs.mkdirSync(out);
 const dir=path.join(out,'workspaces');
 fs.mkdirSync(dir);

@@ -9,6 +9,7 @@ import { cleanText, saveJson } from './storage.mjs';
 import { verifyAutoCompaction, fixtureStream } from './special-compaction-threshold.mjs';
 import { resolveModelProxy } from './special-model.mjs';
 import { resolveBun } from './runtime-tools.mjs';
+import { createEngineConnection } from './engine-connection.mjs';
 
 const self=fileURLToPath(import.meta.url);
 const sha=value=>createHash('sha256').update(value).digest('hex');
@@ -204,7 +205,7 @@ export async function runSpecialMemory(job,row,{config,signal,save,product}) {
   try {
     signal.throwIfAborted();
     const item=await load(path.join(job.folder,'case.json'));
-    engine=await moduleAt(config.clientRoot,'evals/unified/engine-connection.mjs');
+    engine=createEngineConnection(config.clientRoot);
     const proxy=await resolveModelProxy(config,signal,product);
     state.modelKind='live-desktop-proxy';state.model={provider:proxy.providerID,id:proxy.modelID};
     await persist();observer=await modelObserver(proxy,state,signal,snapshot);

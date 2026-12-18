@@ -126,7 +126,7 @@ async function run(){
            runtime.cdpUrl!==profile.cdpUrl||!profile.commit||profile.commit!==run.product.commit)throw Error('QA 窗口与当前客户端工作树或端口不一致');
         if((await readdir(sendDir)).some(x=>/^(n\d+-r\d+|engine\.json|evidence\.json|history|target-\d+)$/.test(x)))
           throw Error('QA 目录已跑过，拒绝覆盖或重发。可按复跑文档核对原轮。');
-        await access(path.join(client,'evals/unified/engine-connection.mjs'));
+        await access(path.join(client,'vendor/mobile-coder-runtime/serve.ts'));
         await access(path.join(sendDir,'server-timing.ndjson'));
         release=await lockClient(profile.cdpUrl);
         link('QA 原始记录',path.join(sendDir,'instance.json'));

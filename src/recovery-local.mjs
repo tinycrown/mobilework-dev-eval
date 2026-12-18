@@ -110,8 +110,9 @@ export function scoreSseProcess(processResult, label, expectedFiles) {
 export function scoreSseNamedCases(processResult, scenarios) {
   const output = processResult.stdout + "\n" + processResult.stderr;
   const lines = output.split(/\r?\n/).filter(line => /^\((pass|fail)\)\s/.test(line));
-  return scenarios.map(([label, title]) => {
-    const matches = lines.filter(line => line.includes(title));
+  return scenarios.map(([label, titleOrAliases]) => {
+    const titles = Array.isArray(titleOrAliases) ? titleOrAliases : [titleOrAliases];
+    const matches = lines.filter(line => titles.some(title => line.includes(title)));
     if (matches.length !== 1) {
       return { label, status: 'unverified', detail: '未采到唯一的具名 Bun 测试结果' };
     }
@@ -173,8 +174,14 @@ async function runSse(config, job, out, signal, special) {
       workspace: 'apps/app', options: ['--isolate', '--conditions=development'],
       files: ['scripts/session-sync-http-reconnect.test.ts', 'scripts/session-sync-orchestration.test.ts'],
       scenarios: [
-        ['正常 EOF 后重连并从快照补齐正文和审批', 'eof 后快照补齐正文及丢失审批，批准事件可继续处理'],
-        ['TCP reset 后重连并从快照补齐正文和审批', 'socket-reset 后快照补齐正文及丢失审批，批准事件可继续处理'],
+        ['正常 EOF 后重连并从快照补齐正文和审批', [
+          'eof 后恢复服务端的最后一步 completed，补齐正文及审批',
+          'eof 后快照补齐正文及丢失审批，批准事件可继续处理',
+        ]],
+        ['TCP reset 后重连并从快照补齐正文和审批', [
+          'socket-reset 后恢复服务端的最后一步 completed，补齐正文及审批',
+          'socket-reset 后快照补齐正文及丢失审批，批准事件可继续处理',
+        ]],
         ['断流遗漏完成帧和 idle 时对账补齐终态，且只结算一次', '断流窗口同时丢掉完成帧与 idle：对账读到 idle + 终局 → run 自动结算（只结算一次）'],
         ['对账先提交旧合帧，迟到帧不重复追加', '断流重连先提交旧合帧，再由快照补齐；迟到帧不会重复追加'],
       ],

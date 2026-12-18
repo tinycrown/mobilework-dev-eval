@@ -84,7 +84,11 @@ export async function runRecoveryFile(job, row, context) {
   }
   await save();
   signal.throwIfAborted();
-  if (report.error || report.cleanupError) throw Error('文件恢复驱动未完成：' + (report.error ?? report.cleanupError));
+  if (report.error || report.cleanupError) {
+    throw Object.assign(Error('文件恢复驱动未完成：' + (report.error ?? report.cleanupError)), {
+      blocked: Boolean(report.blocked),
+    });
+  }
   // A nonzero fixture exit with a failed check is a valid business verdict.
   if (executionError && !special.checks.some(check => check.status === 'failed')) throw executionError;
 }

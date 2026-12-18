@@ -75,3 +75,35 @@ test('named SSE receipts detect omitted and duplicate scenarios even when the ag
   output.stderr = '(pass) eof 后快照补齐正文 [1ms]\n(pass) eof 后快照补齐正文 [2ms]\n(fail) socket-reset 后快照补齐正文 [2ms]\n(pass) group > 断流窗口同时丢掉完成帧 [1ms]';
   assert.deepEqual(scoreSseNamedCases(output, cases).map(row => row.status), ['unverified', 'failed', 'passed']);
 });
+
+test('named SSE receipts support alias titles for both release and legacy reconnect suites', () => {
+  const cases = [
+    ['EOF', [
+      'eof 后恢复服务端的最后一步 completed，补齐正文及审批',
+      'eof 后快照补齐正文及丢失审批，批准事件可继续处理',
+    ]],
+    ['TCP reset', [
+      'socket-reset 后恢复服务端的最后一步 completed，补齐正文及审批',
+      'socket-reset 后快照补齐正文及丢失审批，批准事件可继续处理',
+    ]],
+  ];
+  const releaseOutput = {
+    exitCode: 0,
+    stdout: '',
+    stderr: [
+      '(pass) eof 后恢复服务端的最后一步 completed，补齐正文及审批 [10ms]',
+      '(pass) socket-reset 后恢复服务端的最后一步 completed，补齐正文及审批 [12ms]',
+      '(pass) eof 后恢复服务端的最后一步 pending，补齐正文及审批 [8ms]',
+    ].join('\n'),
+  };
+  assert.deepEqual(scoreSseNamedCases(releaseOutput, cases).map(row => row.status), ['passed', 'passed']);
+  const legacyOutput = {
+    exitCode: 0,
+    stdout: '',
+    stderr: [
+      '(pass) eof 后快照补齐正文及丢失审批，批准事件可继续处理 [10ms]',
+      '(fail) socket-reset 后快照补齐正文及丢失审批，批准事件可继续处理 [12ms]',
+    ].join('\n'),
+  };
+  assert.deepEqual(scoreSseNamedCases(legacyOutput, cases).map(row => row.status), ['passed', 'failed']);
+});

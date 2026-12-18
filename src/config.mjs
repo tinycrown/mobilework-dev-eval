@@ -8,7 +8,7 @@ export async function loadConfig(file = path.join(projectRoot, 'config.json'), o
   const configFile = path.resolve(file);
   const root = path.dirname(configFile);
   const json = JSON.parse((await readFile(configFile, 'utf8')).replace(/^\uFEFF/, ''));
-  const config = { questionMode:'first', questionTimeoutSeconds:60, perf:false, perfIntervalMs:5000, perfCooldownSeconds:[], cleanWorkspaceEvery:10, ...json, ...overrides };
+  const config = { questionMode:'first', questionTimeoutSeconds:60, perf:false, perfIntervalMs:5000, perfCooldownSeconds:[], cleanWorkspaceEvery:2, ...json, ...overrides };
   if (!['first','manual'].includes(config.questionMode)) throw Error('questionMode 仅支持 first 或 manual');
   if (!Number.isSafeInteger(config.questionTimeoutSeconds) || config.questionTimeoutSeconds<1 ||
       config.questionTimeoutSeconds*1000>2147483647) throw Error('questionTimeoutSeconds 应为有效的正整数秒数');

@@ -414,7 +414,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
       await persistReport();
       if(mode==='run') {
         const trackFailure=trackDesktopFailures();
-        const periodicCleanupInterval = config.cleanWorkspaces === false ? 0 : (config.cleanWorkspaceEvery ?? 10);
+        const periodicCleanupInterval = config.cleanWorkspaces === false ? 0 : (config.cleanWorkspaceEvery ?? 2);
         const desktopRows = [];
         let lastCleanupCount = 0;
         async function cleanupBeforeNextDesktop() {
