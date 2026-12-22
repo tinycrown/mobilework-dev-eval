@@ -20,7 +20,7 @@ const shellProbe = `({bridge:typeof window.__MOBILEWORK_ELECTRON__?.invokeDeskto
   compiled:!!document.querySelector('script[type="module"][src*="/assets/"]'),origin:location.origin})`;
 const rendererBundle = probe => probe?.vite ? 'vite-dev' : probe?.compiled ? 'compiled' : 'unknown';
 const healthProbe = `(()=>{
-  const route = window.__openwork?.slice?.('route');
+  const route = (window.__mobilework ?? window.__openwork)?.slice?.('route');
   const workspaceService = route ? (route.connected === true && route.tokenPresent === true ? 'ready' : 'waiting') : 'unobserved';
   return {state:document.readyState,login:location.hash.startsWith('#/login'),
     editor:!!document.querySelector('[contenteditable=true][data-lexical-editor=true]'),

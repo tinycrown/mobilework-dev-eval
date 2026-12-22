@@ -3,7 +3,7 @@ import { summarizeSocketOccupancy } from './socket-lifecycle.mjs';
 // Serialized by CDP. Keep this observer self-contained and never return an endpoint
 // (the registry also contains credentials). Other origin labels are snapshot-local.
 export function readRegistry(observedOrigin) {
-  const route = window.__openwork?.slice('route');
+  const route = (window.__mobilework ?? window.__openwork)?.slice('route');
   const byOrigin = Number.isInteger(this.maxUnselectedWorkspaceSyncs);
   if (byOrigin === Number.isInteger(this.maxIdleRetainedWorkspaceSyncs))
     throw Error('Unknown or ambiguous workspace sync budget');

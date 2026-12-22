@@ -17,10 +17,22 @@ process.chdir(folder);
 process.env.MOBILEWORK_DATA_DIR = data;
 process.env.MOBILEWORK_TOKEN_STORE = path.join(data, "tokens.json");
 const load = (file) => import(pathToFileURL(path.join(root, file)).href);
-const [{ startEmbeddedServer }, { createOpenworkServerClient }] = await Promise.all([
+const loadServerClient = async () => {
+  try {
+    return await load("apps/app/src/app/lib/mobilework-server.ts");
+  } catch (error) {
+    if (!["ENOENT", "ERR_MODULE_NOT_FOUND"].includes(error?.code) && !/Cannot find module/i.test(String(error?.message))) {
+      throw error;
+    }
+    return load("apps/app/src/app/lib/openwork-server.ts");
+  }
+};
+const [{ startEmbeddedServer }, serverClientModule] = await Promise.all([
   load("apps/server/src/embedded.ts"),
-  load("apps/app/src/app/lib/openwork-server.ts"),
+  loadServerClient(),
 ]);
+const createServerClient = serverClientModule.createMobileworkServerClient ?? serverClientModule.createOpenworkServerClient;
+assert.equal(typeof createServerClient, "function", "missing createMobileworkServerClient/createOpenworkServerClient export");
 
 const workspaceId = "ws_recovery_fixture";
 const sessionId = "ses_recovery_fixture";
@@ -62,7 +74,7 @@ const boot = () => startEmbeddedServer({
   host: "127.0.0.1", port: 0, configPath, workspaces: [], manageOpencode: false, readOnly: true,
   token, hostToken: randomUUID(), requireRegistryEpoch: true, logRequests: false,
 });
-const client = (registryEpoch) => createOpenworkServerClient({ baseUrl: transport.url, token, registryEpoch });
+const client = (registryEpoch) => createServerClient({ baseUrl: transport.url, token, registryEpoch });
 const evidence = { scope: "real embedded HTTP service and renderer HTTP adapters; isolated upstream snapshot fixture", steps, upstreamRequests, phase: "initial-service" };
 try {
   transport = await boot();

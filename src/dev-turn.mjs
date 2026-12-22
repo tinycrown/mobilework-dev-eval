@@ -255,7 +255,7 @@ async function openWorkspaceDraft(client, workspaceId, route, signal, network) {
   if(!listed){
     assert(await evaluateReadOnly(client,safeInCurrentRoute,{signal}),"当前桌面有草稿或任务正在运行，不能刷新工作区列表");
     // Refresh the workspace list without destroying the current document or its SSE.
-    await inRoute(client,before,()=>{window.dispatchEvent(new Event('mobilework-server-settings-changed'));window.dispatchEvent(new Event('openwork-server-settings-changed'));});
+    await inRoute(client,before,id=>{window.dispatchEvent(new CustomEvent('mobilework:settings:workspace-registry-changed',{detail:{workspaceId:id,source:'eval-harness'}}));window.dispatchEvent(new Event('mobilework-server-settings-changed'));window.dispatchEvent(new Event('openwork-server-settings-changed'));},workspaceId);
     await expandList();
   }
   const workspaceAction=(id,click)=>{
@@ -286,7 +286,7 @@ async function openWorkspaceDraft(client, workspaceId, route, signal, network) {
 
 export function rendererWorkspaceState(workspaceId, workspacePath, origin, route, ignoreCase, sessionId){
   const sameRoute=location.hash.split('?')[0]===route;
-  const state=window.__openwork?.slice?.('route');
+  const state=(window.__mobilework ?? window.__openwork)?.slice?.('route');
   if(!state)return {source:'network',sameRoute};
   const entry=state.workspaces?.find(item=>item.id===workspaceId);
   const normalize=value=>{
@@ -377,8 +377,11 @@ export async function waitForRendererWorkspace({client,signal,row,ws,network,wor
         if(!refreshWorkspace || !pending){
           await inRoute(client,route,(id,scoped)=>{
             if(scoped){
+              window.dispatchEvent(new CustomEvent('mobilework:settings:workspace-registry-changed',{detail:{workspaceId:id,source:'eval-harness'}}));
               window.dispatchEvent(new CustomEvent('mobilework:workspace-sessions-changed',{detail:{workspaceId:id}}));
             }else{
+              window.dispatchEvent(new CustomEvent('mobilework:settings:connection-scope-changed',{detail:{source:'eval-harness'}}));
+              window.dispatchEvent(new CustomEvent('mobilework:settings:workspace-registry-changed',{detail:{workspaceId:id,source:'eval-harness'}}));
               window.dispatchEvent(new Event('mobilework-server-settings-changed'));
               window.dispatchEvent(new Event('openwork-server-settings-changed'));
             }
