@@ -12,7 +12,8 @@ node src/main.mjs --config config.coverage-100.json --case FIL-01 --case FIL-02 
 
 - 查看 `run.json` 的 `workspaceCleanupHistory[].receipts` 与 `sse`。前者记录 DELETE 时刻和列表复核，后者记录删除前、复核后、观测结束时已收到 200 的工作区流数量，以及复核后新建的流。仅覆盖本批 CDP 开始之后观测到的流，无法反推启动前已有连接总数。
 - `--cleanup-netlog` 只在绑定的 electron-dev 或 mw-eval-ladder-* 测试目录开启，支持编译前端与 Vite。它使用一个 Chromium Tracing 会话和 128 MiB 缓冲，适合短批，不能与其他 Tracing 会话并用。只保存本地工作区事件流的连接绑定摘要 `cleanup-sockets.json`，不保存原始 NetLog。禁用、串接失败、丢帧或匹配不唯一时不得推断已归还。
-- `released` 要求观察到原请求结束和原绑定的 SOCKET_IN_USE 结束，连接可继续复用。`held-at-stop` 表示采集截止时仍观测到原绑定。核对 `observedMs` 与 `releaseFromDeleteMs`，并检查是否发生过页面恢复、重载或身份切换。时间先后不能单独证明释放由删除触发。此项不改变用例评分。
+- 所有已观测的流均要有请求结束和原绑定的 SOCKET_IN_USE 结束证据，才能判定连接已归还。全部在 DELETE 之前归还的记为 `released-before-cleanup`，用 `releaseBeforeDeleteMs` 表示提前量。至少有一条在 DELETE 时或之后归还的记为 `released`，以 `releaseFromDeleteMs` 表示耗时。清理前已结束的流保存在 `previousStreams`，跨清理或重新打开的流保存在 `streams`。
+- `held-at-stop` 表示采集截止时仍观测到占用。`unknown` 表示证据不足。审查时核对 `observedMs`、重开记录以及页面恢复、重载或身份切换时刻。时间先后不能单独证明释放由删除触发。此项不改变用例评分。
 
 ## Vite 会话引用定位（单独运行）
 
@@ -42,6 +43,8 @@ node scripts/analyze-workspace-sse.mjs runs/mw12-observe ws_387b6d9da985
 
 - `reference-events.ndjson` 记录非暂停日志断点命中的事件、毫秒时间和调用文件。track 的 value 为操作前的引用数，notification-delay 与 retain 的 value 为毫秒。行号对应运行时 Vite 转换代码。仅出现通知定时器不足以证明引用归属，还要匹配相同工作区、相同会话的调用栈、增减记录与快照余额。
 - `workspace-refs.ndjson` 约每 500 ms 读取已加载的同步注册表，包含工作区引用、跟踪计数、空闲定时器、审批和追问状态及当前回收资格。计时器存活与网络连接占用须分别核对。
+- `budget.policy` 区分旧版空闲保留上限（`idle-retained`）与新版同源软预算（`per-origin-soft`）。`budget.groups` 按服务来源分别统计候选、受保护项和挂起项。运行中或正在恢复的会话可使连接数超过软预算。服务来源使用当前快照内的代号。
+- 对照 `evict-check`、`budget-suspend`、`transport-start` 与 `recovering`、`transportSuspendedForBudget`、`transportDisposed`。传输挂起时业务引用可以继续存活。确认具体连接占槽或归还仍需 NetLog 证据。
 - `network-timeline.ndjson` 保存脱敏 CDP 请求时序。`socket-phases.ndjson` 是连续 NetLog 导出的结构化事件，保留同源请求、连接池等待、绑定和归还，不保存完整 URL、请求头、正文或原始 NetLog。
 - `analysis-<工作区>.json` 按目标 SSE 收到 HTTP/1.1 200 至下一同源响应头给出时间窗，按间隔降序排列。核对 first 和 last 的采样时间、连接 ID、绑定区间及 registry.reason。只有观察到 SOCKET_IN_USE 结束的绑定才算 confirmed。modelReadiness 区分未取得连接即取消与成功取得连接的请求，sendToEndMs 含网络传输。
 - `capture.json` 中的 trace.loss、errors、invalidated、timeline.dropped 等标记缺测。采集开始前就存在的连接可能缺少绑定，结束时仍在用的连接可能缺少归还。对照组需同时查看同步注册表。无法归属时保留未知。

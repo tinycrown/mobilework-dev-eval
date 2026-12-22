@@ -238,15 +238,16 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
   const observations=cleanups.flatMap(entry=>(entry.sse??[]).map(item=>({entry,item})));
   if (observations.length) {
     lines.push('', '### 周期清理后的工作区事件流', '',
-      '只统计本批已确认移除登记、返回 HTTP 200 的工作区 GET 事件流。数量来自 CDP，连接归还以 NetLog 的 SOCKET_IN_USE 结束事件为准。未观测到流或采集不完整时保留未知。', '',
-      '| 完成题数 | 工作区 | 清理前 → 核验后 → 观测结束 | 核验后新建 | 连接 ID | 连接占用 | 从清理请求开始到归还 ms | 后续观测 |',
+      '只统计本批已确认移除登记、返回 HTTP 200 的工作区 GET 事件流。数量来自 CDP，连接归还以 NetLog 的 SOCKET_IN_USE 结束事件为准。清理前已归还的连接不计入清理收益。未观测到流或采集不完整时保留未知。', '',
+      '| 完成题数 | 工作区 | 清理前 → 核验后 → 观测结束 | 核验后新建 | 连接 ID | 连接占用 | 相对清理请求的归还时间（ms） | 后续观测 |',
       '|---:|---|---|---:|---|---|---:|---:|');
     for (const {entry,item} of observations) {
       const counts=[item.before,item.after,item.atStop].map(n=>n??'—').join(' → ');
-      const slots={released:'已归还','held-at-stop':'观测结束仍占用',unknown:'未知'};
+      const slots={released:'清理后已归还','released-before-cleanup':'清理前已归还','held-at-stop':'观测结束仍占用',unknown:'未知'};
+      const streams=[...(item.previousStreams??[]),...item.streams];
       lines.push('| '+[entry.completedDesktopCount,item.workspaceId,counts,item.reopened,
-        item.streams.map(r=>r.connectionId??'—').join('、')||'—',slots[item.state],
-        item.streams.map(r=>r.slot==='released'?r.releaseFromDeleteMs:'—').join('、')||'—',
+        streams.map(r=>r.connectionId??'—').join('、')||'—',slots[item.state],
+        streams.map(r=>r.slot!=='released'?'—':r.releaseBeforeDeleteMs!=null?'提前 '+r.releaseBeforeDeleteMs:'之后 '+r.releaseFromDeleteMs).join('、')||'—',
         (item.observedMs/1000).toFixed(1)+' 秒'].join(' | ')+' |');
     }
     lines.push('');

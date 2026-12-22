@@ -57,11 +57,12 @@ export function firstSendCapture({socketUrl,targetInfo,product,row,connect=conne
       const read=collect;
       collect=null;
       try{
-        const {events,hash}=await read();
+        const {events,hash,snapshotStatus}=await read();
         const origin=await evaluate(socket,'performance.timeOrigin',{timeoutMs});
         if(origin!==probe.clock.timeOrigin||!Array.isArray(events))throw Error('document-changed');
         probe.events=events.slice(0,120);
         probe.bundleHash=hash;
+        if(snapshotStatus)probe.snapshotStatus=events.length>120?'truncated':snapshotStatus;
         probe.status=events.length>120?'truncated':'captured';
       }catch{probe.status='interrupted'}
       finally{detach()}

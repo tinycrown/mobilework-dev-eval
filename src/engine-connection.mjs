@@ -3,6 +3,7 @@ import { randomBytes, createHash } from 'node:crypto';
 import { probeProxyHealth } from './proxy-health.mjs';
 import { mkdir, readFile, stat, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
 export function failure(status, message) {
@@ -50,6 +51,38 @@ export function createEngineConnection(clientRoot) {
     return { version, archive_sha256: actual };
   }
 
+  // A same-version rebuild can leave the previous pnpm installation in place.
+  // Use the selected checkout's read-only check. Never install or reset from a test.
+  async function localRelease() {
+    const release = await targetRelease();
+    const setup = '请在目标客户端根目录执行 node vendor/mobile-coder-runtime/setup.mjs';
+    const installed = await readFile(path.join(runtimeDir, 'node_modules/@mobile-coder/engine/package.json'), 'utf8')
+      .then(JSON.parse).catch(() => null);
+    if (installed?.name !== '@mobile-coder/engine' || installed.version !== release.version) {
+      throw failure('blocked', '本地 Coder 引擎未安装或版本不匹配。' + setup);
+    }
+    const helper = path.join(runtimeDir, 'install-dependencies.mjs');
+    let installation = 'version-only';
+    try {
+      // Only a missing helper or missing export is a legacy checkout. Import or
+      // validation errors in a supported checkout must not disable the check.
+      const present = await stat(helper).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (present) {
+        const installer = await import(pathToFileURL(helper).href);
+        if ('hasStaleDependencies' in installer) {
+          const stale = await installer.hasStaleDependencies({ cwd: runtimeDir });
+          if (stale !== false) throw Error(stale === true ? '安装摘要缺失或与当前仓库不一致' : '未返回有效的检查结果');
+          installation = 'inputs-verified';
+        }
+      }
+    } catch (error) {
+      throw failure('blocked', '无法确认本地 Coder 引擎依赖。' + redact(error.message).slice(0, 300) + '。' + setup);
+    }
+    return { ...release, installation };
+  }
+
   async function engineProfile(env) {
     let model;
     if (env.MW_EVAL_ENGINE_PROVIDER || env.MW_EVAL_ENGINE_MODEL) {
@@ -58,13 +91,12 @@ export function createEngineConnection(clientRoot) {
       }
       model = { providerID: env.MW_EVAL_ENGINE_PROVIDER, modelID: env.MW_EVAL_ENGINE_MODEL };
     }
-    const release = await targetRelease();
     if (env.MW_EVAL_ENGINE_BINARY) {
       throw failure('blocked', 'Use the public checkout vendor/mobile-coder-runtime/serve.ts only; remove MW_EVAL_ENGINE_BINARY');
     }
     if (env.MW_EVAL_ENGINE_URL) {
       return {
-        release,
+        release: { ...await targetRelease(), installation: 'external' },
         base: localBase(env.MW_EVAL_ENGINE_URL),
         password: env.MW_EVAL_ENGINE_PASSWORD,
         username: env.MW_EVAL_ENGINE_USERNAME || 'opencode',
@@ -73,11 +105,7 @@ export function createEngineConnection(clientRoot) {
       };
     }
     const bun = env.MW_EVAL_BUN || 'bun';
-    const installed = await readFile(path.join(runtimeDir, 'node_modules/@mobile-coder/engine/package.json'), 'utf8')
-      .then(JSON.parse).catch(() => null);
-    if (installed?.name !== '@mobile-coder/engine' || installed.version !== release.version) {
-      throw failure('blocked', 'Install the target SDK with node vendor/mobile-coder-runtime/setup.mjs');
-    }
+    const release = await localRelease();
     if (env.MW_EVAL_ENGINE_CONFIG) {
       const configFile = path.resolve(env.MW_EVAL_ENGINE_CONFIG);
       if (!(await stat(configFile).catch(() => null))?.isFile()) {
@@ -122,6 +150,11 @@ export function createEngineConnection(clientRoot) {
     }
     try {
       if (!base) {
+        // A profile can survive a proxy wait or be reused across several runs.
+        const current = await localRelease();
+        if (current.archive_sha256 !== profile.release.archive_sha256 || current.installation !== profile.release.installation) {
+          throw failure('blocked', 'Coder 引擎在预检后发生变化，请重新创建测试配置');
+        }
         const runtime = path.join(evidence, 'runtime');
         const dirs = Object.fromEntries(['home', 'config', 'data', 'cache', 'state'].map(k => [k, path.join(runtime, k)]));
         await Promise.all(Object.values(dirs).map(d => mkdir(d, { recursive: true })));
@@ -229,6 +262,7 @@ export function createEngineConnection(clientRoot) {
           engineEntry: installedEntry,
           runtimeVersion: identity.runtimeVersion,
           version: identity.version,
+          installation: profile.release.installation,
           archive_sha256: profile.release.archive_sha256,
         },
       };

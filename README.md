@@ -40,13 +40,23 @@ npm.cmd run steps -- --input examples/steps/5164.md --case 5164 --include-manual
 
 Linux 启动入口默认选择 prod，先核对本机沙箱服务与端口。安装提示、目录结构和桌面批次恢复规则见 [Linux 自测说明](docs/linux-start.md)。
 
+### 客户端与 Coder 版本
+
+仓库内的 `config.json`、`config.joint-22.json` 和 `config.coverage-100.json` 默认指向 `../../MobileWork/pubilc/client_pubilc/release/client`。可用 `--client-root` 覆盖。启动、探活和跑批时应选择同一目录。已解压的 Linux 包可以继续使用包内的 `clientRoot`。
+
+独立启动本地 Coder 前，脚本核对引擎归档和已安装的版本。提供 `hasStaleDependencies` 的客户端还会按自身规则检查安装摘要，防止同版本重新打包后误用旧依赖。检查不通过时用例受阻，脚本不会自行删除或重装。关闭目标客户端后，在该客户端根目录执行 `node vendor/mobile-coder-runtime/setup.mjs` 再复测。
+
+隔离引擎回执中的 `installation` 取值有 `inputs-verified`（安装输入一致）、`version-only`（旧客户端无摘要接口）和 `external`（复用运行中的引擎）。`archive_sha256` 标识目标归档，单凭该值无法证明运行中进程加载了这份归档。
+
+桌面驱动兼容独立附件标签和新版 Lexical 内嵌附件。新版只在本轮附件 ID、文件对象和编辑器结构都匹配后提取正文，保留空行与尾换行。遇到同名替换、陌生节点或已有草稿时保留现场。要在本机验证真实编辑器，可将 `MOBILEWORK_EVAL_TEST_ELECTRON` 设为 Electron 可执行文件路径，再运行 `node --test test/composer-attachments.test.mjs`。该测试使用隔离窗口和本地模拟发送按钮。
+
 ### 依赖清单
 - **Node.js `>= 22.15.0`**（客户端推荐 **Node 24 LTS**）。
 - **pnpm `11.4.0`**（客户端强制使用 pnpm）。
 - **Bun `>= 1.3.14`**（客户端内嵌引擎与服务端运行依赖；Linux 下低于 1.3.14 存在 `fs.watch` 缺陷；Windows 也可自动复用客户端 `sidecars/bun.exe`）。
 - **Python 3 + `openpyxl`**（供 `office_audit.py` 产物核验与 WorkBuddy 适配器使用；Windows 也可自动复用客户端 `sidecars/python/python.exe`）。
 - **系统网络探测工具**：Windows 自带 `netstat.exe`；macOS 自带 `lsof`/`ps`；Linux 需 `ss`（`iproute2`）或 `lsof`、`ps`（`procps`）。
-- **无需安装外部 `opencode` CLI**：`MW-V1.0.1` 使用内嵌 `vendor/mobile-coder-runtime`（`@mobile-coder/engine` + Bun），不依赖 PATH 中的外部 `opencode`。
+- **Coder 引擎**使用客户端内嵌的 `vendor/mobile-coder-runtime`（`@mobile-coder/engine` + Bun），无需安装外部 `opencode` CLI。
 
 ### 一键先查后装脚本
 所有三端脚本均**先检查基础工具/版本/目录是否已满足，满足即跳过**；加 `--check-only`（Windows 为 `-CheckOnly`）可仅做环境体检不执行安装：
@@ -159,6 +169,8 @@ $env:MOBILEWORK_ENV = 'prod'
 - INT-02 和 INT-03 在使用默认时限且已收到 204 的情况下，如果到期时本轮唯一的子任务在最近 60 秒内才开始运行，最多追加一次 60 秒。报告和用例文件记录 `approval_grace`。用户或数据集指定的时限始终优先。
 
 ## 性能复测
+
+编译版首发采集分别检查步骤 1～5 和首次快照。在 `result.json` 中查看 `first_send_probe.snapshotStatus`。只有 `observed` 表示步骤 4 内有完整且唯一的快照起止证据。快照位置不明确时仍保留能确认的步骤，缺失耗时不计为零。
 
 Windows x64 可按需在桌面用例加 `--worker-perf`（配置项 `workerPerf: true`），独立于常规 `--perf`。例如
 

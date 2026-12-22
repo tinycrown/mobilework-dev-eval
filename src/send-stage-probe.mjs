@@ -33,9 +33,28 @@ export function stagePositions(source){
     const re=new RegExp('[\\w$]+\\.onPhase\\(["\\x27]'+name+'["\\x27]\\)','g');
     add(locate(name,120,5,re),'step'+(i+1));
   }
-  const snapshots=locate('firstSend:!0,',0,360,/firstSend:!0,.{0,230}?\bfinally\{await [^{}]{1,65}?,[\w$]+\(\)\}/g);
-  add(snapshots,'snapshotBegin',s=>s.lastIndexOf('await ')+6);
-  add(snapshots,'snapshotEnd',s=>s.lastIndexOf(',')+1);
+  // The snapshot is optional, nested inside step 4. Older builds refreshed the
+  // route after awaiting the snapshot. New builds go straight to cancelling
+  // the previous backstop on success. Never use step 5 as a substitute end.
+  const snapshots=locate('firstSend:!0,',0,300,/firstSend:!0,.{0,230}?\bfinally\{await /g);
+  if(snapshots.length===1){
+    const index=snapshots[0].index+snapshots[0].text.length;
+    const tail=source.slice(index,index+200);
+    const call=/^[\w$]+\((?:[\w$]+\(\),[\w$]+|[\w$]*)\)/.exec(tail)?.[0];
+    if(call){
+      const after=tail.slice(call.length);
+      const backstop=/^\}([\w$]+)\.current\?\.cancel\(\)[,;]\1\.current=/.exec(after);
+      if(/^,[\w$]+\(\)\}/.test(after)||backstop){
+        // In qualifyIdentityResult(seedLatestSnapshot(), guard), start on the
+        // inner call so its synchronous work isn't lost to argument evaluation.
+        add([{index:call.includes('(),')?index+call.indexOf('(')+1:index}],'snapshotBegin');
+        add([{index:index+call.length+1}],'snapshotEnd');
+        // Depending on how V8 resolved the ref, the statement is breakable
+        // either at the ref itself or at "current" (before the optional call).
+        if(backstop)positions.at(-1).propertyOffset=backstop[1].length+1;
+      }
+    }
+  }
   const last='phase:"finalizing-session"';
   add(locate(last,190,10,/[\w$]+\([\w$]+=>[\w$]+&&\{\.\.\.[\w$]+,phase:"finalizing-session"\}/g),'step5');
   add(locate(last,0,220,/phase:"finalizing-session".{1,135}?,[\w$]+\(null\),/g),'clear',s=>s.lastIndexOf(',',s.length-2)+1);
@@ -71,6 +90,8 @@ export function intervals(events){
     result[a]=Number.isFinite(start)&&Number.isFinite(end)&&end>=start?
       {start,end,ms:+(end-start).toFixed(3)}:null;
   }
+  const snapshot=result.snapshotBegin;
+  if(snapshot&&(!result.step4||snapshot.start<result.step4.start||snapshot.end>result.step4.end))result.snapshotBegin=null;
   return result;
 }
 // The renderer timeOrigin is fixed at navigation. The machine wall clock can drift
@@ -109,29 +130,51 @@ export async function attachStages(client,scriptId,signal,revision,options={}){
   }
   const {hash,targets}=markers, key='__qa_'+randomUUID(),bound=[];
   const lookupMs=Number((performance.now()-start).toFixed(2));
-  const cancel=async()=>{
+  const cancel=async(from=0)=>{
+    const removed=bound.splice(from);
     if(options.dedicatedSocket)return; // CDP removes session-local breakpoints on detach.
-    for(const pos of bound)await client.send('Debugger.removeBreakpoint',{breakpointId:pos.breakpointId},{timeoutMs:2500}).catch(()=>{});
+    for(const pos of removed)await client.send('Debugger.removeBreakpoint',{breakpointId:pos.breakpointId},{timeoutMs:2500}).catch(()=>{});
+  };
+  const bind=async({phase,lineNumber,columnNumber,propertyOffset},tolerance)=>{
+    const location={scriptId,lineNumber,columnNumber};
+    const {locations}=await read('Debugger.getPossibleBreakpoints',{start:location,end:{...location,columnNumber:columnNumber+48}});
+    const accepts=p=>p.lineNumber===lineNumber&&p.columnNumber>=columnNumber&&
+      (p.columnNumber-columnNumber<=tolerance||p.columnNumber-columnNumber===propertyOffset);
+    const choice=locations.find(accepts);
+    if(!choice){
+      if(/^(models|balance|agent|preset)/.test(phase))return;
+      throw Error('No precise position for '+phase);
+    }
+    const condition='(globalThis['+JSON.stringify(key)+']?.mark('+JSON.stringify(phase)+'),false)';
+    const result=await read('Debugger.setBreakpoint',{location:{...location,columnNumber:choice.columnNumber},condition});
+    bound.push({phase,...result,offset:result.actualLocation.columnNumber-columnNumber});
+    if(!accepts(result.actualLocation))throw Error('Marker moved: '+phase);
   };
   try{
-    for(const {phase,lineNumber,columnNumber} of targets){
-      const location={scriptId,lineNumber,columnNumber};
-      const {locations}=await read('Debugger.getPossibleBreakpoints',{start:location,end:{...location,columnNumber:columnNumber+48}});
-      const choice=locations.find(p=>p.columnNumber>=columnNumber&&p.lineNumber===lineNumber);
-      if(!choice||choice.columnNumber-columnNumber>24){
-        if(/^(models|balance|agent|preset)/.test(phase))continue;
-        throw Error('No precise position for '+phase);
+    const snapshots=targets.filter(p=>p.phase.startsWith('snapshot'));
+    for(const target of targets)if(!target.phase.startsWith('snapshot'))await bind(target,24);
+    let snapshotFailure='markers-unavailable';
+    if(snapshots.length===2){
+      const checkpoint=bound.length;
+      try{
+        // A nearby breakpoint can be the optional cancel() call itself, which
+        // is skipped when no previous backstop exists. Require the exact pair.
+        for(const target of snapshots)await bind(target,0);
+        snapshotFailure=null;
+      }catch{
+        signal?.throwIfAborted();
+        await cancel(checkpoint);
+        snapshotFailure='breakpoints-unavailable';
       }
-      const condition='(globalThis['+JSON.stringify(key)+']?.mark('+JSON.stringify(phase)+'),false)';
-      const result=await read('Debugger.setBreakpoint',{location:{...location,columnNumber:choice.columnNumber},condition});
-      bound.push({phase,...result,offset:result.actualLocation.columnNumber-columnNumber});
-      if(result.actualLocation.lineNumber!==lineNumber||Math.abs(bound.at(-1).offset)>24)throw Error('Marker moved: '+phase);
     }
     if(!(await evaluate(client,'('+install.toString()+')('+JSON.stringify(key)+','+JSON.stringify(options.lifetimeMs??null)+')',{signal,timeoutMs:options.timeoutMs??5000})))throw Error('Overlay unavailable');
     return async()=>{
       try{
-        const events=await evaluate(client,'window['+JSON.stringify(key)+']()',{signal:AbortSignal.timeout(10000),timeoutMs:options.timeoutMs??9000});
-        return {hash,lookupMs,reused:reused||cached,locations:bound.map(({phase,actualLocation,offset})=>({phase,...actualLocation,offset})),events,intervals:intervals(events)};
+        const raw=await evaluate(client,'window['+JSON.stringify(key)+']()',{signal:AbortSignal.timeout(10000),timeoutMs:options.timeoutMs??9000});
+        const events=snapshotFailure?raw.filter(e=>e.kind!=='phase'||!e.phase?.startsWith('snapshot')):raw;
+        const durations=intervals(events);
+        const snapshotStatus=snapshotFailure??(durations.snapshotBegin?'observed':'missing-or-ambiguous-events');
+        return {hash,lookupMs,reused:reused||cached,locations:bound.map(({phase,actualLocation,offset})=>({phase,...actualLocation,offset})),events,intervals:durations,snapshotStatus};
       }finally{await cancel()}
     };
   }catch(e){await cancel();throw e}

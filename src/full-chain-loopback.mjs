@@ -202,10 +202,6 @@ try {
   await requireCheck(0, async () => {
     const { createEngineConnection } = await import('./engine-connection.mjs');
     const { engineProfile, connect } = createEngineConnection(checkout);
-    const [{ createMobileCoderClient }, { Identifier }] = await Promise.all([
-      load('vendor/mobile-coder-runtime/node_modules/@mobile-coder/sdk/dist/v2/client.js'),
-      load('vendor/mobile-coder-runtime/node_modules/@mobile-coder/engine/src/id/id.ts'),
-    ]);
     provider = Bun.serve({
       hostname: '127.0.0.1', port: 0,
       async fetch(request) {
@@ -247,6 +243,10 @@ try {
       }
     }
     const profile = await engineProfile({ MW_EVAL_BUN: process.execPath, MW_EVAL_ENGINE_CONFIG: configFile });
+    const [{ createMobileCoderClient }, { Identifier }] = await Promise.all([
+      load('vendor/mobile-coder-runtime/node_modules/@mobile-coder/sdk/dist/v2/client.js'),
+      load('vendor/mobile-coder-runtime/node_modules/@mobile-coder/engine/src/id/id.ts'),
+    ]);
     engine = await connect(profile, { workspace: directory }, workRoot, { protocolFixture: true });
     report.engine = engine.identity;
     bridge = Bun.serve({ hostname: '127.0.0.1', port: 0, idleTimeout: 0, async fetch(request) {

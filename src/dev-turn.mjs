@@ -80,7 +80,7 @@ async function until(signal,fn,label,budget=30000,delay=()=>300){
   do{signal.throwIfAborted();const value=await fn();if(value)return value;await sleep(Math.max(0,Math.min(delay(),end-Date.now())),undefined,{signal});}while(Date.now()<end);
   throw Object.assign(Error(label+"，等待超时"),{name:"TimeoutError"});
 }
-export function draftAttachments(sel,record,operation){
+export function draftAttachments(sel,record,operation,expected=""){
   const picker=document.querySelector(sel);
   const root=picker?.closest('[data-home-guide="composer"]') ?? picker?.parentElement?.parentElement;
   const visible=el=>el?.getClientRects().length && !el.closest('[aria-hidden="true"]');
@@ -91,6 +91,12 @@ export function draftAttachments(sel,record,operation){
     if(element.tagName==="SPAN"){
       // The current chip shows its remove button only on hover.
       const remove=element.nextElementSibling;
+      const host=element.closest('[data-composer-attachment]');
+      if(host){
+        const id=element.closest('[data-attachment-chip]')?.getAttribute('data-attachment-chip');
+        return id && remove?.matches('button[type="button"][data-attachment-remove]') &&
+          remove.getAttribute('data-attachment-remove')===id ? [{id,name,remove,host}] : [];
+      }
       return remove?.matches('button[type="button"]') && currentRemoveLabels.includes(remove.getAttribute('aria-label'))
         ? [{name,remove}] : [];
     }
@@ -105,9 +111,44 @@ export function draftAttachments(sel,record,operation){
     JSON.stringify(names)!==JSON.stringify(record.names))
     return {status:"preserved",reason:"attachments-changed"};
   const editor=root.querySelector('[contenteditable="true"][data-lexical-editor="true"]');
-  if(!visible(editor) || editor.innerText.trim() || editor.querySelector('[contenteditable=false]') ||
+  const inline=chips.some(chip=>chip.host);
+  if(!visible(editor) || (!inline && (editor.innerText.trim() || editor.querySelector('[contenteditable=false]'))) ||
     [...document.querySelectorAll('[role="dialog"][aria-modal="true"],button[aria-label="停止"]')].some(visible))
     return {status:"preserved",reason:"draft-not-empty-or-active"};
+  // In the inline editor the first paragraph starts with non-editable
+  // decorators. Only those exact hosts may be excluded from the draft.
+  // Reconstruct text per paragraph, never by deleting filenames from innerText.
+  function inlineBody(){
+    if(document.querySelectorAll('[contenteditable="true"][data-lexical-editor="true"]').length!==1 ||
+       new Set(chips.map(chip=>chip.id)).size!==chips.length ||
+       editor.querySelectorAll('[data-composer-attachment]').length!==chips.length)return;
+    const lines=[];
+    let caret;
+    for(const block of editor.childNodes){
+      if(block.nodeName!=="P")return;
+      const nodes=[...block.childNodes];
+      if(!lines.length){
+        for(const chip of chips)if(!chip.host || nodes.shift()!==chip.host)return;
+        const first=nodes[0];
+        if(first?.matches?.('span[data-lexical-text]:not([contenteditable=false])') && !first.childElementCount && first.textContent==="\u200b"){
+          caret=nodes.shift().firstChild;
+        }
+      }
+      // Lexical appends a placeholder BR after an empty paragraph or a terminal line break.
+      if(nodes.at(-1)?.nodeName==="BR" && (nodes.length===1 || nodes.at(-2).nodeName==="BR"))nodes.pop();
+      let line="";
+      for(const node of nodes){
+        if(node.nodeName==="BR")line+="\n";
+        else if(node.matches?.('span[data-lexical-text]:not([contenteditable=false])') && !node.childElementCount)line+=node.textContent;
+        else return;
+      }
+      lines.push(line);
+    }
+    if(lines.length)return {value:lines.join("\n"),caret};
+  }
+  const body=inline?inlineBody():null;
+  if((inline && !body) || (operation!=="claim" && Boolean(record.inline)!==inline))
+    return {status:"preserved",reason:"unknown-draft-structure"};
   const key=Symbol.for("mobilework.eval.draft-attachment-claim");
   // Returning from the first-send failure card can remount the chip. In that
   // case only the very same File instance, still keyed to that chip, is proof
@@ -116,29 +157,61 @@ export function draftAttachments(sel,record,operation){
     if(typeof File!=="function" || !chip.remove.matches?.("[data-attachment-remove]"))return;
     const property=Object.keys(chip.remove).find(k=>k.startsWith("__reactFiber$"));
     let node=property && chip.remove[property];
+    // A Lexical decorator is mounted through a portal. Its React key is the
+    // Lexical node key. The attachment ID is shared by the chip and its button.
     const keys=new Set();
+    if(chip.id)keys.add(chip.id);
     for(let depth=0;node && depth<32;depth++,node=node.return){
-      if(typeof node.key==="string")keys.add(node.key);
-      const list=node.memoizedProps?.attachments;
+      if(!chip.id && typeof node.key==="string")keys.add(node.key);
+      if(!Array.isArray(node.memoizedProps?.attachments))continue;
+      // React keeps the DOM expando across commits. Do not use a stale
+      // alternate's File after a same-name replacement reuses this button.
+      let top=node;
+      while(top.return)top=top.return;
+      const current=top.stateNode?.current && top.stateNode.current!==top ? node.alternate : node;
+      const list=current?.memoizedProps?.attachments;
       if(!Array.isArray(list))continue;
       const matches=list.filter(a=>a?.name===chip.name && keys.has(a.id) && a.file instanceof File);
-      if(matches.length===1)return matches[0].file;
+      return matches.length===1 ? matches[0].file : undefined;
     }
   }
   if(operation==="claim"){
+    if(inline && (body.value!=="" || !body.caret))
+      return {status:"preserved",reason:"draft-not-empty-or-active"};
     const identities=chips.map(chip=>[chip.remove,ownedFile(chip)]);
-    window[key]={token:record.token,buttons:new WeakSet(chips.map(chip=>chip.remove)),
-      fileByButton:new WeakMap(identities),files:new WeakSet(identities.map(p=>p[1]).filter(Boolean))};
-    return {status:"claimed"};
+    if(inline && identities.some(([,file])=>!file))
+      return {status:"preserved",reason:"attachment-ownership-unconfirmed"};
+    window[key]=inline
+      ? {token:record.token,idsByFile:new WeakMap(identities.map(([,file],i)=>[file,chips[i].id]))}
+      : {token:record.token,buttons:new WeakSet(chips.map(chip=>chip.remove)),
+        fileByButton:new WeakMap(identities),files:new WeakSet(identities.map(p=>p[1]).filter(Boolean))};
+    return {status:"claimed",inline};
   }
   const claim=window[key];
   if(claim?.token!==record.token || !chips.every(chip=>{
     if(chip.remove.disabled)return false;
     const file=ownedFile(chip);
-    if(claim.buttons.has(chip.remove))return !claim.fileByButton || claim.fileByButton.get(chip.remove)===file;
+    if(inline)return !!file && claim.idsByFile?.get(file)===chip.id;
+    if(claim.buttons?.has(chip.remove))return !claim.fileByButton || claim.fileByButton.get(chip.remove)===file;
     return !!file && claim.files?.has(file);
   }))
     return {status:"preserved",reason:"attachment-ownership-unconfirmed"};
+  if(inline){
+    if(operation==="read")return {status:"verified",value:body.value};
+    if(body.value!==expected)return {status:"preserved",reason:"text-changed"};
+    if(operation==="focus" || operation==="ready"){
+      if(!body.caret || editor.getAttribute("aria-readonly")==="true")return {status:"preserved",reason:"caret-missing"};
+      const selection=document.getSelection();
+      if(operation==="focus"){
+        editor.focus();
+        selection?.collapse(body.caret,0);
+      }
+      const focused=document.activeElement===editor && selection?.isCollapsed && selection.anchorNode===body.caret;
+      return {status:focused?"ready":"preserved",reason:focused?undefined:"caret-changed"};
+    }
+    if(expected && document.activeElement!==editor)return {status:"preserved",reason:"editor-not-exclusively-active"};
+  }
+  if(operation!=="remove")return {status:"preserved",reason:"unknown-operation"};
   const next=chips[0];
   if(!next?.remove.isConnected)return {status:"preserved",reason:"attachment-ownership-unconfirmed"};
   if(chips.length===1)delete window[key];
@@ -356,7 +429,8 @@ async function addFiles(client,job,signal,evidence,route,workspaceId){
   evidence.in_draft=evidence.observed_draft_files;
   const record={route,workspaceId,token:randomUUID(),names};
   const claim=await inRoute(client,route,draftAttachments,fileInput,record,"claim");
-  if(claim?.status==="claimed")evidence.draft_attachments=record;
+  if(claim?.status!=="claimed")throw Object.assign(Error("未确认本题附件归属，保留草稿："+claim?.reason),{status:"precondition-unmet"});
+  evidence.draft_attachments={...record,inline:claim.inline};
 }
 
 function draftPermissionControl(label,action,confirmFull){
@@ -474,16 +548,24 @@ export async function inventory(dir,expectedNames){
   await walk(dir);return items;
 }
 
-function draftTextOrSubmit(selector,expected,submit,clearWorkspace,phase){
+function draftTextOrSubmit(selector,expected,submit,clearWorkspace,phase,attachments,inspect,picker){
   const editor=document.querySelector(selector);
   if(!editor)return clearWorkspace?{status:"preserved",reason:"editor-missing"}:null;
-  let value=editor.innerText.replace(/\r\n/g,"\n");
-  const last=editor.lastElementChild?.lastChild;
-  // Lexical 0.35 renders one extra BR at the caret after a terminal LineBreakNode.
-  // Only remove that DOM placeholder, preserving the actual trailing line break(s).
-  if(last?.nodeName==="BR" && last.previousSibling?.nodeName==="BR" &&
-      last.parentElement.tagName==="P" && editor.querySelector("[data-lexical-text]") && value.endsWith("\n\n"))
-    value=value.slice(0,-1);
+  let value;
+  if(attachments){
+    const state=inspect(picker,attachments,"read");
+    if(state?.status!=="verified")return clearWorkspace ? state : null;
+    if(clearWorkspace)return state.value===expected?{status:"matched"}:{status:"preserved",reason:"text-changed"};
+    value=state.value;
+  }else{
+    value=editor.innerText.replace(/\r\n/g,"\n");
+    const last=editor.lastElementChild?.lastChild;
+    // Lexical 0.35 renders one extra BR at the caret after a terminal LineBreakNode.
+    // Only remove that DOM placeholder, preserving the actual trailing line break(s).
+    if(last?.nodeName==="BR" && last.previousSibling?.nodeName==="BR" &&
+        last.parentElement.tagName==="P" && editor.querySelector("[data-lexical-text]") && value.endsWith("\n\n"))
+      value=value.slice(0,-1);
+  }
   if(clearWorkspace){
     const route="#/workspace/"+encodeURIComponent(clearWorkspace)+"/session";
     if(location.hash.split("?")[0]!==route || (localStorage.getItem("mobilework.react.newTaskDraftWorkspace") ?? localStorage.getItem("openwork.react.newTaskDraftWorkspace"))!==clearWorkspace)
@@ -534,6 +616,12 @@ function draftTextOrSubmit(selector,expected,submit,clearWorkspace,phase){
     button.click();
   }
   return value;
+}
+
+function draftArgs(attachments,...cleanup){
+  if(!attachments?.inline)return cleanup;
+  const [workspace=null,phase=null]=cleanup;
+  return [workspace,phase,attachments,draftAttachments,fileInput];
 }
 
 export function rejectedBeforeSession(turn){
@@ -659,13 +747,13 @@ export async function clearFailedDraft(client,row,turn,ownedWorkspaces,reconcile
       return !!editor && document.activeElement===editor;
     },firstSendPreparationFailures,input,Boolean(inputRecord)),"桌面尚未回到本题首发草稿",3000,()=>120);
   }
-  const clearAttachments=async()=>{
+  const clearAttachments=async(expectedText="")=>{
     if(attachments.route!==route || attachments.workspaceId!==row.workspaceId)
       return {status:"preserved",reason:"attachment-ownership-unconfirmed"};
     const names=[...attachments.names],removed=[];
     while(names.length){
       if(lateSubmission())return uncertain;
-      const result=await page(client,draftAttachments,fileInput,{...attachments,names},"remove");
+      const result=await page(client,draftAttachments,fileInput,{...attachments,names},"remove",expectedText);
       const index=names.indexOf(result?.attachment);
       if(result?.status!=="attempted" || index<0){
         const preserved=removed.length===0 && result?.status==="preserved";
@@ -689,7 +777,7 @@ export async function clearFailedDraft(client,row,turn,ownedWorkspaces,reconcile
     let matches=0;
     do{
       if(lateSubmission())return uncertain;
-      const check=await page(client,draftTextOrSubmit,input,expected,false,row.workspaceId,"check");
+      const check=await page(client,draftTextOrSubmit,input,expected,false,...draftArgs(attachments,row.workspaceId,"check"));
       if(check.status==="matched"){
         if(++matches===2)break;
       }else{
@@ -697,6 +785,13 @@ export async function clearFailedDraft(client,row,turn,ownedWorkspaces,reconcile
       }
       await sleep(120);
     }while(true);
+  }
+  // Ctrl+A in the inline editor can delete decorators too. Use each owned
+  // button first, revalidating body and File identity before every click.
+  let removedInline;
+  if(attachments?.inline){
+    removedInline=await clearAttachments(expected);
+    if(removedInline.status!=="cleared")return removedInline;
   }
   if(lateSubmission())return uncertain;
   const selected=await page(client,draftTextOrSubmit,input,expected,false,row.workspaceId,"select");
@@ -716,34 +811,41 @@ export async function clearFailedDraft(client,row,turn,ownedWorkspaces,reconcile
     if(verified){await sleep(150);verified=await empty();}
   }
   if(verified && attachments){
-    const removed=await clearAttachments();
+    const removed=removedInline??await clearAttachments();
     return {...result,status:removed.status==="cleared"?"cleared":"unverified",attachments:removed};
   }
   return {...result,status:verified?"cleared":"unverified"};
 }
 
-async function preparePrompt(client,route,prompt,signal,turn){
+async function preparePrompt(client,route,prompt,signal,turn,attachments){
   const text=prompt.replace(/\r\n/g,"\n");
   await until(signal,()=>readInRoute(client,signal,route,s=>{
     const el=document.querySelector(s);return !!el && el.getAttribute("aria-readonly")!=="true";
   },input),"本题输入框未就绪");
-  const state=await inRoute(client,route,s=>{
+  const state=attachments?.inline?null:await inRoute(client,route,s=>{
     const el=document.querySelector(s);
     if(!el||el.getAttribute("aria-readonly")==="true")return null;
     el.focus();
     return {value:el.innerText.replace(/\r\n/g,"\n"),focused:document.activeElement===el,
       empty:!el.textContent && !el.innerText.replace(/\n/g,"") && !el.querySelector('[contenteditable=false]')};
   },input);
-  assert(state?.focused,"本题输入框未获得焦点");
-  if(state.value!==text){
-    assert(state.empty,"本题编辑器已有其他草稿，保留原文");
-    assert(await readInRoute(client,signal,route,s=>document.activeElement===document.querySelector(s),input),"输入前已离开本题编辑器");
+  if(!attachments?.inline)assert(state?.focused,"本题输入框未获得焦点");
+  if(state?.value!==text){
+    if(attachments?.inline){
+      const focused=await inRoute(client,route,draftAttachments,fileInput,attachments,"focus");
+      assert.equal(focused.status,"ready","本题附件或草稿发生变化，保留原文："+focused.reason);
+      const ready=await readInRoute(client,signal,route,draftAttachments,fileInput,attachments,"ready");
+      assert.equal(ready.status,"ready","输入前未确认本题附件与光标位置："+ready.reason);
+    }else{
+      assert(state.empty,"本题编辑器已有其他草稿，保留原文");
+      assert(await readInRoute(client,signal,route,s=>document.activeElement===document.querySelector(s),input),"输入前已离开本题编辑器");
+    }
     signal.throwIfAborted();
     // One text input keeps the newlines in Lexical without Enter shortcuts or paste-chip conversion.
     await client.send("Input.insertText",{text},{signal});
     turn.draft_input={route,started_empty:true,input_completed_at:Date.now()};
   }
-  const actual=await readInRoute(client,signal,route,draftTextOrSubmit,input,text,false);
+  const actual=await readInRoute(client,signal,route,draftTextOrSubmit,input,text,false,...draftArgs(attachments));
   turn.draft_check={matches:actual===text,expected_chars:text.length,observed_chars:actual?.length??null,
     expected_line_breaks:text.split("\n").length-1,observed_line_breaks:typeof actual==="string"?actual.split("\n").length-1:null};
   assert(turn.draft_check.matches,"本题输入框文本或换行与题面不符 "+JSON.stringify(turn.draft_check));
@@ -1143,6 +1245,7 @@ export async function exerciseDesktopJob(context){
     }else row.turns.push(turn);
     await save();
     const activeRoute=priorSession?draftRoute+"/"+encodeURIComponent(priorSession):draftRoute;
+    const attachments=i===0?row.scenario_evidence.draft_attachments:null;
     const before=await measureDesktopStage(row,"editor",async()=>{
       const state=await readPage(client,signal,(card,findPreparationFailures,findResend)=>({
         users:[...document.querySelectorAll('[data-message-role="user"][data-message-id]')].map(el=>el.dataset.messageId),
@@ -1150,7 +1253,7 @@ export async function exerciseDesktopJob(context){
         preparationFailed:findPreparationFailures().length>0,
         existingResend:findResend(null),
       }),modelRejection,firstSendPreparationFailures,unsubmittedResendButton);
-      if(!resend)await preparePrompt(client,activeRoute,prompt,signal,turn);
+      if(!resend)await preparePrompt(client,activeRoute,prompt,signal,turn,attachments);
       else state.users.push(resend.messageID);
       return state;
     });
@@ -1198,7 +1301,7 @@ export async function exerciseDesktopJob(context){
         }
         const submit=()=>resend
           ? inRoute(client,activeRoute,unsubmittedResendButton,resend.messageID,true)
-          : inRoute(client,activeRoute,draftTextOrSubmit,input,prompt.replace(/\r\n/g,"\n"),true);
+          : inRoute(client,activeRoute,draftTextOrSubmit,input,prompt.replace(/\r\n/g,"\n"),true,...draftArgs(attachments));
         const draft=await (context.interact ? context.interact(submit) : submit());
         if(draft===null){
           turn.desktop_submit_state="not-submitted";

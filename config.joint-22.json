@@ -1,5 +1,5 @@
 {
-  "clientRoot": "../../MobileWork/pubilc/client_pubilc/MW-V1.0.1",
+  "clientRoot": "../../MobileWork/pubilc/client_pubilc/release/client",
   "datasetRoot": "../test_data/MobileWork-联合基线-v1.0-24题",
   "outputDir": "./runs",
   "cdpUrl": "http://127.0.0.1:9223",

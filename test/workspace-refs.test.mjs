@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { attachReferenceProbes, describeRefs, joinSocketRefs, parseReferenceEvent, registryPath, retentionPath } from '../src/workspace-refs.mjs';
+import {runInNewContext} from 'node:vm';
+import { attachReferenceProbes, describeRefs, joinSocketRefs, parseReferenceEvent, readRegistry, registryPath, retentionPath } from '../src/workspace-refs.mjs';
 
 const id = 'ws_a', sid = 'ses_one';
 const track = (kind, ms, value, owner=true) => ({kind,ms,value,workspaceId:id,sessionId:sid,
@@ -65,4 +66,104 @@ test('MW-12 refuses an ambiguous module or a shifted Vite line',async()=>{
   const page={send:async method=>method==='Debugger.getScriptSource'?{scriptSource:'business.refs++;'}:
     method==='Debugger.getPossibleBreakpoints'?{locations:[{lineNumber:0}]}:{actualLocation:{lineNumber:1}}};
   await assert.rejects(attachReferenceProbes(page,scripts,'t'),/Moved logpoint/);
+});
+
+const observed = 'http://127.0.0.1:8123';
+function registrySnapshot(entries, caps={maxUnselectedWorkspaceSyncs:1}) {
+  const syncs = new Map();
+  for (const [i, {name,remote,tracked=[],retained=[],refs=0,recovering=[],suspended=false,offline=false}] of entries.entries()) {
+    const input = {workspaceId:name,baseUrl:(remote?'https://private.example':observed)+'/workspaces/'+name+'?token=secret'};
+    const entry = {input,refs,business:{disposed:false,recovery:{recovering:new Map(recovering.map(s=>[s,'secret']))}},
+      disposed:suspended||offline,transportSuspendedForBudget:suspended,
+      trackedSessionRefs:new Map(tracked.map(s=>[s,1])),retainedSessionTimers:new Map(retained.map(s=>[s,3])),
+      hitlSessionReleases:new Map(tracked.filter(s=>s==='ses_wait').map(s=>[s,()=>{}]))};
+    entry.business.current = entry;
+    syncs.set(i,entry);
+  }
+  // Mirrors Runtime.callFunctionOn: the function does not close over Node globals.
+  const sample = runInNewContext('('+readRegistry.toString()+')',{window:{},performance,URL})
+    .call({...caps,syncs,hasUnansweredHitl:(_,s)=>s==='ses_wait'},observed);
+  return JSON.parse(JSON.stringify(sample));
+}
+
+test('MW-12 groups soft caps by server, protects active/recovering sessions and keeps URLs out of snapshots',()=>{
+  const s=registrySnapshot([
+    {name:'ws_idle',retained:[sid]}, {name:'ws_wait',tracked:['ses_wait']},
+    {name:'ws_mixed',tracked:['ses_wait',sid]}, {name:'ws_recovery',recovering:[sid],retained:[sid]},
+    {name:'ws_selected',refs:1}, {name:'ws_suspended',suspended:true,tracked:['ses_wait']},
+    {name:'ws_inactive',offline:true,retained:[sid]}, {name:'ws_remote',remote:true,retained:[sid]},
+  ]);
+  assert.equal(s.cap,1);
+  assert.equal(s.budget.policy,'per-origin-soft');
+  assert.deepEqual(s.budget.groups,[
+    {origin:'observed',candidates:4,protected:2,excess:3,protectedOverage:1,suspended:['ws_suspended']},
+    {origin:'origin-1',candidates:1,protected:0,excess:0,protectedOverage:0,suspended:[]},
+  ]);
+  assert.deepEqual(s.entries.map(e=>e.priority),[0,1,2,2,null,null,null,0]);
+  assert.deepEqual(s.entries.filter(e=>e.idleCandidate).map(e=>e.workspaceId),['ws_idle','ws_remote']);
+  const descriptions = describeRefs(s,[]);
+  assert.deepEqual(descriptions.map(e=>e.reason),['idle-retained','hitl-present','other-or-unknown-track',
+    'recovering','workspace-reference','budget-suspended','transport-inactive','idle-retained']);
+  assert.equal(descriptions[5].businessReason,'hitl-present');
+  assert.equal(descriptions[5].disposed,false);
+  assert.equal(descriptions[5].transportDisposed,true);
+  assert.equal(joinSocketRefs(s,[],[],null,4).idleCandidates,1);
+  s.entries[5].pending=[];
+  assert.equal(describeRefs(s,[])[5].businessReason,'other-or-unknown-track');
+  assert.doesNotMatch(JSON.stringify(s),/private\.example|127\.0\.0\.1|secret/);
+});
+
+test('MW-12 budget suspension alone never confirms a socket release, or matches a different origin',()=>{
+  const s=registrySnapshot([{name:id,remote:true,refs:1},{name:id,suspended:true,tracked:['ses_wait']}]);
+  const records=[{kind:'socket-lifecycle',socket:22,bindings:[
+    {boundAt:3,source:19,workspaceId:id,method:'GET',isSse:true,inUseEndAt:9}]}];
+  const before=joinSocketRefs(s,[],records,null,5);
+  assert.equal(before.confirmed,1);
+  assert.equal(before.sockets[0].registry.reason,'budget-suspended');
+  assert.deepEqual(before.budget.groups.find(g=>g.origin==='observed').suspended,[id]);
+  assert.equal(joinSocketRefs(s,[],records,null,10).confirmed,0);
+  s.entries.pop();
+  assert.equal(joinSocketRefs(s,[],records,null,5).sockets[0].registry,null);
+});
+
+test('MW-12 recognizes the previous global idle-only cap; unknown policies are rejected',()=>{
+  const entries=[{name:id,retained:[sid]},{name:'ws_b',tracked:['ses_wait']},{name:'ws_c',remote:true,retained:[sid]}];
+  const s=registrySnapshot(entries,{maxIdleRetainedWorkspaceSyncs:3});
+  assert.equal(s.cap,3);
+  assert.equal(s.budget.policy,'idle-retained');
+  assert.equal(s.budget.groups.length,1);
+  assert.equal(s.budget.groups[0].candidates,2);
+  assert.throws(()=>registrySnapshot(entries,{}),/Unknown or ambiguous/);
+  assert.throws(()=>registrySnapshot(entries,{maxIdleRetainedWorkspaceSyncs:3,maxUnselectedWorkspaceSyncs:1}),/ambiguous/);
+});
+
+test('MW-12 Vite logpoints use the correct locals for both eviction algorithms',async()=>{
+  const scripts=[registryPath,retentionPath].map((path,i)=>({url:'http://localhost:5173'+path,scriptId:String(i)}));
+  const refLines=['business.refs++;','business.refs--;','entry.trackedSessionRefs.set(normalized,',
+    'const current = entry2.trackedSessionRefs.get(normalized)','business.retainedSessionTimers.set(sessionId,',
+    'entry.trackedSessionRefs.delete(sessionId)','entry.business.disposed = true'];
+  const legacy=['const excess = idleRetained.length - maxIdleRetainedWorkspaceSyncs;'];
+  const modern=['const excess = candidates.length - maxUnselectedWorkspaceSyncs;',
+    'entry.transportSuspendedForBudget = true;','entry.dispose = start(entry);'];
+  const notifications=['held.set(key,','entry.releaseTimer = schedule(','cancel(existing.releaseTimer)','entry.release();'];
+  async function attach(budget) {
+    const lines=[[...refLines,...budget],notifications];
+    const entry={input:{workspaceId:id},refs:0,needsReconnectReconcile:true};
+    const logged=[];
+    const page={send:async(method,p)=>{
+      if(method==='Debugger.getScriptSource')return {scriptSource:lines[p.scriptId].join('\n')};
+      if(method==='Debugger.getPossibleBreakpoints')return {locations:lines[p.start.scriptId].map((_,lineNumber)=>({lineNumber}))};
+      if(p.condition.includes('"evict-check"')||p.condition.includes('"budget-suspend"')||p.condition.includes('"transport-start"')){
+        const scope=budget===legacy?{idleRetained:[1,2,3]}:{entry,candidates:[{entry},{entry}]};
+        const console={debug:(...args)=>logged.push(parseReferenceEvent({type:'debug',args:args.map(value=>({value}))},'key'))};
+        assert.equal(runInNewContext(p.condition,{...scope,console}),false);
+      }
+      return {actualLocation:p.location};
+    }};
+    const installed=await attachReferenceProbes(page,scripts,'key');
+    return [installed.length,logged.map(e=>[e.kind,e.workspaceId,e.value])];
+  }
+  assert.deepEqual(await attach(legacy),[12,[['evict-check',null,3]]]);
+  assert.deepEqual(await attach(modern),[14,[['evict-check',id,2],['budget-suspend',id,0],['transport-start',id,1]]]);
+  await assert.rejects(attach([...legacy,...modern]),/Ambiguous registry budget/);
 });

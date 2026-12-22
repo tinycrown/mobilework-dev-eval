@@ -5,6 +5,22 @@ import path from 'node:path';
 import test from 'node:test';
 import { writeReport } from '../src/report.mjs';
 
+test('SSE report distinguishes prior releases from post-cleanup observations', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'mobilework-sse-report-'));
+  t.after(() => rm(dir, {recursive:true, force:true}));
+  const prior={connectionId:19,slot:'released',releaseBeforeDeleteMs:380};
+  const state={runId:'sse-report',mode:'run',status:'completed',workspaceCleanupHistory:[
+    {action:'cleaned',completedDesktopCount:2,removed:2,sse:[
+      {workspaceId:'ws_a',state:'released-before-cleanup',observedMs:8000,previousStreams:[prior],streams:[]},
+      {workspaceId:'ws_b',state:'released',observedMs:8000,streams:[{connectionId:20,slot:'released',releaseFromDeleteMs:9}]},
+    ]},
+  ]};
+  await writeReport(dir,state,[]);
+  const report=await readFile(path.join(dir,'报告.md'),'utf8');
+  assert.match(report,/ws_a.*19.*清理前已归还.*提前 380/);
+  assert.match(report,/ws_b.*20.*清理后已归还.*之后 9/);
+});
+
 test('report keeps flow, verification and late confirmation evidence independent', async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'mobilework-flow-report-'));
   t.after(() => rm(dir, {recursive:true, force:true}));

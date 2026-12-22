@@ -44,6 +44,38 @@ test('a new GET after cleanup keeps the workspace visible in occupancy diagnosti
   assert.deepEqual([r.reopened,r.atStop],[1,1]);
 });
 
+test('a budget release before DELETE is evidenced separately and never inferred from a CDP cancellation',()=>{
+  const earlyEnd={...end,wallTime:101.6,timestamp:1.6};
+  const prior={...bound,release:1.62};
+  const events=[req,res,earlyEnd];
+  const r=audit(events,[prior]);
+  assert.equal(r.state,'released-before-cleanup');
+  assert.deepEqual([r.before,r.after,r.atStop,r.previous,r.streams.length],[0,0,0,1,0]);
+  assert.equal(r.previousStreams[0].connectionId,19);
+  assert.equal(r.previousStreams[0].releaseBeforeDeleteMs,380);
+  assert.equal(r.previousStreams[0].releaseFromDeleteMs,undefined);
+  assert.equal(audit(events,[]).state,'unknown');
+  assert.equal(audit(events,[prior,prior]).state,'unknown');
+  assert.equal(audit(events,[prior],true).state,'unknown');
+  assert.equal(audit(events,[prior],false,true).state,'unknown');
+  assert.equal(audit([req,res],[prior]).state,'unknown');
+  assert.equal(audit([req,res,end],[prior]).state,'released-before-cleanup');
+  assert.equal(audit(events,[bound]).state,'released');
+});
+
+test('a suspended stream may resume on another socket before or after cleanup',()=>{
+  const prior={...bound,release:1.62};
+  const next={...bound,socket:20,bound:1.8,source:26};
+  const events=[req,res,{...end,wallTime:101.6,timestamp:1.6},
+    {...req,requestId:'2',timestamp:1.7,wallTime:101.7},
+    {...res,requestId:'2',connectionId:20,timestamp:1.9,wallTime:101.9}];
+  assert.equal(audit(events,[prior,{...next,release:null,stillBound:true}]).state,'held-at-stop');
+  events.push({...end,requestId:'2'});
+  const r=audit(events,[prior,next]);
+  assert.deepEqual([r.state,r.previous,r.streams[0].connectionId,r.streams[0].releaseFromDeleteMs],['released',1,20,1100]);
+  assert.equal(audit(events,[next]).state,'unknown');
+});
+
 test('release 59551dd20b replay separates CDP cancellation from each SOCKET_IN_USE end',()=>{
   // 2026-12-18 FIL-02 / FIL-01. Retain the two clock domains but no original workspace or session IDs.
   const rows=[],bindings=[],receipts=[];

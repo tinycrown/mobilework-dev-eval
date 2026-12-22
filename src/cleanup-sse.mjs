@@ -78,7 +78,7 @@ function describeStream({request,response,end}, trace, until, receipt, gap) {
   const endedAt = Number.isFinite(end?.wallTime) && ms(end.wallTime)<=until ? ms(end.wallTime) : null;
   const row = {requestId:request.requestId,connectionId:response.connectionId,protocol:response.protocol,
     connectedAt,endedAt,endKind:endedAt==null?null:end.kind,slot:'unknown'};
-  if (gap || trace?.meta.status!=='complete' || trace.meta.start>ms(request.wallTime) ||
+  if (gap || trace?.meta.status!=='complete' || trace.meta.loss || trace.meta.start>ms(request.wallTime) ||
       response.protocol!=='http/1.1' || !Number.isFinite(request.timestamp) || !Number.isFinite(response.timestamp)) return row;
   const candidates = trace.bindings.filter(b=>b.workspaceId===request.workspaceId &&
     b.socket===response.connectionId && b.bound>=request.timestamp && b.bound<=response.timestamp &&
@@ -89,7 +89,8 @@ function describeStream({request,response,end}, trace, until, receipt, gap) {
   if (Number.isFinite(b.release)) {
     row.releaseAt = ms(response.wallTime + (b.release - response.timestamp));
     row.slot = row.releaseAt<=until?'released':'unknown';
-    row.releaseFromDeleteMs=row.releaseAt-receipt.deleteStartedAt;
+    if (row.releaseAt<receipt.deleteStartedAt) row.releaseBeforeDeleteMs=receipt.deleteStartedAt-row.releaseAt;
+    else row.releaseFromDeleteMs=row.releaseAt-receipt.deleteStartedAt;
   } else if (b.stillBound && endedAt===null && connectedAt<=until) row.slot='held-at-stop';
   return row;
 }
@@ -104,17 +105,27 @@ export function auditCleanupStreams(history, events, trace, closeTime, gap=false
       if (receipt.status!=='removed') continue;
       const all = streams.filter(s=>s.request.workspaceId===receipt.id && ms(s.response.wallTime)<=until)
         .map(s=>describeStream(s,trace,until,receipt,gap));
-      const rows = all.filter(r=>r.endedAt===null || r.endedAt>=receipt.deleteStartedAt ||
-          r.releaseAt>=receipt.deleteStartedAt);
+      // Budget suspension can retire the transport before its registration is
+      // deleted. Preserve those bindings, including any with missing evidence.
+      const previousStreams = [], rows = [];
+      for (const row of all) {
+        const prior = row.endedAt!==null && row.endedAt<receipt.deleteStartedAt &&
+          (row.releaseAt==null || row.releaseAt<receipt.deleteStartedAt);
+        (prior ? previousStreams : rows).push(row);
+      }
       const countAt = t => all.filter(r=>r.connectedAt<=t && (r.endedAt===null || r.endedAt>t)).length;
-      const incomplete = gap || !events || until<entry.verifiedAt;
-      const state = incomplete || !rows.length ? 'unknown' :
-        rows.some(r=>r.slot==='held-at-stop') ? 'held-at-stop' :
-        rows.every(r=>r.slot==='released' && r.endedAt!=null) ? 'released' : 'unknown';
+      const incomplete = gap || !events || !Number.isFinite(receipt.deleteStartedAt) ||
+        receipt.deleteStartedAt>entry.verifiedAt || until<entry.verifiedAt;
+      let state = 'unknown';
+      if (!incomplete && all.length) {
+        if (all.some(r=>r.slot==='held-at-stop')) state='held-at-stop';
+        else if (all.every(r=>r.slot==='released' && r.endedAt!=null))
+          state=all.every(r=>r.releaseAt<receipt.deleteStartedAt) ? 'released-before-cleanup' : 'released';
+      }
       entry.sse.push({workspaceId:receipt.id,state,until,observedMs:Math.max(0,until-entry.verifiedAt),
         before:incomplete?null:countAt(receipt.deleteStartedAt),after:incomplete?null:countAt(entry.verifiedAt),
         atStop:incomplete?null:countAt(until),reopened:rows.filter(r=>r.connectedAt>entry.verifiedAt).length,
-        previous:all.length-rows.length,streams:rows});
+        previous:previousStreams.length,previousStreams,streams:rows});
     }
   }
 }

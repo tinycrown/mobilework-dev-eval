@@ -14,15 +14,15 @@ import { createSocketLifecycleTracker } from '../src/socket-lifecycle.mjs';
 import { registryPath, retentionPath, attachReferenceProbes, readRegistry, parseReferenceEvent } from '../src/workspace-refs.mjs';
 
 const {values} = parseArgs({options:{pid:{type:'string'},config:{type:'string',default:'config.coverage-100.json'},
-  output:{type:'string'},seconds:{type:'string',default:'600'}}});
+  'client-root':{type:'string'},output:{type:'string'},seconds:{type:'string',default:'600'}}});
 const pid = Number(values.pid), seconds = Number(values.seconds);
 if (!Number.isSafeInteger(pid) || pid <= 0 || !values.output || !Number.isInteger(seconds) || seconds < 5 || seconds > 2400)
-  throw Error('Use --pid <QA Electron PID> --output <new folder> [--config file] [--seconds 5..2400]');
+  throw Error('Use --pid <QA Electron PID> --output <new folder> [--config file] [--client-root path] [--seconds 5..2400]');
 const dir = path.resolve(values.output), file = name => path.join(dir,name);
 const json = (name,row) => fs.writeFileSync(file(name),JSON.stringify(row,null,2),{mode:0o600});
 const append = (name,row) => fs.appendFileSync(file(name),JSON.stringify(row)+'\n',{mode:0o600});
 const signal = AbortSignal.timeout(60000);
-const config = await loadConfig(values.config,{});
+const config = await loadConfig(values.config,values['client-root'] ? {clientRoot:path.resolve(values['client-root'])} : {});
 const product = await inspectProduct(config,{signal});
 const binding = product.desktopRuntime;
 if (binding?.pid !== pid || !/^(electron-dev|mw-eval-ladder-.+)$/.test(path.basename(binding.userDataDir)))
@@ -83,7 +83,7 @@ try {
   let lastMs;
   async function sample() {
     const {result:res,exceptionDetails} = await page.send('Runtime.callFunctionOn',{
-      objectId:result.objectId,functionDeclaration:readRegistry.toString(),returnByValue:true,
+      objectId:result.objectId,functionDeclaration:readRegistry.toString(),arguments:[{value:server}],returnByValue:true,
     },{timeoutMs:1800});
     if (exceptionDetails || !res.value) throw Error('Cannot read session registry');
     const snapshot = res.value;
@@ -94,7 +94,9 @@ try {
     meta.samples++;
     return snapshot;
   }
-  await sample();
+  const initial = await sample();
+  meta.budgetPolicy = initial.budget.policy;
+  meta.cap = initial.cap;
   meta.probes = await attachReferenceProbes(page,scripts,tag);
   await page.send('Network.enable');
   tracker = createSocketLifecycleTracker({origin:server,routeMeta});
