@@ -130,14 +130,18 @@ export function turnProgressFingerprint(messages, turn) {
   if (!Array.isArray(messages) || !turn?.sessionId || !turn?.messageID) return null;
   const assistants = messages.filter(m => m?.info?.sessionID === turn.sessionId && m.info.role === 'assistant' &&
     m.info.parentID === turn.messageID && !m.info.summary);
-  let completedTools = 0, replyChars = 0;
+  let completedTools = 0, replyChars = 0, lastToolStartedAt = 0;
   for (const m of assistants) {
     for (const part of m.parts ?? []) {
-      if (part?.type === 'tool' && (part.state?.status === 'completed' || part.state?.status === 'error')) completedTools++;
+      if (part?.type === 'tool') {
+        if (part.state?.status === 'completed' || part.state?.status === 'error') completedTools++;
+        const start=part.state?.time?.start;
+        if (Number.isFinite(start)) lastToolStartedAt=Math.max(lastToolStartedAt,start);
+      }
       if (part?.type === 'text' && !part.synthetic && !part.ignored && typeof part.text === 'string') replyChars += part.text.length;
     }
   }
-  return { assistantCount: assistants.length, completedTools, replyChars };
+  return { assistantCount: assistants.length, completedTools, replyChars, ...(lastToolStartedAt ? {lastToolStartedAt} : {}) };
 }
 
 function approvalAllowsLateReadback(job, row, turn) {

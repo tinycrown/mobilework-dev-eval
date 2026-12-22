@@ -25,6 +25,7 @@ import { cleanText, errorDetail, saveJson } from './storage.mjs';
 import { writeReport } from './report.mjs';
 import { orderDesktopJobs, trackDesktopFailures } from './desktop-batch.mjs';
 import { pendingStartupStop } from './desktop-settlement.mjs';
+import { settlementBudget } from './settlement-budget.mjs';
 import { passesStrictCase } from './grade.mjs';
 import { runSpecialCase } from './special-cases.mjs';
 import { desktopFileRecoveryDrivers, desktopTransitionGuard, pendingAcceptedDesktopSettlement, pendingDesktopNavigation, pendingDesktopReplyRecovery, reconcileCapturedPromptReceipts } from './dev-observation.mjs';
@@ -383,38 +384,38 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
         }
         if (pendingDesktop.lateRecoveryAttempted || permanentDesktopError || lateRecoveryTimeoutMs<=0) return;
         pendingDesktop.lateRecoveryAttempted=true;
-        const maxBudgetMs=Number.isFinite(lateRecoveryMaxMs) && lateRecoveryMaxMs>=lateRecoveryTimeoutMs
-          ? lateRecoveryMaxMs
-          : Math.max(lateRecoveryTimeoutMs, Math.min(600_000, Math.ceil((job.timeout_s ?? 180) * 1000 / 3)));
         const startedAt=Date.now();
         const checkingStop=pendingStartupStop(row);
-        const hardDeadline=startedAt+(checkingStop ? Math.min(20000,maxBudgetMs) : maxBudgetMs);
-        let idleDeadline=Math.min(hardDeadline, startedAt+lateRecoveryTimeoutMs);
-        let lastProgress=null;
-        const progressScore=p=>p ? [p.assistantCount??0, p.completedTools??0, p.replyChars??0] : null;
-        const advanced=(prev,next)=>Boolean(next && (!prev || next[0]>prev[0] || next[1]>prev[1] || next[2]>prev[2]));
+        const budget=settlementBudget({startedAt,timeoutSeconds:job.timeout_s,idleMs:lateRecoveryTimeoutMs,
+          maxMs:lateRecoveryMaxMs,checkingStop});
         log(checkingStop ? '['+job.case_id+'] 正在只读核对原请求取消、worker 退出与会话空闲状态' :
           '['+job.case_id+'] 已受理的原轮观测中断，正在核对原请求'+
           (approvalAssist && job.permission_mode==='full' ? '（允许核验并接管本题普通审批）' : '（只读）'));
         const lateGuard=row.desktop_transition_guard;
         lateGuard.late_started_at=startedAt;
+        lateGuard.late_max_ms=budget.hardDeadline-startedAt;
+        lateGuard.late_idle_ms=Math.min(lateRecoveryTimeoutMs,lateGuard.late_max_ms);
+        lateGuard.late_extensions=0;
+        lateGuard.late_deadline_at=budget.deadline;
         lateGuard.original_ended_at=row.ended_at;
         perfSampler?.setPhase?.('late-settlement',job.case_id);
         const recoveryController=new AbortController();
         const recovery=AbortSignal.any([signal, recoveryController.signal]);
         try {
-          while (!recovery.aborted && Date.now()<idleDeadline && Date.now()<hardDeadline) {
-            const remaining=Math.max(1, Math.min(idleDeadline, hardDeadline)-Date.now());
+          while (!recovery.aborted && Date.now()<budget.deadline) {
+            const remaining=Math.max(1,budget.deadline-Date.now());
             const scopeMs=approvalAssist && job.permission_mode==='full' ? 15000 : 6000;
             await recheckDesktop(AbortSignal.any([recovery, AbortSignal.timeout(Math.min(scopeMs, remaining))]),{late:true});
             signal.throwIfAborted();
             if (!pendingDesktop || permanentDesktopError) break;
-            const nextProgress=progressScore(row.desktop_transition_guard?.last_progress);
-            if (advanced(lastProgress, nextProgress)) {
-              if (lastProgress) idleDeadline=Math.min(hardDeadline, Date.now()+lateRecoveryTimeoutMs);
-              lastProgress=nextProgress;
+            const observedAt=Date.now();
+            if (budget.observe(row.desktop_transition_guard?.last_progress,observedAt)) {
+              lateGuard.late_extensions++;
+              lateGuard.late_extended_at=observedAt;
+              lateGuard.late_deadline_at=budget.deadline;
+              if (lateGuard.late_extensions===1) log('['+job.case_id+'] 原轮仍有进展，已延长回查；总上限 '+lateGuard.late_max_ms/1000+'s');
             }
-            const sleepMs=Math.min(lateRecoveryPollMs, Math.max(0, Math.min(idleDeadline, hardDeadline)-Date.now()));
+            const sleepMs=Math.min(lateRecoveryPollMs, Math.max(0,budget.deadline-Date.now()));
             if (sleepMs<=0) break;
             try { await sleep(sleepMs,undefined,{signal:recovery}); }
             catch (error) { signal.throwIfAborted(); if (!recoveryController.signal.aborted) throw error; }
@@ -423,6 +424,8 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
           recoveryController.abort();
           perfSampler?.setPhase?.('idle',null);
           row.desktop_transition_guard.late_ended_at=Date.now();
+          row.desktop_transition_guard.late_exit=!pendingDesktop ? 'resolved' : signal.aborted ? 'cancelled' :
+            permanentDesktopError ? 'connection-error' : Date.now()>=budget.hardDeadline ? 'max-time' : 'no-progress';
           await saveJson(job.result_path,row);
         }
       }
