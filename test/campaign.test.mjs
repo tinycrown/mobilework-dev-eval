@@ -301,6 +301,35 @@ test('an exactly accepted final turn can settle late before the next desktop cas
   assert.ok(original.ended_at>=original.flow_recovery.original_case.ended_at);
 });
 
+test('a pre-dispatch stop waits for consecutive checks, releases the next case and keeps the timeout',async t=>{
+  const cfg=await fixture(t,['INT-04','SES-01']);
+  const trace=[];
+  let checks=0;
+  const result=await runCampaign(cfg,{log:()=>{},lateRecoveryTimeoutMs:1000,lateRecoveryPollMs:1,connect:async()=>({
+    close(){},
+    async reconcileTransition(job,row,{late}){
+      assert.ok(late);
+      trace.push('check '+job.case_id);
+      if (++checks<2) return false;
+      row.turns[0].desktop_submit_state='settled';
+      return true;
+    },
+    async run(job,row){
+      trace.push(job.case_id);
+      if (job.case_id!=='INT-04') return;
+      row.workspaceId='ws_original';
+      row.turns=[{index:1,status:'timeout',submitted_at:Date.now()-100,sessionId:'ses_a',messageID:'msg_a',
+        desktop_submit_state:'attempted',submission_correlation:'http+dom',submission_http_status:204,
+        stop_requested:true,stop_attempted_at:Date.now()-10,ended_at:Date.now()}];
+      throw Object.assign(Error('等待 A 引擎记录该轮用户消息超时'),{name:'TimeoutError'});
+    },
+  })});
+  assert.deepEqual(trace,['INT-04','check INT-04','check INT-04','SES-01']);
+  assert.equal(result.rows[0].status,'timeout');
+  assert.equal(result.rows[0].desktop_transition_guard.status,'resolved');
+  assert.equal(result.state.desktopTransitionGuard,undefined);
+});
+
 test('a stopped original transcript releases the next case while missing desktop prose stays unverified',async t=>{
   const cfg=await fixture(t,['SES-02','SES-01']);
   const trace=[];

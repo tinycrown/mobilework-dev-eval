@@ -157,6 +157,10 @@ export async function switchWhileRunning(context, turn, draftRoute) {
   const evidence = row.scenario_evidence.workspace = {workspace_a:ws.id, workspace_b:peer.id, sessionId:sid,
     parent_message_id:turn.messageID, switches:[]};
   const turnDeadline = turn.started_at + context.job.timeout_s * 1000;
+  // The first Coder worker alone can spend 30s starting. Keep the original
+  // case signal and turn deadline across startup retries; do not resubmit.
+  evidence.wait_started_at = Date.now();
+  evidence.accept_deadline_at = turnDeadline;
   const accepted = await wait(context, "等待 A 引擎记录该轮用户消息超时", async () => {
     let messages;
     try { messages = await readEngine(endpoint); }
@@ -164,7 +168,7 @@ export async function switchWhileRunning(context, turn, draftRoute) {
     assert(Array.isArray(messages), "A 引擎消息列表格式无法核验");
     return messages.some(m => m.info?.id === turn.messageID && m.info.role === "user" &&
       (!m.info.sessionID || m.info.sessionID === sid)) ? messages : null;
-  }, Math.min(turnDeadline, Date.now()+30000));
+  }, turnDeadline);
   if (selectFinal(accepted, sid, turn.messageID)) throw Object.assign(Error("离开 A 前任务已结束，运行中切换的条件未触发"), {blocked:true});
   evidence.accepted_at = Date.now();
   const peerRoute = "#/workspace/" + encodeURIComponent(peer.id) + "/session";

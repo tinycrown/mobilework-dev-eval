@@ -24,6 +24,7 @@ import { isCdpUnavailable } from './lib-cdp.mjs';
 import { cleanText, errorDetail, saveJson } from './storage.mjs';
 import { writeReport } from './report.mjs';
 import { orderDesktopJobs, trackDesktopFailures } from './desktop-batch.mjs';
+import { pendingStartupStop } from './desktop-settlement.mjs';
 import { passesStrictCase } from './grade.mjs';
 import { runSpecialCase } from './special-cases.mjs';
 import { desktopFileRecoveryDrivers, desktopTransitionGuard, pendingAcceptedDesktopSettlement, pendingDesktopNavigation, pendingDesktopReplyRecovery, reconcileCapturedPromptReceipts } from './dev-observation.mjs';
@@ -375,7 +376,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
         if (!pendingDesktop) return;
         const { job, row }=pendingDesktop;
         if (row.error?.code==='DESKTOP_TARGET_CLOSED') return;
-        const pendingAccepted=()=>pendingDesktopReplyRecovery(job,row) || pendingAcceptedDesktopSettlement(row);
+        const pendingAccepted=()=>pendingDesktopReplyRecovery(job,row) || pendingAcceptedDesktopSettlement(row) || pendingStartupStop(row);
         if (!pendingAccepted()) {
           await recheckDesktop(AbortSignal.any([signal,AbortSignal.timeout(reconnect?6000:4000)]),{reconnect});
           if (!pendingDesktop || !pendingAccepted()) return;
@@ -386,12 +387,14 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
           ? lateRecoveryMaxMs
           : Math.max(lateRecoveryTimeoutMs, Math.min(600_000, Math.ceil((job.timeout_s ?? 180) * 1000 / 3)));
         const startedAt=Date.now();
-        const hardDeadline=startedAt+maxBudgetMs;
+        const checkingStop=pendingStartupStop(row);
+        const hardDeadline=startedAt+(checkingStop ? Math.min(20000,maxBudgetMs) : maxBudgetMs);
         let idleDeadline=Math.min(hardDeadline, startedAt+lateRecoveryTimeoutMs);
         let lastProgress=null;
         const progressScore=p=>p ? [p.assistantCount??0, p.completedTools??0, p.replyChars??0] : null;
         const advanced=(prev,next)=>Boolean(next && (!prev || next[0]>prev[0] || next[1]>prev[1] || next[2]>prev[2]));
-        log('['+job.case_id+'] 已受理的原轮观测中断，正在核对原请求'+
+        log(checkingStop ? '['+job.case_id+'] 正在只读核对原请求取消、worker 退出与会话空闲状态' :
+          '['+job.case_id+'] 已受理的原轮观测中断，正在核对原请求'+
           (approvalAssist && job.permission_mode==='full' ? '（允许核验并接管本题普通审批）' : '（只读）'));
         const lateGuard=row.desktop_transition_guard;
         lateGuard.late_started_at=startedAt;
@@ -578,7 +581,9 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
               state.error={
                 type:'Error',
                 code:'DESKTOP_PRIOR_SUBMISSION_UNRESOLVED',
-                message:'用例 '+job.case_id+' 的桌面提交状态尚未确认，已暂停依赖该桌面会话的后续用例。',
+                message:'用例 '+job.case_id+(pendingStartupStop(row) ? ' 已受理，停止后尚未确认原轮取消及会话空闲' :
+                  guard.reason==='ENGINE_TERMINAL_UNCONFIRMED' ? ' 已受理，尚未确认引擎终态' : ' 的桌面提交状态尚未确认')+
+                  '，已暂停依赖该桌面会话的后续用例。',
               };
             }
             row.ended_at=Date.now();
@@ -598,7 +603,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
         }
         signal.throwIfAborted();
         if (pendingDesktop && (pendingDesktopReplyRecovery(pendingDesktop.job, pendingDesktop.row) ||
-            pendingAcceptedDesktopSettlement(pendingDesktop.row))) {
+            pendingAcceptedDesktopSettlement(pendingDesktop.row) || pendingStartupStop(pendingDesktop.row))) {
           await checkDesktopBeforeTransition();
         }
         state.status=state.flowErrorStop || state.desktopCircuit ? 'stopped' :

@@ -35,25 +35,31 @@ export async function recentLogs(directory, prefix, since, signal) {
   return candidates.sort((a,b) => b.at-a.at);
 }
 
-async function matchingLines(file, maxBytes, sessionId, start, end, signal) {
+async function matchingLines(file, maxBytes, sessionId, start, end, signal, requireComplete=false) {
   signal?.throwIfAborted();
-  if (path.relative(file, await realpath(file))) return [];
+  if (path.relative(file, await realpath(file))) return requireComplete ? null : [];
   const handle = await open(file, 'r');
   try {
     const info = await handle.stat();
-    if (!info.isFile() || info.nlink !== 1) return [];
+    if (!info.isFile() || info.nlink !== 1) return requireComplete ? null : [];
     const {size} = info;
     const offset = Math.max(0, size - maxBytes);
     const buffer = Buffer.alloc(size - offset);
     const {bytesRead} = await handle.read(buffer, 0, buffer.length, offset);
     const lines = buffer.toString('utf8', 0, bytesRead).split('\n');
+    if (requireComplete && (bytesRead!==buffer.length || lines.at(-1))) return null;
     if (offset) lines.shift();
+    if (requireComplete && offset) {
+      let first;
+      try { first=Date.parse(JSON.parse(lines[0]).timestamp); } catch { return null; }
+      if (!(first<start)) return null;
+    }
     lines.pop(); // An unterminated line may still be in flight.
     const records = [];
     for (const line of lines) {
       if (!line.includes(sessionId)) continue;
       let item;
-      try { item = JSON.parse(line); } catch { continue; }
+      try { item = JSON.parse(line); } catch { if (requireComplete) return null; continue; }
       const at = Date.parse(item?.timestamp);
       if (item?.schema === 'mobile-coder.log.v1' && item.attributes?.sessionID === sessionId &&
           at >= start && at <= end) records.push({ ...item, at });
@@ -62,6 +68,59 @@ async function matchingLines(file, maxBytes, sessionId, start, end, signal) {
   } finally {
     await handle.close();
   }
+}
+
+// A backend waiting-stage cancellation has no worker "request started".
+// Only correlate a unique preparation inside the original HTTP transaction.
+export function matchWaitingCancellation(streams, sessionId, receipt, stopAt) {
+  const records=streams.flat().filter(e=>e.attributes.sessionID===sessionId &&
+    e.attributes.process_role==='backend' && e.at>=Math.floor(receipt.started_at));
+  const bridge=records.filter(e=>e.service==='session.multi-process-bridge');
+  const starts=bridge.filter(e=>e.message==='prompt preparation started');
+  const ends=bridge.filter(e=>e.message==='prompt ended');
+  const [start]=starts, [end]=ends;
+  if (starts.length!==1 || ends.length!==1 || !(start.at<=Math.ceil(receipt.response_at)) ||
+      !/^[0-9A-Z]{26}$/.test(start.attributes.requestID??'') ||
+      end.attributes.requestID!==start.attributes.requestID || end.attributes.stage!=='waiting' ||
+      end.attributes.category!=='cancelled' || end.attributes.error_name!=='AbortError' ||
+      !(end.at>=Math.floor(stopAt) && stopAt>=receipt.response_at) ||
+      bridge.some(e=>['prompt sent','prompt completed'].includes(e.message)) ||
+      records.some(e=>e.at>=end.at && e.service==='session.manager' &&
+        ['worker start','worker spawn','worker start failed, retrying'].includes(e.message))) return null;
+  const cancels=bridge.filter(e=>e.message==='cancel started');
+  const [cancel]=cancels;
+  if (cancels.length!==1 || cancel.at<Math.floor(stopAt) ||
+      !Number.isSafeInteger(cancel.attributes.workerPid) || cancel.attributes.workerPid<=0 ||
+      !cancel.attributes.requestID || cancel.attributes.count!==0) return null;
+  const {workerPid,requestID}=cancel.attributes;
+  const finished=bridge.find(e=>e.message==='cancel ended' && e.attributes.requestID===requestID &&
+    e.attributes.workerPid===workerPid && e.at>=cancel.at);
+  if (!finished) return null;
+  const failed=bridge.some(e=>e.message==='cancel confirmation failed' && e.attributes.requestID===requestID);
+  const recycle=bridge.find(e=>e.message==='worker recycled' && e.attributes.workerPid===workerPid && e.at>=finished.at);
+  const exited=records.find(e=>e.service==='session.manager' && e.message==='worker exited unexpectedly' &&
+    e.attributes.pid===workerPid && e.at>=cancel.at);
+  if (failed && (!recycle || !exited)) return null;
+  const sequence=[start,end,cancel,finished,...(failed?[recycle,exited]:[])];
+  if (!streams.some(stream=>sequence.every(e=>stream.includes(e)))) return null;
+  return {requestId:start.attributes.requestID,workerPid,endedAt:end.at,
+    workerState:failed?'recycled-and-exited':'cancel-confirmed',workerEndedAt:failed?exited.at:finished.at};
+}
+
+export async function readWaitingCancellation({product,accountId,turn,receipt,stopAt,signal}) {
+  const root=logRoot(product,accountId);
+  if (!root || !/^ses_[\w-]+$/.test(turn.sessionId??'')) return null;
+  const since=Math.floor(receipt.started_at);
+  const files=await recentLogs(path.join(root,'production','server','sdk'),'backend',since,signal);
+  if (!files.length || files.length>3) return null;
+  const streams=[];
+  for (const {file} of files) {
+    const records=await matchingLines(file,4*1024*1024,turn.sessionId,since,Date.now(),signal,true);
+    if (!records) return null;
+    streams.push(records);
+  }
+  signal?.throwIfAborted();
+  return matchWaitingCancellation(streams,turn.sessionId,receipt,stopAt);
 }
 
 function failedPrompt(streams, turn) {

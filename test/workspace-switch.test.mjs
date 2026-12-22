@@ -140,6 +140,24 @@ function workspaceFixture({peerTimeouts=0,leaveOnTimeout=false,backgroundError,r
     get route(){return route;},get peerProbes(){return peerProbes;},get returnWrites(){return returnWrites;} };
 }
 
+test('INT-04 lets Coder retry startup beyond 30s inside the original turn deadline', async t => {
+  const fixture=workspaceFixture();
+  fixture.context.job.timeout_s=180;
+  const initial=fixture.t.started_at;
+  const original=fixture.context.readEngine;
+  let shifted=false;
+  t.mock.method(Date,'now',()=>initial+(shifted ? 34_000 : 0));
+  fixture.context.readEngine=async (...args)=>{
+    shifted=true;
+    return original(...args);
+  };
+  await fixture.run();
+  const evidence=fixture.context.row.scenario_evidence.workspace;
+  assert.equal(evidence.accepted_at-initial,34_000);
+  assert.equal(evidence.accept_deadline_at,initial+180_000);
+  assert.deepEqual(fixture.routes,[routeB,routeA]);
+});
+
 test('INT-04 waits for the original message and both correlated lists while retrying a read-only timeout', async () => {
   const fixture=workspaceFixture({peerTimeouts:1});
   await fixture.run();

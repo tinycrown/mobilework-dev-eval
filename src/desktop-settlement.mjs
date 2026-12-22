@@ -39,6 +39,75 @@ export function syncRecoveryActions(turn, workspaceId, requests) {
   if (actions.length) turn.recovery_actions = actions;
 }
 
+// A stop can race Coder startup before even the first user message is
+// persisted. This path only releases the transition lock, never grades a reply.
+export function pendingStartupStop(row) {
+  const turn=row.turns?.[0];
+  return row.turns?.length===1 && turn.status==='timeout' && turn.stop_requested===true &&
+    Number.isFinite(turn.stop_attempted_at) && turn.submission_http_status===204 &&
+    turn.submission_correlation==='http+dom' && !turn.submission_receipt_mismatch &&
+    turn.desktop_submit_state==='attempted' && !turn.question_timeout && !turn.abortReceipt &&
+    !turn.retry_recovery && !turn.later_session_turn_pending && !turn.engine_terminal_observed_at &&
+    !turn.assistant_message_id && !turn.engine_user_message_observed_at;
+}
+
+function startupStopReceipts(row, requests) {
+  if (!pendingStartupStop(row)) return null;
+  const turn=row.turns[0], ws=row.workspaceId;
+  const receipt=findAcceptedPromptRequest(requests,ws,turn);
+  if (!receipt || receipt.request_id!==turn.submit_request_id ||
+      !(receipt.response_at>=receipt.started_at && receipt.response_at<=turn.stop_attempted_at)) return null;
+  const prefix='/workspace/'+encodeURIComponent(ws)+'/mobilecoder/session/'+encodeURIComponent(turn.sessionId)+'/';
+  const writes=requests.filter(r=>r.method==='POST' && r.started_at>=turn.submitted_at &&
+    r.workspaceId===ws && r.path?.startsWith(prefix));
+  const abort=writes.find(r=>r.path===prefix+'abort');
+  if (writes.length!==2 || !abort?.request_id || abort.http_status!==200 ||
+      !(abort.started_at>=turn.stop_attempted_at && abort.response_at>=abort.started_at)) return null;
+  // Always rebuild from this network snapshot. A previous observed action
+  // may still be retained on the turn for reporting.
+  const observed={sessionId:turn.sessionId,messageID:turn.messageID,submitted_at:turn.submitted_at};
+  syncRecoveryActions(observed,ws,requests);
+  const [stop]=observed.recovery_actions??[];
+  if (observed.recovery_actions?.length!==1 || stop.action!=='stop' || !stop.requestId ||
+      stop.httpStatus!==202 || !(stop.startedAt>=turn.stop_attempted_at && stop.responseAt>=stop.startedAt) ||
+      requests.some(r=>r.method==='POST' && r.started_at>=turn.submitted_at &&
+        r.path?.startsWith('/workspace/'+encodeURIComponent(ws)+'/run-recovery/'+encodeURIComponent(turn.sessionId)+'/') &&
+        r.request_id!==stop.requestId)) return null;
+  return {receipt,stop,abort};
+}
+
+export async function observeStartupStop({row,requests,messages,readEvidence,signal,now=Date.now}) {
+  const turn=row.turns[0];
+  const previous=turn.startup_stop_candidate;
+  delete turn.startup_stop_candidate;
+  const receipts=startupStopReceipts(row,requests);
+  if (!receipts || !Array.isArray(messages) || messages.length!==0) return false;
+  const {receipt,stop,abort}=receipts;
+  const {worker,snapshot,surface}=await readEvidence(receipt,stop.startedAt);
+  signal.throwIfAborted();
+  const current=startupStopReceipts(row,requests);
+  if (!worker || !surface?.stopped || surface.pending || snapshot?.session?.id!==turn.sessionId ||
+      snapshot.status?.type!=='idle' || !Array.isArray(snapshot.messages) || snapshot.messages.length ||
+      current?.receipt.request_id!==receipt.request_id || current.stop.requestId!==stop.requestId ||
+      current.abort.request_id!==abort.request_id) return false;
+  const key=[row.workspaceId,turn.sessionId,turn.messageID,receipt.request_id,stop.requestId,
+    abort.request_id,worker.requestId,worker.workerPid,worker.endedAt,worker.workerEndedAt].join(':');
+  const at=now();
+  if (previous?.key!==key || at-previous.at>10000 || at<previous.at) {
+    turn.startup_stop_candidate={key,at};
+    return false;
+  }
+  if (at-previous.at<2000) {
+    turn.startup_stop_candidate=previous;
+    return false;
+  }
+  turn.startup_stop_settlement={status:'cancelled-before-dispatch',worker,
+    submitRequestId:receipt.request_id,stopRequestId:stop.requestId,abortRequestId:abort.request_id,
+    firstIdleAt:previous.at,confirmedAt:at};
+  turn.desktop_submit_state='settled';
+  return true;
+}
+
 function idleWithoutAssistant(snapshot, turn) {
   if (snapshot?.session?.id !== turn.sessionId || snapshot.status?.type !== 'idle' ||
       !Array.isArray(snapshot.messages)) return false;

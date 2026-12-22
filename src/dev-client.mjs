@@ -6,8 +6,8 @@ import {clearFailedDraft,exerciseDesktopJob,inventory,recoverStalledWorkspace,re
 import {createNetworkObserver,desktopTransitionGuard,exactDesktopTerminal,hasActiveLaterSessionTurn,measureDesktopStage,observeEngine,operationIdHeader,pendingDesktopNavigation,pendingDesktopReplyRecovery,readLateDesktopReply,readSubmissionOperationId,reconcileDesktopReply,recordDesktopPromptRequest,recordResultVerification,turnProgressFingerprint} from './dev-observation.mjs';
 import {cleanText,errorDetail} from './storage.mjs';
 import {findPromptReceipt} from './submission-receipt.mjs';
-import {failureSurface,observeFailedAttempt,ownsStalledTool,productFailureError} from './desktop-settlement.mjs';
-import {readWorkerFailure} from './worker-failure.mjs';
+import {failureSurface,observeFailedAttempt,observeStartupStop,ownsStalledTool,pendingStartupStop,productFailureError} from './desktop-settlement.mjs';
+import {readWorkerFailure,readWaitingCancellation} from './worker-failure.mjs';
 import {readSessionQuestions,reconcileQuestionReplies} from './question-assist.mjs';
 import {cleanupQuestion} from './question-timeout.mjs';
 import {firstSendCapture} from './desktop-send-capture.mjs';
@@ -480,6 +480,23 @@ export async function connectDev(config,{signal=new AbortController().signal,att
           if (!list || list.pending.some(q=>q.sessionID===turn.sessionId)) return false;
         }
         if (turn && !terminal) {
+          if (!navigation && pendingStartupStop(row) && pendingSubmission?.row===row &&
+              createdWorkspaces.has(row.workspaceId)) {
+            const route='#/workspace/'+encodeURIComponent(row.workspaceId)+'/session/'+encodeURIComponent(turn.sessionId);
+            const args=[route,turn.messageID].map(v=>JSON.stringify(v)).join(',');
+            const settled=await observeStartupStop({row,requests:pendingSubmission.rows,messages,signal:local,
+              readEvidence:async (receipt,stopAt)=>{
+                const worker=await readWaitingCancellation({product:config.product,accountId:api.binding[1],
+                  turn,receipt,stopAt,signal:local});
+                if (!worker) return {};
+                const url='/workspace/'+encodeURIComponent(row.workspaceId)+'/sessions/'+encodeURIComponent(turn.sessionId)+'/snapshot';
+                const snapshot=await currentApi.request('GET',url,undefined,local);
+                const surface=await evaluateReadOnly(client,'('+failureSurface.toString()+')('+args+')',{signal:local});
+                pendingSubmission.sample?.();
+                return {worker,snapshot:snapshot?.item,surface};
+              }});
+            return settled && !desktopTransitionGuard(row.turns,row);
+          }
           if (late && pendingSubmission?.row===row && createdWorkspaces.has(row.workspaceId) &&
               recovery?.turn===turn && !navigation && row.status==='timeout' && job.permission_mode==='full' &&
               !job.scenario_id && !job.special_driver && Array.isArray(messages) &&
@@ -898,6 +915,7 @@ export async function connectDev(config,{signal=new AbortController().signal,att
                 turn.desktop_submit_state!=='not-submitted'&&!turn.later_session_turn_pending&&
                 !['APPROVAL_UI_IDENTITY_UNVERIFIED','WORKSPACE_CONNECTION_LOST'].includes(e.code)&&!turn.abortReceipt&&
                 !turn.engine_terminal_observed_at&&turn.submission_correlation!=='ambiguous-http'&&!lateReplyPending){
+              turn.stop_attempted_at=Date.now();
               try{turn.stop_requested=await stopOwnTurn(diagnosticClient(),row,turn);}catch(err){diagnostics.push('stop: '+cleanText(err.message));}
             }
           }
