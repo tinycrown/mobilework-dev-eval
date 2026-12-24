@@ -520,7 +520,9 @@ export function createNetworkObserver(onEvent) {
         if(tracked.verifiedUrl)readHeader(tracked,'extra',p.headers);
         else {
           const h=normalizedHeaders(p.headers);
-          tracked.extra={ [operationIdHeader]:h[operationIdHeader], 'x-mobilework-run-recovery':recoveryFromHeaders(h) };
+          tracked.extra={ [operationIdHeader]:h[operationIdHeader],
+            'x-mobilework-run-recovery':h['x-mobilework-run-recovery'],
+            'x-openwork-run-recovery':h['x-openwork-run-recovery'] };
         }
       }
       if(method==='Network.responseReceived'){

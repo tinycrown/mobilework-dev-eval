@@ -132,7 +132,8 @@ test('an opt-in Node submit preserves the authoritative 204 response receipt', a
       res.end('{}');
       return;
     }
-    if(req.url==='/legacy')res.writeHead(204,{'X-MW-Operation-Id':'client-placeholder'});
+    if(req.url==='/session/ses_test/prompt_async')res.writeHead(204,{'X-MobileWork-Run-Recovery':'paused-active-run'});
+    else if(req.url==='/legacy')res.writeHead(204,{'X-MW-Operation-Id':'client-placeholder'});
     else res.writeHead(204,{'X-MW-Operation-Id':operationId});
     res.end();
   }).listen(0,'127.0.0.1');
@@ -148,6 +149,9 @@ test('an opt-in Node submit preserves the authoritative 204 response receipt', a
   });
   assert.deepEqual(await api.requestPromptReceipt('/legacy',{}),{
     status:204,operationId:null,operation_id_source:null,
+  });
+  assert.deepEqual(await api.requestPromptReceipt('/session/ses_test/prompt_async',{}),{
+    status:204,operationId:null,operation_id_source:null,operation_header:{direct:'absent'},run_recovery:'paused-active-run',
   });
   await assert.rejects(api.requestPromptReceipt('/rejected',{}),error=>error.httpStatus===409);
 });
@@ -442,6 +446,7 @@ document.querySelector('[aria-label=运行任务]').onclick=async()=>{
 
 for(const [scenario,title] of [
   ['plain','existing hidden Electron target: register a test workspace, send two UI turns, join tool/network/visible evidence and detach'],
+  ['no-id','hidden Electron target: two headerless submissions preserve delivery and business but lack strict operation evidence'],
   ['first','hidden Electron target: answer two question pages in one POST, settle and continue the same session'],
   ['manual','hidden Electron target: independent question timeout stops only the owned turn and confirms cleanup'],
   ['late','hidden Electron target: approval after timeout uses one bound click, then confirms the original reply'],
@@ -575,7 +580,7 @@ for(const [scenario,title] of [
         pending={step,answer};
         sessions.push(step);
       }else sessions.push(answer);
-      res.writeHead(204,{'X-MW-Operation-Id':'op_'+String(n).repeat(64)});res.end();return;
+      res.writeHead(204,scenario==='no-id'?{}:{'X-MW-Operation-Id':'op_'+String(n).repeat(64)});res.end();return;
     }
     if(route.endsWith('/message')){
       const visible=lateQuestion && !settling ? sessions.filter(m=>m!==pending?.step) : sessions;
@@ -696,6 +701,18 @@ for(const [scenario,title] of [
     assert.equal(turn.stop_attempted_at,undefined);
     assert.equal(row.flow_recovery,undefined);
     assert.ok(turn.desktop_reply_readback.ended_at>=gaps[0].restored_at);
+  }
+  if(scenario==='no-id'){
+    assert.equal(row.grading.business,'passed');
+    assert.equal(row.grading.evidence,'partial');
+    assert.deepEqual(row.grading.submissions.map(s=>[s.delivery,s.operation]),[
+      ['confirmed','absent'],['confirmed','absent']]);
+    assert.ok(row.turns.every(t=>!t.operationId && t.desktop_reply_readback.status==='confirmed'));
+    const summary=JSON.parse(await readFile(path.join(result.dir,'run.json'),'utf8'));
+    assert.equal(summary.counts.operationIdAbsent,2);
+    assert.equal(summary.counts.deliveryConfirmed,2);
+    assert.equal(summary.cases[0].strictPassed,false);
+    return;
   }
   assert.equal(row.turns[1].operationId,'op_'+'2'.repeat(64));
   assert.equal(row.turns[1].operation_id_source,'response_header');

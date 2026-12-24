@@ -957,6 +957,11 @@ function updateHttpAcceptance(stage,turn){
     return;
   }
   if(turn.submission_http_status!==204)return;
+  if(turn.run_recovery==="reattached"){
+    stage.status="not-applicable";
+    stage.elapsed_ms=null;
+    return;
+  }
   stage.status="completed";
   const responseAt=turn.submission_http_response_at;
   if(Number.isFinite(responseAt) && responseAt>=turn.submitted_at)

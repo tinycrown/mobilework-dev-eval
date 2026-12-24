@@ -122,6 +122,7 @@ export function recordDirectReceipt(turn,workspaceId,receipt) {
     ...(Number.isFinite(receipt.response_at)?{response_at:receipt.response_at}:{}),
     partIds:turn.submitted_part_ids,operationId,operation_id_source:operationId?'response_header':null,engineMessageObserved:false};
   if(receipt.run_recovery)turn.submission_receipt.run_recovery=receipt.run_recovery;
+  if(receipt.operation_header)turn.submission_receipt.operation_header=receipt.operation_header;
   turn.submission_correlation='http';
   if(nonDispatch(receipt))return;
   turn.desktop_submit_state='accepted';

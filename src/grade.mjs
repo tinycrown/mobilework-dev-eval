@@ -10,7 +10,7 @@ import { findArtifact, receiptPaths } from './delivery-evidence.mjs';
 import { structuredChecks } from './structured-grading.mjs';
 import { observeWorkBuddyOutput } from './workbuddy-output.mjs';
 import { attachmentClaims, attachmentStats } from './ops-attachment.mjs';
-import { findAcceptedPromptRequest, findPromptReceipt, findRoundReceipts, submissionReceiptLabel } from './submission-receipt.mjs';
+import { describeSubmission, engineUserBound, findAcceptedPromptRequest, findPromptReceipt, findRoundReceipts, operationLabels, submissionReceiptLabel } from './submission-receipt.mjs';
 
 const exec = promisify(execFile);
 const officeAudit = fileURLToPath(new URL('./office_audit.py',import.meta.url));
@@ -487,7 +487,22 @@ async function checkConversationEngine(job,row,turns,inputFingerprints) {
   return engineResult(checks,'engine-terminal-receipt');
 }
 
-function evidenceGaps(job,row,turns) {
+async function submissionEvidence(job,row,turns) {
+  const observations=[];
+  for(const [i,turn] of turns.entries()){
+    let info=describeSubmission(row,turn);
+    // Pre-upgrade recordings lack the live exact-user marker. Bind only through
+    // the hashed snapshot, matching server request and terminal assistant parent.
+    if(info.delivery==='unconfirmed' && !engineUserBound(turn) && !turn.submitted_message_id &&
+        await verifiedEngineReceipt(job,row,turn,i+1)){
+      info.delivery=info.recovery==='reattached'?'reattached':'confirmed';
+    }
+    observations.push(info);
+  }
+  return observations;
+}
+
+function evidenceGaps(job,row,turns,submissions) {
   const gaps=[];
   if (!row.workspaceId) gaps.push('workspaceId');
   if (!job.run_id || (row.run_id!==job.run_id)) gaps.push('caseExecutionId');
@@ -499,9 +514,13 @@ function evidenceGaps(job,row,turns) {
     }
     const requests=row.workspace_network ?? t.network ?? [];
     if (!findPromptReceipt(requests,row.workspaceId,t)) {
-      const accepted=findAcceptedPromptRequest(requests,row.workspaceId,t);
-      if(accepted)gaps.push(prefix+'已找到 HTTP 204，缺有效响应头 operationId');
-      gaps.push(prefix+'同用户消息的 HTTP 204 操作回执');
+      const {delivery,recovery,operation}=submissions[i];
+      const receipt=prefix+'同用户消息的 HTTP 204 操作回执';
+      if(delivery==='not-dispatched')gaps.push(prefix+'HTTP 204 未确认新投递（'+recovery+'）');
+      else if(delivery==='ambiguous')gaps.push(receipt+'归属冲突');
+      else if(recovery==='reattached' && delivery!=='reattached')gaps.push(receipt+'接回原轮缺少引擎消息核对');
+      else if(operation==='unobserved')gaps.push(receipt);
+      else gaps.push(receipt+'（operationId '+operationLabels[operation]+'）');
     }
     if (!t.text || !t.visible_text) gaps.push(prefix+'引擎及窗口正文');
     if (!Array.isArray(t.tools) || t.tools.some(x=>!x.callId || !x.status)) gaps.push(prefix+'工具调用清单/终态');
@@ -1157,16 +1176,22 @@ export async function gradeCase(job,row,{rescanHistoricalOutputs=false}={}) {
   }
   if(job.special_driver) return gradeSpecial(job,row);
   const turns=Array.isArray(row.turns)?row.turns:[];
-  const missing=evidenceGaps(job,row,turns);
+  const submissions=await submissionEvidence(job,row,turns);
+  const missing=evidenceGaps(job,row,turns,submissions);
   const receipts=findRoundReceipts(row,job.prompts.length);
-  if(!receipts && turns.length===job.prompts.length) missing.push(submissionReceiptLabel);
+  // One diagnostic per missing turn. Only add a cross-round issue for reused IDs.
+  if(!receipts && turns.length===job.prompts.length && turns.length>0 &&
+      turns.every(t=>findPromptReceipt(row.workspace_network??t.network??[],row.workspaceId,t)))
+    missing.push('不同轮次复用了同一操作回执 operationId');
   const reported=turns.some(t=>t.submitted_at || t.sessionId);
   const checks=[];
   const observations=[];
   let engineGrade;
   let assetChecks;
   const inputFingerprints=()=>assetChecks??=checkInputFingerprints(job);
-  const complete=turns.length>0 && turns.length===job.prompts.length && turns.every(t=>t.status==='completed');
+  // A late recovery header may disqualify an apparently completed DOM turn.
+  const complete=turns.length>0 && turns.length===job.prompts.length && turns.every(t=>t.status==='completed') &&
+    !submissions.some(s=>s.delivery==='not-dispatched' || (s.recovery==='reattached' && s.delivery!=='reattached'));
   const manualReview=!complete || row.status!=='completed' ? [] :
     job.case_id==='OPS-C03'
       ? [{label:'复盘结论与原始事实、未决事项逐项对应',status:'pending',artifact:'处置复盘.md'}]
@@ -1216,7 +1241,7 @@ export async function gradeCase(job,row,{rescanHistoricalOutputs=false}={}) {
   const business=checks.some(c=>c.status==='failed')?'failed':
     row.status==='completed' && checks.length && checks.every(c=>c.status==='passed')?'passed':'unverified';
   return {business,evidence:!reported?'missing':missing.length?'partial':'complete',checks,
-    evidenceChecks:[check(submissionReceiptLabel,receipts?true:null)],missing,...engineGrade,
+    submissions,evidenceChecks:[check(submissionReceiptLabel,receipts?true:null)],missing,...engineGrade,
     ...(observations.length ? {observations} : {}),
     ...(manualReview.length ? {manualReview} : {})};
 }

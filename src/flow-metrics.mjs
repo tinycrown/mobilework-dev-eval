@@ -52,6 +52,8 @@ function directAcceptedReceipt(row, turn) {
 function acceptance(turn, channel, request, directReceipt, missing) {
   if(nonDispatch(turn) || nonDispatch(turn.submission_receipt))
     return absent('not-applicable','prompt-not-dispatched','run-recovery');
+  if (turn.run_recovery==='reattached' || request?.run_recovery==='reattached' || directReceipt?.run_recovery==='reattached')
+    return absent('not-applicable','prompt-reattached','run-recovery');
   if (channel === 'desktop') {
     const source = 'cdp-prompt-http-204';
     if (request) {
@@ -168,8 +170,11 @@ function turnMetrics(row, turn, index) {
   const timeoutAborted = turn.status === 'timeout' &&
     (Boolean(turn.stop_requested) || turn.desktop_settlement_readback?.engine_error === true || /MessageAbortedError/i.test(turn.reason ?? ''));
   const stalledAborted = turn.status === 'failed' && Boolean(turn.stalled_approval);
-  const notDispatched=turn.desktop_submit_state==='not-submitted' && turn.desktop_rejection?.code==='DESKTOP_RESEND_NOT_DISPATCHED';
-  const noRequest=absent('not-applicable','resend-not-dispatched');
+  const recovery=turn.run_recovery ?? request?.run_recovery ?? turn.submission_receipt?.run_recovery;
+  const notDispatched=Boolean(recovery) || (turn.desktop_submit_state==='not-submitted' &&
+    turn.desktop_rejection?.code==='DESKTOP_RESEND_NOT_DISPATCHED');
+  const noRequest=absent('not-applicable',recovery==='reattached'?'prompt-reattached':
+    recovery?'prompt-not-dispatched':'resend-not-dispatched');
   const failedRequest = request && !bound && turn.desktop_submit_state==='settled' && turn.product_failure?.worker;
   return {
     index:turn.index ?? index+1, status:turn.status, channel, ids,

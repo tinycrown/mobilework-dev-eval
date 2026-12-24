@@ -182,7 +182,10 @@ export async function serverApi(client, signal, waitMs, startupScope=signal) {
     }
     const readReceipt=()=>{
       const recovery=r.status===204 && route.endsWith('/prompt_async') ? recoveryFromHeaders(r.headers) : null;
-      const result={status:r.status,...readSubmissionOperationId(r.status,r.headers.get(operationIdHeader))};
+      const id=r.headers.get(operationIdHeader);
+      const result={status:r.status,...readSubmissionOperationId(r.status,id)};
+      if(r.status===204 && route.endsWith('/prompt_async'))
+        result.operation_header={direct:id===null?'absent':result.operationId?'valid':'invalid'};
       if(recovery)result.run_recovery=recovery;
       return result;
     };

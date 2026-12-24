@@ -1,3 +1,4 @@
+import { describeSubmission, deliveryLabels, operationLabels } from './submission-receipt.mjs';
 import path from 'node:path';
 import { renderWorkerPerf } from './worker-perf.mjs';
 import { kernelLines } from './worker-kernel-analysis.mjs';
@@ -52,6 +53,9 @@ function finalDesktopReadback(turn) {
 
 export function present(row) {
   const turns = row.turns || [];
+  const submissions=row.transport==='local' || row.case_id==='FLOW-SESSION-LOOPBACK' ? [] :
+    turns.flatMap((turn,i)=>turn.submitted_at || turn.submission_correlation ?
+      [row.grading?.submissions?.[i] ?? describeSubmission(row,turn)] : []);
   const tools = Array.isArray(row.special?.toolExecutions) ? row.special.toolExecutions.length :
     turns.reduce((sum, t) => sum + (t.tools?.length || 0), 0);
   const strictPassed=passesStrictCase(row);
@@ -89,7 +93,9 @@ export function present(row) {
   if (verificationStatus==='failed') verificationReason=checkFailure ?? '业务断言失败';
   if (verificationStatus==='unverified') {
     const reviewReason=pendingReview ? ['待人工复核',pendingReview.label].filter(Boolean).join(' ') : null;
-    verificationReason=firstMissing ?? reviewReason ?? firstUnverified ??
+    const official=row.grading?.checks?.find(item=>item.label==='WorkBuddy 官方评分' && item.status==='unverified');
+    verificationReason=(official ? [official.label,official.detail].filter(Boolean).join(' · ') : null) ??
+      firstMissing ?? reviewReason ?? firstUnverified ??
       (business==='passed' && evidence!=='complete' ? '证据不足' : null);
   }
   const flowDiagnostic=row.error?.message ?? row.blockedReason ?? row.reason ?? null;
@@ -118,6 +124,7 @@ export function present(row) {
     flowCompleted, autoApprovalPassed, approvalAssisted, questionAssisted, businessPassed, strictPassed,
     ...(desktopRouteUnconfirmed ? { desktopRouteUnconfirmed } : {}),
     business, evidence, verificationStatus, verificationReason, turns: turns.length, tools,
+    ...(submissions.length?{submissions}:{}),
     elapsedMs: row.started_at && row.ended_at ? row.ended_at - row.started_at : null,
     started:row.started_at!=null,
     ...(approvalAssists.length ? { approvalAssists } : {}),
@@ -178,7 +185,14 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
   const flowCompleted=cases.filter(c=>c.flowStatus==='completed').length;
   const flowMetrics = summarizeFlowMetrics(rows);
   const modelEfficiency = await summarizeRunModelEfficiencyFromDisk(rows, dir);
+  const submissions=cases.flatMap(c=>c.submissions??[]);
   const result = {...state, cases, flowMetrics, modelEfficiency, counts: {
+    submissionTurns:submissions.length,
+    deliveryConfirmed:submissions.filter(s=>s.delivery==='confirmed').length,
+    reattached:submissions.filter(s=>s.delivery==='reattached').length,
+    notDispatched:submissions.filter(s=>s.delivery==='not-dispatched').length,
+    operationIdConfirmed:submissions.filter(s=>s.operation==='valid').length,
+    operationIdAbsent:submissions.filter(s=>s.operation==='absent').length,
     total: cases.length, completed:flowCompleted, flowCompleted,
     verificationPassed: cases.filter(c=>c.verificationStatus==='passed').length,
     verificationFailed: cases.filter(c=>c.verificationStatus==='failed').length,
@@ -479,18 +493,24 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
     .filter(row => row.transport !== 'local' && row.case_id !== 'FLOW-SESSION-LOOPBACK')
     .flatMap(row => (row.turns ?? [])
       .filter(turn => turn.submission_correlation || turn.submitted_at)
-      .map(turn => ({ caseId: row.case_id, turn })));
+      .map(turn => ({ caseId: row.case_id, turn,
+        info:row.grading?.submissions?.[row.turns.indexOf(turn)] ?? describeSubmission(row,turn) })));
   if (desktopTurns.length) {
-    lines.push('', '## 桌面回合观测', '',
-      '| 用例 | 回合 | HTTP 受理 | 响应操作 ID | 引擎用户消息 | 引擎终态 | 桌面会话路由 | 桌面用户消息 | 桌面正文首帧 | CDP 读取超时 | 请求模型 | 客户端拦截 | 桌面最终正文确认 |',
-      '| --- | ---: | --- | --- | --- | --- | --- | --- | --- | ---: | --- | --- | --- |');
+    const counts=result.counts;
+    lines.push('', '## 提交回执统计', '',
+      '共 '+counts.submissionTurns+' 轮，原消息已投递 '+counts.deliveryConfirmed+' 轮，接回原轮 '+counts.reattached+
+      ' 轮，未确认新投递 '+counts.notDispatched+' 轮。有效响应操作 ID '+counts.operationIdConfirmed+
+      ' 轮，响应未返回操作 ID '+counts.operationIdAbsent+' 轮。投递核对和操作 ID 严格验收分别统计。','',
+      '## 桌面回合观测','',
+      '| 用例 | 回合 | HTTP 响应 | 响应操作 ID | 引擎用户消息 | 引擎终态 | 桌面会话路由 | 桌面用户消息 | 桌面正文首帧 | CDP 读取超时 | 请求模型 | 客户端拦截 | 桌面最终正文确认 | 投递核对 | 恢复状态 |',
+      '| --- | ---: | --- | --- | --- | --- | --- | --- | --- | ---: | --- | --- | --- | --- | --- |');
     const observed = at => at ? '已观察' : '待核验';
-    for (const { caseId, turn } of desktopTurns) {
+    for (const { caseId, turn, info } of desktopTurns) {
       const receipt = turn.submission_http_status === 204 && turn.submission_late_receipt_at ? '204（迟到回填）' : turn.submission_http_status;
       const direct=turn.submit_channel==='desktop-loopback-engine';
       const desktopOnly=at=>direct ? '—（直连引擎）' : observed(at);
       lines.push('| ' + [caseId, turn.index, receipt ?? '待核验',
-        turn.operationId && turn.operation_id_source === 'response_header' ? '已采到' : '待核验',
+        info.operation==='unobserved' && !turn.operation_header ? '待核验' : operationLabels[info.operation],
         observed(turn.engine_user_message_verified_at??turn.engine_user_message_observed_at),
         turn.product_failure ? '已确认请求失败' : turn.desktop_settlement_readback ? '已补读终态' : observed(turn.engine_terminal_verified_at??turn.engine_terminal_observed_at),
         desktopOnly(turn.desktop_session_route_observed_at),
@@ -498,7 +518,7 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
         direct ? null : turn.cdp_read_timeouts ?? 0,
         turn.requested_model ? turn.requested_model.providerID + '/' + turn.requested_model.modelID : '待核验',
         turn.desktop_rejection?.code ?? '',
-        direct ? '—（直连引擎）' : finalDesktopReadback(turn)].map(cell).join(' | ') + ' |');
+        direct ? '—（直连引擎）' : finalDesktopReadback(turn),deliveryLabels[info.delivery],info.recovery??'—'].map(cell).join(' | ') + ' |');
     }
   }
   const firstSendTurns = desktopTurns.filter(({turn})=>turn.desktop_submit_state);
@@ -528,7 +548,7 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
       const create = turn.create_session_http;
       lines.push('| ' + [caseId, turn.index, elapsed(turn.submitted_at,create?.started_at), create?.http_status,
         elapsed(create?.started_at,create?.response_at),
-        turn.submission_http_status===204 ? elapsed(turn.submitted_at,turn.submission_http_response_at) : null,
+        !turn.run_recovery && turn.submission_http_status===204 ? elapsed(turn.submitted_at,turn.submission_http_response_at) : null,
         turn.submission_wait_checkpoint_at ? '已到检查点，继续观测原轮' : '—'].map(cell).join(' | ') + ' |');
     }
   }

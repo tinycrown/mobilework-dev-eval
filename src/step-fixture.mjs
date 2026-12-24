@@ -50,6 +50,11 @@ const replacements = new Set([
   '@/react-app/domains/settings/mobilework/components/issue-feedback-host',
 ]);
 
+export function fixtureZhLocale(app) {
+  const local=path.join(app,'src/i18n/locales/zh.ts');
+  return existsSync(local) ? local : path.resolve(app,'../../packages/host-platform/src/i18n/locales/zh.ts');
+}
+
 export async function buildFixture(clientRoot, directory) {
   const app = path.join(clientRoot,'apps/app');
   const req = createRequire(path.join(app, 'package.json'));
@@ -64,9 +69,7 @@ export async function buildFixture(clientRoot, directory) {
   }
   const channel=optional(channelFile);
   const version=optional(path.join(clientRoot,'constants.json'))?.productVersion??req('./package.json').version;
-  const zhLocaleImport = existsSync(path.join(app, 'src/i18n/locales/zh.ts'))
-    ? './src/i18n/locales/zh'
-    : '../../packages/host-platform/src/i18n/locales/zh';
+  const zhLocaleImport = fixtureZhLocale(app);
   const result = await build({
     stdin:{contents:entry, resolveDir:app, loader:'tsx'}, absWorkingDir:app,
     bundle:true, platform:'browser', jsx:'automatic', metafile:true, write:false, logLevel:'silent',
@@ -94,7 +97,10 @@ export async function buildFixture(clientRoot, directory) {
     }}]
   });
   const candidates = new Set();
-  for (const file of Object.keys(result.metafile.inputs).filter(f => /^src\/.*\.tsx$/.test(f))) {
+  // The 1.3 shell re-exports dialogs from host-platform. Include their actual
+  // bundled sources so overlays and hit testing use the same utility classes.
+  for (const file of Object.keys(result.metafile.inputs).filter(f =>
+    /^(?:src|\.\.\/\.\.\/packages\/host-platform\/src)\/.*\.tsx?$/.test(f))) {
     const source = await readFile(path.join(app,file),'utf8');
     for (const word of source.match(/[^\s"'`{}]+/g) || []) candidates.add(word);
   }
@@ -103,7 +109,9 @@ export async function buildFixture(clientRoot, directory) {
     .replace(/^@(import|config)\s+[^;]+;/gm,'');
   const colorsImport = existsSync(path.join(app, 'src/styles/colors.css'))
     ? '../styles/colors.css'
-    : '../../../../packages/host-platform/src/styles/colors.css';
+    : existsSync(path.resolve(base,'../../../../packages/host-platform/src/styles/workspace.css'))
+      ? '../../../../packages/host-platform/src/styles/workspace.css'
+      : '../../../../packages/host-platform/src/styles/colors.css';
   const compiler = await compile('@import "tailwindcss" source(none);\n@import ' + JSON.stringify(colorsImport) + ';\n' + styles,
     {base, onDependency() {}});
   // Vite normally serves static navigation icons from public/.

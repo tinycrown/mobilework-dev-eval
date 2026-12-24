@@ -973,3 +973,33 @@ test("fatal connection errors and cancellation still end post-submit observation
   client.send=async()=>{abort.abort(reason);throw cdpTimeout();};
   await assert.rejects(readSubmittedTurnDom(client,abort.signal,{},()=>null),e=>e===reason);
 });
+
+test("an explicitly absent operation ID allows read-only waiting on the exact engine user", async t => {
+  const startedAt=Date.now();
+  t.mock.timers.enable({apis:["Date"],now:startedAt});
+  const fixture=await desktopFixture(t,{terminalOnFirstRead:true,jobTimeoutSec:180,
+    posts:[{operation_header:{response:"absent",extra:"absent"}}],
+    visualReply({attempt}) {
+      t.mock.timers.setTime(startedAt+(attempt===1?61000:64000));
+      return {text:attempt===1?"":"收到",stopped:true};
+    },
+  });
+  await fixture.run();
+  const turn=fixture.row.turns[0];
+  assert.equal(fixture.submits,1);
+  assert.equal(turn.engine_user_binding.messageID,turn.messageID);
+  assert.equal(turn.desktop_reply_readback.status,"confirmed");
+  assert.equal(turn.desktop_reply_readback.uses_case_deadline,true);
+  assert.equal(turn.operationId,null);
+});
+
+for (const [reason,code] of [["paused-active-run","PROMPT_PAUSED"],["stopped","PROMPT_STOPPED"]]) {
+  test("a 204 with "+reason+" ends desktop submission without resending or waiting for an unrelated answer",async t=>{
+    const fixture=await desktopFixture(t,{posts:[{run_recovery:reason}],terminalOnFirstRead:true});
+    await assert.rejects(fixture.run(),error=>error.blocked && error.code===code);
+    assert.equal(fixture.submits,1);
+    assert.equal(fixture.row.turns[0].run_recovery,reason);
+    assert.equal(fixture.row.turns[0].operationId,null);
+    assert.equal(fixture.row.turns[0].desktop_reply_readback,undefined);
+  });
+}

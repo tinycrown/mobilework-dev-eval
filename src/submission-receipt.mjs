@@ -59,6 +59,7 @@ export function findAcceptedPromptRequest(requests, workspaceId, turn) {
   const accepted=scopedPromptResponses(requests,workspaceId,turn).filter(r=>!nonDispatch(r));
   const [first, ...retries]=accepted;
   if (!first || !retries.every(request=>samePromptOperation(first,request))) return null;
+  if (turn.submit_request_id && !accepted.some(r=>r.request_id===turn.submit_request_id)) return null;
   return accepted.find(request=>request.request_id===turn.submit_request_id) ?? first;
 }
 
@@ -89,9 +90,9 @@ export function findReadablePrompt(requests,workspaceId,turn) {
   const strict=findPromptReceipt(requests,workspaceId,turn);
   if (strict) return strict;
   const req=findAcceptedPromptRequest(requests,workspaceId,turn);
+  // Missing collection is different from two independent observations of absence.
   if (!req || req.request_id!==turn.submit_request_id || !engineUserBound(turn) ||
-      turn.desktop_submit_state==='not-submitted' || req.operation_header?.conflict ||
-      Object.values(req.operation_header??{}).includes('invalid')) return null;
+      turn.desktop_submit_state==='not-submitted' || operationStatus(req)!=='absent') return null;
   return req;
 }
 
@@ -102,11 +103,40 @@ export function operationStatus(req) {
   if (header?.conflict) return 'conflict';
   if (responseOperationId(req)) return 'valid';
   if (Object.values(header??{}).includes('invalid')) return 'invalid';
-  if (header?.response==='absent' && header.extra==='absent') return 'absent';
+  if ((header?.response==='absent' && header.extra==='absent') ||
+      (req.status===204 && header?.direct==='absent')) return 'absent';
   return 'unobserved';
 }
 
 export const operationLabels={
   valid:'已采到',absent:'响应未返回',invalid:'响应格式无效',conflict:'回执冲突',
   unobserved:'未完整采集','not-applicable':'不适用',
+};
+
+// Evaluate delivery separately from the server's idempotency contract.
+// In particular, a request ID, DOM bubble or HTTP 204 alone proves neither.
+export function describeSubmission(row,turn) {
+  const requests=row.workspace_network ?? turn.network ?? [];
+  const scoped=scopedPromptResponses(requests,row.workspaceId,turn);
+  const accepted=findAcceptedPromptRequest(requests,row.workspaceId,turn);
+  const direct=turn.submit_channel==='desktop-loopback-engine' ? turn.submission_receipt : null;
+  const directBound=direct?.status===204 && row.workspaceId && direct.workspaceId===row.workspaceId &&
+    direct.sessionId===turn.sessionId && direct.messageID===turn.messageID && !turn.submission_receipt_mismatch;
+  const response=accepted ?? (directBound ? direct : scoped.find(r=>r.request_id===turn.submit_request_id) ??
+    (scoped.length===1?scoped[0]:null));
+  const recovery=response?.run_recovery ?? turn.run_recovery ?? null;
+  const denied=nonDispatch(response) || nonDispatch(turn);
+  const ambiguous=turn.submission_correlation==='ambiguous-http' || turn.submission_receipt_mismatch ||
+    (!accepted && !denied && scoped.length>0);
+  const bound=directBound ? direct.engineMessageObserved && turn.engine_user_message_verified_at :
+    accepted && accepted.request_id===turn.submit_request_id && engineUserBound(turn);
+  const delivery=ambiguous ? 'ambiguous' : denied ? 'not-dispatched' :
+    bound ? (recovery==='reattached'?'reattached':'confirmed') : 'unconfirmed';
+  const operation=ambiguous?'conflict':denied?'not-applicable':operationStatus(response);
+  return {turn:turn.index, delivery, recovery, operation};
+}
+
+export const deliveryLabels={
+  confirmed:'原消息已投递',reattached:'已接回原轮','not-dispatched':'未确认新投递',
+  ambiguous:'归属冲突',unconfirmed:'投递待核验',
 };

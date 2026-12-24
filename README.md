@@ -373,7 +373,14 @@ node src/main.mjs --all --plan --client-root $client
 
 产品未返回的操作 ID、模型调用 ID、span 或 token 会记录为缺失，CDP 请求号单独记录。若 dev 实例使用自定义 Electron 用户目录，可在配置中指定 `electronUserData` 的绝对路径，或用 `logFiles` 直接列出对应后台日志文件。
 
-会话提交的操作凭据来自工作区服务 204 响应中的 `X-MW-Operation-Id`。会话模块覆盖同一消息重试复用 ID、下一轮使用新 ID 和旧请求兼容；桌面及回环全链路分别核对首发和续问的响应 ID、会话与原用户消息。专家团专项将直连提交回执与持久化的同一用户消息核对后保存。
+### 提交回执与原轮投递
+
+`报告.md` 的「提交回执统计」和 `run.json` 的 `cases[].submissions` 分开记录投递、恢复状态和响应操作 ID。查看投递时请按回合核对，不要按 204 的次数计算题数。
+
+- 工作区服务的 `X-MW-Operation-Id` 是严格回执依据。首发和续问应返回不同 ID，同一消息重试应复用原 ID。缺失、格式错误、采集不完整和冲突分别记录。脚本不会用请求头、`requestId`、`messageID` 或 `traceId` 补造响应操作 ID。
+- 桌面端的 `responseReceived` 和 `responseReceivedExtraInfo` 均确认缺少操作 ID 时，只有唯一匹配本轮工作区、会话、原消息和提交请求的 204，且引擎已记录同一用户消息，才允许在本题期限内继续只读等待桌面回复。仍独立核对引擎终态、桌面正文和业务结果。缺少响应 ID 的回合不能通过严格回执验收。
+- `X-MobileWork-Run-Recovery` 及旧名 `X-OpenWork-Run-Recovery` 需单独判读。`paused-*`、`stopped`、未知或冲突状态不计新投递，不触发重发。`reattached` 需核对原消息，单列为接回原轮，不计新提交耗时。
+- 专家团直连请求使用 HTTP 响应头，并核对引擎持久化的原用户消息及提交内容。历史记录缺少实时绑定标记时，复评还需验证原始引擎快照的哈希及终态回复的父消息 ID。
 
 ## 常用命令
 

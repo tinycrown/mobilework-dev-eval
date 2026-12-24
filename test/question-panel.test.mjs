@@ -10,6 +10,7 @@ import path from 'node:path';
 import {driveQuestionPanel} from '../src/question-panel.mjs';
 import {questionSurface} from '../src/question-timeout.mjs';
 import {loadConfig} from '../src/config.mjs';
+import {fixtureZhLocale} from '../src/step-fixture.mjs';
 
 const route='#/workspace/ws_qa/session/ses_qa';
 const options=[{label:'甲',description:'测试选项'},{label:'乙',description:''}];
@@ -127,7 +128,7 @@ test('hidden Electron renders the installed QuestionPanel and dispatches only ex
   // Bundle the real React component, its tooltip and Chinese locale read-only.
   // Keep the fixture independent of Electron preload, user data and all APIs.
   await writeFile(path.join(temp,'locale.js'),
-    'import zh from '+JSON.stringify(path.join(app,'src/i18n/locales/zh.ts'))+'; export const t=key=>zh[key];');
+    'import zh from '+JSON.stringify(fixtureZhLocale(app))+'; export const t=key=>zh[key];');
   await esbuild.build({
     stdin:{resolveDir:app,loader:'jsx',contents:`
       import {createRoot} from 'react-dom/client';

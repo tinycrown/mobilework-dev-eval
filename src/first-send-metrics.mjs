@@ -1,4 +1,3 @@
-import { nonDispatch } from './submission-receipt.mjs';
 // DOM timestamps use performance.timeOrigin + performance.now(). CDP wallTime
 // is converted to ms by the submit collector. Do not turn invisible phases into zeroes.
 const diff=(start,end)=>Number.isFinite(start)&&Number.isFinite(end)?Number((end-start).toFixed(1)):null;
@@ -17,7 +16,7 @@ export function summarizeFirstSend(events,turn){
     label:e.label,fromClickMs:diff(click.at,e.at),durationMs:diff(e.at,phases[i+1]?.at??dismiss?.at)
   }));
   const create=turn.create_session_http;
-  const accepted=!nonDispatch(turn)&&turn.submission_http_status===204?turn.submission_http_response_at:null;
+  const accepted=!turn.run_recovery&&turn.submission_http_status===204?turn.submission_http_response_at:null;
   const visible=click.visible&&!slice.some(e=>e.kind==='visibility'&&!e.visible&&(!dismiss||e.at<=dismiss.at));
   return {
     // Timing and the strict response-header contract are independent.
