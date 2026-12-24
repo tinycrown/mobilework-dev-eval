@@ -43,6 +43,11 @@ test('first send uses the original receipt and leaves unobserved or ambiguous da
   assert.equal(s.intervals.step5.ms,100);
   assert.equal(s.requests[0].serverMs,12);
   assert.equal(s.requests[0].toSendMs,22);
+  const without={...row,turns:[{...turn,operationId:null}]};
+  assert.equal(desktopSample(without,[submission]).intervals.step2.ms,100);
+  assert.equal(desktopSample(without,[{...submission,httpStatus:500}]).status,'unmatched-submit');
+  assert.equal(desktopSample(without,[submission,submission]).status,'unmatched-submit');
+  assert.equal(desktopSample(without,[submission]).metrics.operationId,null);
   assert.equal(desktopSample(row,[submission],[server,server]).requests[0].serverMs,null);
   assert.equal(desktopSample(row,[submission,submission]).status,'unmatched-submit');
   assert.equal(desktopSample(row,[{...submission,workspaceId:'other'}]).status,'unmatched-submit');

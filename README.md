@@ -23,6 +23,19 @@ npm.cmd run steps -- --input examples/steps/5164.md --case 5164 --include-manual
 - 每次在 `runs/steps-*/` 生成独立目录，支持 `--output` 指定父目录。查看 `plan.json`、`run.json`、`报告.md` 及 `cases/case-编号/` 下的逐步快照和截图。流程完成和断言通过分别记录，功能、外观和文案也分开统计。执行时返回码 0 表示所有已执行用例通过且无待映射项，1 表示有断言失败、未映射或无可执行用例，2 表示输入或运行环境受阻。
 - 扩展其他模块时，在 `src/step-plan.mjs` 加入适配规则和前置状态校验，在 `src/step-fixture.mjs` 准备隔离页面，再按 `src/step-batch.mjs` 的方式实现操作与断言并注册至 `scripts/steps-electron.cjs`。用 `node --test test/steps.test.mjs` 复测导入。设置 `MOBILEWORK_EVAL_TEST_ELECTRON` 为 Electron 可执行文件路径可同时跑双用例回归。
 
+## 离线复评
+
+在自测项目根目录运行以下命令，输入可用本机可信的 `run.json` 或已经去重的合并进度 Markdown 表。请保留原始目录结构、工作区、回合记录和批次网络轨迹。
+
+```sh
+npm run rescore -- --index "runs/<批次>/run.json"
+npm run rescore -- --index "runs/<续跑目录>/95题合并进度.md" --out "runs/<续跑目录>/离线复评"
+```
+
+输出新目录中的 `离线复评.md` 与 `rescore.json`。已有输出目录会被拒绝。只核验已完成题，保留原结算和原始分数。回放不会发题、改写产物、执行模型生成的脚本或启动官方 WorkBuddy 评分器。Office 解析需要本机 Python 3。时间戳目录的产物只按同一用户轮的唯一成功交付回执查找，历史补读还要核对文件指纹。缺少有效响应头操作编号时，匹配的 HTTP 204 可参与首发计时，严格操作回执继续记缺。
+
+取消专项 `WB-QUESTION-02` 不沿用普通追问首选项。自动模式仅对本题工作区、会话、消息、问题与工具调用均已核对的待办发起一次协议拒绝。协议拒绝单独留痕，不代表点击界面取消按钮。手动模式不代答。
+
 ## 首发与启动专项
 
 一键测试、`npm run joint` 和模块、链路入口的普通桌面首发会自动记录进度、提交、首次快照与可关联的 Coder 实例。运行 `npm run perf:all` 可预览四个专项。带参数时在 Windows PowerShell 中使用 `npm.cmd`。

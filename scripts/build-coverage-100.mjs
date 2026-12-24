@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { orderDesktopJobs } from '../src/desktop-batch.mjs';
+import { protocolAction, write02Prompt } from '../src/protocol-prompts.mjs';
 import { createHash } from 'node:crypto';
 import { copyFile, cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -97,6 +98,7 @@ async function main() {
   });
 
   const PROTOCOL_PROMPT_CONTRACTS = {
+    'WB-WRITE-02': write02Prompt,
     'WB-WRITE-01': '在工作区创建「交付 目录/report.txt」，写入两行内容：第一行为“交付确认”，第二行为“回执=WRITE-608”，完成后用读取工具读回确认。',
     'WB-QUESTION-01': '先通过提问工具向用户确认是否批准测试回执 QA-GATE-317；收到用户确认后，在工作区写入 confirmation.txt，内容为“确认 QA-GATE-317”。',
     'WB-WEB-01': '使用网页读取工具读取 {{WEB_BASE_URL}}/guide.html，核对页面中的真实内容与编号。',
@@ -120,7 +122,7 @@ async function main() {
       driver: 'protocol',
       asset_root: 'protocol/fixtures',
       input: {
-        prompts: [prompt],
+        prompts: [protocolAction({case_id:id,driver:'protocol',source:'mobilework-workbuddy-derived'},prompt)],
         files: materializedRelPaths,
       },
       expected: {

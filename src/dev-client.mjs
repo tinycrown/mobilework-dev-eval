@@ -5,11 +5,11 @@ import {connectSocket,evaluate,evaluateReadOnly,isCdpUnavailable,loopbackUrl} fr
 import {clearFailedDraft,exerciseDesktopJob,inventory,recoverStalledWorkspace,rejectedBeforeSession} from './dev-turn.mjs';
 import {createNetworkObserver,desktopTransitionGuard,exactDesktopTerminal,hasActiveLaterSessionTurn,measureDesktopStage,observeEngine,operationIdHeader,pendingDesktopNavigation,pendingDesktopReplyRecovery,readLateDesktopReply,readSubmissionOperationId,reconcileDesktopReply,recordDesktopPromptRequest,recordResultVerification,turnProgressFingerprint} from './dev-observation.mjs';
 import {cleanText,errorDetail} from './storage.mjs';
-import {findPromptReceipt} from './submission-receipt.mjs';
+import {findReadablePrompt,nonDispatch,recoveryFromHeaders} from './submission-receipt.mjs';
 import {failureSurface,observeFailedAttempt,observeStartupStop,ownsStalledTool,pendingStartupStop,productFailureError} from './desktop-settlement.mjs';
 import {readWorkerFailure,readWaitingCancellation} from './worker-failure.mjs';
-import {readSessionQuestions,reconcileQuestionReplies} from './question-assist.mjs';
-import {cleanupQuestion} from './question-timeout.mjs';
+import {readBackQuestions,readSessionQuestions,reconcileQuestionReplies} from './question-assist.mjs';
+import {cleanupQuestion,observeLateQuestions} from './question-timeout.mjs';
 import {firstSendCapture} from './desktop-send-capture.mjs';
 import {checkLateApproval} from './late-approval.mjs';
 import {buildProbe,serverProbe,serverInfoExpression} from './desktop-bridge.mjs';
@@ -180,7 +180,12 @@ export async function serverApi(client, signal, waitMs, startupScope=signal) {
       }
       throw error;
     }
-    const readReceipt=()=>({status:r.status,...readSubmissionOperationId(r.status,r.headers.get(operationIdHeader))});
+    const readReceipt=()=>{
+      const recovery=r.status===204 && route.endsWith('/prompt_async') ? recoveryFromHeaders(r.headers) : null;
+      const result={status:r.status,...readSubmissionOperationId(r.status,r.headers.get(operationIdHeader))};
+      if(recovery)result.run_recovery=recovery;
+      return result;
+    };
     if(r.status===204)return receipt?readReceipt():null;
     let result;try{result=await r.json();}catch(error){checkDeadline(error);if(r.ok)throw Error('工作区服务返回了非 JSON 数据');}
     if(!r.ok){
@@ -200,6 +205,7 @@ export async function serverApi(client, signal, waitMs, startupScope=signal) {
       snapshot.identity?.identityGeneration],
     request:(method,route,data,requestSignal=signal,retry=true)=>send(method,route,data,requestSignal,{retry,receipt:false}),
     requestPromptReceipt:(route,data,requestSignal=signal)=>send('POST',route,data,requestSignal,{retry:false,receipt:true}),
+    rejectQuestion:(route,requestSignal)=>send('POST',route,undefined,requestSignal,{retry:false,receipt:true}),
   };
 }
 
@@ -472,6 +478,23 @@ export async function connectDev(config,{signal=new AbortController().signal,att
           }
         }
         let terminal=turn && exactDesktopTerminal(messages,turn);
+        if (late && turn && !navigation && recovery?.turn===turn && pendingSubmission?.row===row &&
+            createdWorkspaces.has(row.workspaceId) && Array.isArray(messages) &&
+            (turn.question_events?.length || messages.some(m=>m.info?.parentID===turn.messageID &&
+              m.parts?.some(p=>p.type==='tool' && p.tool==='question')))) {
+          const base='/workspace/'+encodeURIComponent(row.workspaceId)+'/mobilecoder';
+          const caseDir=path.dirname(job.result_path);
+          if (!terminal) await observeEngine(messages,turn,save,caseDir);
+          await interact(()=>observeLateQuestions({client,job,row,save,caseDir,network:pendingSubmission.rows,
+            ws:{id:row.workspaceId,path:folder},questionMode:config.questionMode??'first',
+            questionTimeoutSeconds:config.questionTimeoutSeconds,
+            readEngine:(route,scope)=>currentApi.request('GET',base+route,undefined,scope)
+          },turn,messages,local));
+          if (turn.question_cleanup?.status==='confirmed') return !desktopTransitionGuard(row.turns,row);
+          if (turn.pending_question && !terminal) return false;
+        } else if (turn && !navigation && !turn.question_timeout && recovery?.turn===turn) {
+          await readBackQuestions(row,turn,messages,local,save);
+        }
         if (turn?.question_timeout) {
           if (!terminal || messages.findLast(m=>m.info?.role==='user' && m.info.sessionID===turn.sessionId)?.info.id!==turn.messageID) return false;
           const base='/workspace/'+encodeURIComponent(row.workspaceId)+'/mobilecoder';
@@ -647,7 +670,10 @@ export async function connectDev(config,{signal=new AbortController().signal,att
         return !desktopTransitionGuard(row.turns,row);
       } finally {
         if (pendingSubmission?.row===row) {
-          if(late)row.workspace_network=compactNetworkRows(pendingSubmission.rows);
+          if (late) {
+            row.workspace_network=compactNetworkRows(pendingSubmission.rows);
+            for (const turn of row.turns) reconcileQuestionReplies(turn,row.workspaceId,row.workspace_network);
+          }
           if (!desktopTransitionGuard(row.turns,row) && !pendingDesktopReplyRecovery(job,row)) {
             pendingSubmission=undefined;
             network.reset();
@@ -713,7 +739,7 @@ export async function connectDev(config,{signal=new AbortController().signal,att
             reconcileDesktopSubmission?.();
             const turn=row.turns.at(-1);
             if(row.desktop_post_submit_recovery || turn?.submission_correlation==='ambiguous-http')return false;
-            if(!findPromptReceipt(rows,row.workspaceId,turn)){
+            if(!findReadablePrompt(rows,row.workspaceId,turn)){
               // 仅恢复读取。重发还需客户端的派发前失败确认及引擎对账。
               expectedRoute=followupReadRecoveryRoute(row);
               if(!expectedRoute)return false;
@@ -842,6 +868,13 @@ export async function connectDev(config,{signal=new AbortController().signal,att
             questionTimeoutSeconds:config.questionTimeoutSeconds ?? 60,
             readFailure:(...args)=>readFailure(ws.id,...args),
             readEngine,engineWrite,readWorkspace,readWorkspaceSessions,probeWorkspaceEngine,save,network:rows,
+            async rejectProtocolQuestion(id,pendingRoute,scope){
+              if(job.case_id!=='WB-QUESTION-02'||!createdWorkspaces.has(ws.id)||row.workspaceId!==ws.id||
+                !/^que_[\w-]+$/.test(id)||!/^\/question\?directory=[^&]+$/.test(pendingRoute))
+                throw Error('取消追问未绑定本题工作区');
+              const query=pendingRoute.slice(pendingRoute.indexOf('?'));
+              return api.rejectQuestion(engineBase+'/question/'+id+'/reject'+query,AbortSignal.any([scope,local]));
+            },
             workspaceServiceOrigin:api.origin,
             registerSubmissionObserver: reconcile=>{reconcileDesktopSubmission=reconcile;}});
         }catch(e){
@@ -911,9 +944,10 @@ export async function connectDev(config,{signal=new AbortController().signal,att
             }else if(!unavailable && e.code==='PERMISSION_AUTO_RESOLVE_STALLED' && !local.aborted){
               try{await cleanupStalledApproval(row,turn,rows,save,deadline(15000,local),path.dirname(job.result_path));}
               catch(err){diagnostics.push('审批挂起清理: '+cleanText(err.message));}
-            }else if(!unavailable&&!turn.product_failure&&turn.submit_channel!=='desktop-loopback-engine'&&
+            }else if(!unavailable&&!nonDispatch(turn)&&!turn.product_failure&&turn.submit_channel!=='desktop-loopback-engine'&&
                 turn.desktop_submit_state!=='not-submitted'&&!turn.later_session_turn_pending&&
-                !['APPROVAL_UI_IDENTITY_UNVERIFIED','WORKSPACE_CONNECTION_LOST'].includes(e.code)&&!turn.abortReceipt&&
+                !['APPROVAL_UI_IDENTITY_UNVERIFIED','WORKSPACE_CONNECTION_LOST','DESKTOP_REPLY_ROUTE_CHANGED'].includes(e.code)&&
+                !turn.route_interruptions?.some(gap=>!gap.restored_at)&&!turn.abortReceipt&&
                 !turn.engine_terminal_observed_at&&turn.submission_correlation!=='ambiguous-http'&&!lateReplyPending){
               turn.stop_attempted_at=Date.now();
               try{turn.stop_requested=await stopOwnTurn(diagnosticClient(),row,turn);}catch(err){diagnostics.push('stop: '+cleanText(err.message));}

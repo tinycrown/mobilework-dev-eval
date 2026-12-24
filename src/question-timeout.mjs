@@ -1,12 +1,12 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { evaluate, evaluateReadOnly } from './lib-cdp.mjs';
-import { exactDesktopTerminal, observeEngine } from './dev-observation.mjs';
-import { findPromptReceipt } from './submission-receipt.mjs';
-import { findPendingQuestion, replyRequests } from './question-assist.mjs';
+import { exactDesktopTerminal, observeEngine, pendingDesktopReplyRecovery } from './dev-observation.mjs';
+import { findAcceptedPromptRequest, findPromptReceipt } from './submission-receipt.mjs';
+import { findPendingQuestion, observeQuestions, replyRequests } from './question-assist.mjs';
 
 // The deadline belongs to a question call, not a poll, a page or the entire case.
 // Interrupt reads and sleeps too. An engine that stops responding must not consume 1800s.
-export function questionDeadline(turn,parent,seconds=60) {
+export function questionDeadline(turn,parent,seconds=60,{latePoll=false}={}) {
   const controller=new AbortController();
   const signal=AbortSignal.any([parent,controller.signal]);
   let active,timer;
@@ -18,7 +18,7 @@ export function questionDeadline(turn,parent,seconds=60) {
     turn.question_timeout={source,seconds,at:now,detected_at:active.detected_at,callID:active.callID,messageID:active.messageID};
   }
   function caseExpired() {
-    if (parent.reason?.name==='TimeoutError') recordTimeout('case');
+    if (!latePoll && parent.reason?.name==='TimeoutError') recordTimeout('case');
   }
   parent.addEventListener('abort',caseExpired,{once:true});
   function observe(event) {
@@ -26,17 +26,46 @@ export function questionDeadline(turn,parent,seconds=60) {
     clearTimeout(timer);
     active=event;
     if (!event) return;
-    timer=setTimeout(()=>{
+    const expire=()=>{
       if (signal.aborted || active!==event || event.status!=='waiting') return;
       recordTimeout('question');
       const message='追问等待达到 '+seconds+' 秒，尚未观察到原工具结束（等待追问输入）';
       controller.abort(Object.assign(Error(message),{name:'TimeoutError',code:'QUESTION_INPUT_TIMEOUT'}));
-    },Math.max(0,event.detected_at+seconds*1000-Date.now()));
+    };
+    const remaining=event.detected_at+seconds*1000-Date.now();
+    if (remaining<=0) expire();
+    else timer=setTimeout(expire,remaining);
   }
-  return {signal,observe,dispose(){
+  return {signal,observe,latePoll,dispose(){
     clearTimeout(timer);
     parent.removeEventListener('abort',caseExpired);
   }};
+}
+
+// During settlement each poll has a short transport deadline. Only the original
+// question's detected_at determines its deadline across those polls.
+export async function observeLateQuestions(context,turn,messages,signal) {
+  const {row,ws,job,network}=context;
+  if (job.special_driver || job.scenario_id || row.status!=='timeout' || turn.status!=='timeout' ||
+      row.workspaceId!==ws.id || !turn.submit_request_id || turn.retry_recovery || turn.later_session_turn_pending ||
+      !turn.desktop_user_message_observed_at || !turn.engine_user_message_observed_at ||
+      pendingDesktopReplyRecovery(job,row)?.turn!==turn ||
+      findAcceptedPromptRequest(network,ws.id,turn)?.request_id!==turn.submit_request_id) return;
+  const latest=messages.findLast(m=>m.info?.role==='user')?.info;
+  if (latest?.id!==turn.messageID || latest.sessionID!==turn.sessionId) return;
+  signal.throwIfAborted();
+  const clock=questionDeadline(turn,signal,context.questionTimeoutSeconds,{latePoll:true});
+  try {
+    await observeQuestions(context,turn,messages,clock.signal,clock);
+  } catch (error) {
+    if (clock.signal.reason?.code!=='QUESTION_INPUT_TIMEOUT') throw error;
+  } finally {
+    clock.dispose();
+  }
+  if (turn.question_timeout && !signal.aborted) {
+    await context.save();
+    await cleanupQuestion({...context,turn,signal});
+  }
 }
 
 // Serialized into the renderer. Never use the ordinary session stop button to

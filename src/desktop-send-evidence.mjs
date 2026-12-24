@@ -152,7 +152,8 @@ export function desktopSample(row,requests,server=[]){
   if(!finite(probe.clock?.navigationStart)||!finite(probe.clock?.timeOrigin))return {...out,status:'missing-clock'};
   const req=unique(requests.filter(x=>x.requestId===turn.submit_request_id&&x.workspaceId===row.workspaceId&&
     x.method==='POST'&&x.route.endsWith('/prompt_async')));
-  if(!req||turn.submission_correlation==='ambiguous-http'||probe.events.filter(x=>x.kind==='click').length!==1||
+  if(!req||req.httpStatus!==204||!turn.submit_request_id||!turn.messageID||!turn.sessionId||
+      turn.submission_correlation==='ambiguous-http'||probe.events.filter(x=>x.kind==='click').length!==1||
       !finite(turn.submission_http_started_at)||Math.abs(req.wallTime*1000-turn.submission_http_started_at)>10)
     return {...out,status:'unmatched-submit'};
   const stages=calibratedPhases(probe,req,probe.clock);
@@ -160,7 +161,8 @@ export function desktopSample(row,requests,server=[]){
   out.status=metrics.status;
   if(metrics.status!=='observed')return out;
   const exit=metrics.clickAt+metrics.clickToDismissMs;
-  if(req.wallTime*1000<metrics.clickAt-2||req.wallTime*1000>exit+2)return {...out,status:'outside-click'};
+  if(req.wallTime*1000<metrics.clickAt-2||req.wallTime*1000>exit+2||
+    turn.submission_http_response_at<turn.submission_http_started_at||exit<metrics.clickAt)return {...out,status:'outside-click'};
   const relevant=requests.filter(r=>r.workspaceId===row.workspaceId&&r.originKey===req.originKey&&
     r.wallTime*1000>=metrics.clickAt-2&&r.wallTime*1000<=exit+2&&/\/(session|snapshot|agent|provider|prompt_async)$/.test(r.route));
   out.requests=relevant.map(r=>({requestId:r.requestId,method:r.method,route:r.route,preflightMs:r.preflightMs,

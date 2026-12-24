@@ -101,7 +101,13 @@ try {
     const moduleIds = split(values.module).map(id => id.toLowerCase());
     const chainIds = split(values.chain).map(id => id.toLowerCase());
     const localOnly = Boolean(values['local-only']);
-    const all = Boolean(values.all || (localOnly && !moduleIds.length && !chainIds.length));
+    const standalone = !values.all && !moduleIds.length && !chainIds.length && (values.case || values.suite);
+    if (localOnly && standalone) {
+      const local = new Set(builtinCases.filter(c=>c.transport==='local').map(c=>c.case_id));
+      const invalid = requested.filter(id=>!local.has(id));
+      if (invalid.length) throw Error('--local-only 不能执行非本地或未知用例 '+invalid.join(', '));
+    }
+    const all = Boolean(values.all || (localOnly && !standalone && !moduleIds.length && !chainIds.length));
     const hasValidation = all || moduleIds.length > 0 || chainIds.length > 0;
     if (values.compare && (values.plan || values.probe)) {
       throw Error('--compare 不能与 --plan 或 --probe 同时使用');

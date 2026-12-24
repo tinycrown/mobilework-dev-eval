@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {cleanText,errorDetail,saveJson} from './storage.mjs';
-import {findAcceptedPromptRequest,validOperationId} from './submission-receipt.mjs';
+import {findAcceptedPromptRequest,scopedPromptResponses,nonDispatch,recoveryFromHeaders,validOperationId} from './submission-receipt.mjs';
 
 export const operationIdHeader = 'x-mw-operation-id';
 export const submissionObservationMs = 60000;
@@ -11,13 +11,18 @@ export function recordDesktopPromptRequest(turn,request) {
   // Late 204 sampling must not move observation back to the failed engine turn.
   if (!turn.submitted_message_id) turn.messageID=request.messageID;
   turn.submit_request_id=request.request_id??null;
-  turn.operationId=request.operationId??null;
+  if(request.run_recovery)turn.run_recovery=request.run_recovery;
+  else delete turn.run_recovery;
+  turn.operationId=nonDispatch(request)?null:request.operationId??null;
   turn.operation_id_source=turn.operationId?(request.operation_id_source??'request_header'):null;
+  if(request.operation_header)turn.operation_header={...request.operation_header};
+  else delete turn.operation_header;
   if(request.requestedModel)turn.requested_model=request.requestedModel;
   turn.submission_http_status=request.http_status;
   turn.submission_http_started_at=request.started_at;
   turn.submission_http_response_at=request.response_at??null;
-  if(request.http_status===204 && Number.isFinite(request.response_at) &&
+  if(nonDispatch(request))delete turn.submission_late_receipt_at;
+  if(!nonDispatch(request) && request.http_status===204 && Number.isFinite(request.response_at) &&
       (request.response_at>turn.submitted_at+submissionObservationMs ||
        (Number.isFinite(turn.ended_at) && request.response_at>turn.ended_at))){
     turn.submission_late_receipt_at=request.response_at;
@@ -28,11 +33,16 @@ export function reconcileCapturedPromptReceipts(row) {
   let matched=0;
   for (const turn of row.turns) {
     if (turn.submission_correlation==='ambiguous-http' || turn.desktop_submit_state==='not-submitted') continue;
-    const receipt=findAcceptedPromptRequest(row.workspace_network??[],row.workspaceId,turn);
+    const network=row.workspace_network??[];
+    // ExtraInfo can arrive after the DOM and even after loadingFailed.
+    const receipt=scopedPromptResponses(network,row.workspaceId,turn)
+      .find(req=>nonDispatch(req) && req.request_id===turn.submit_request_id)
+      ?? findAcceptedPromptRequest(network,row.workspaceId,turn);
     if (!receipt || (Number.isFinite(turn.ended_at) && receipt.started_at>turn.ended_at) ||
         (turn.submit_request_id && turn.submit_request_id!==receipt.request_id) ||
-        (turn.submission_http_status===204 && turn.operationId===(receipt.operationId??null) &&
-         turn.operation_id_source===(receipt.operation_id_source??null))) continue;
+        (turn.submission_http_status===204 && turn.run_recovery===receipt.run_recovery && turn.operationId===(receipt.operationId??null) &&
+         turn.operation_id_source===(receipt.operation_id_source??null) &&
+         JSON.stringify(turn.operation_header)===JSON.stringify(receipt.operation_header))) continue;
     recordDesktopPromptRequest(turn,receipt);
     matched++;
   }
@@ -173,7 +183,7 @@ export function pendingAcceptedDesktopSettlement(row) {
   if (!turn || turn.question_timeout || turn.stop_requested===true || turn.abortReceipt) return false;
   if (turn.submit_channel==='desktop-loopback-engine') {
     const receipt=turn.submission_receipt;
-    return receipt?.status===204 && receipt.workspaceId===row.workspaceId &&
+    return !nonDispatch(turn) && !nonDispatch(receipt) && receipt?.status===204 && receipt.workspaceId===row.workspaceId &&
       receipt.sessionId===turn.sessionId && receipt.messageID===turn.messageID;
   }
   return Boolean(findAcceptedPromptRequest(row.workspace_network??[],row.workspaceId,turn));
@@ -406,6 +416,9 @@ export async function observeEngine(messages, turn, save, caseDir) {
   await saveJson(path.join(caseDir,engineReceipt),receipt);
   Object.assign(turn,{engine_receipt:engineReceipt,last_snapshot_sha256:checksum,engine_observed_at:observedAt});
   if(user)turn.engine_user_message_observed_at??=observedAt;
+  if(!turn.submitted_message_id && exactDesktopUser(messages,turn)){
+    turn.engine_user_binding??={sessionId:turn.sessionId,messageID:turn.messageID,observedAt};
+  }
   const last=answers.at(-1);
   if (user && last?.info.id && Number.isFinite(last.info.time?.completed) &&
       (last.info.error || (last.info.finish && !['tool-calls','unknown'].includes(last.info.finish)))) {
@@ -440,6 +453,29 @@ export function createNetworkObserver(onEvent) {
   let active=null;
   let closedAt;
   const requests=new Map();
+  // ExtraInfo can precede responseReceived, or arrive after loadingFailed for a 204.
+  // Keep only bound submissions, never the headers or body of unrelated requests.
+  const recent=new Map();
+  function readHeader(tracked,channel,headers) {
+    const {row}=tracked;
+    const normalized=normalizedHeaders(headers);
+    const recovery=recoveryFromHeaders(normalized);
+    if(recovery)row.run_recovery=row.run_recovery && row.run_recovery!==recovery?'conflict':recovery;
+    const id=normalized[operationIdHeader];
+    const state=row.operation_header??={};
+    state[channel]=id==null?'absent':validOperationId(id)?'valid':'invalid';
+    if(validOperationId(id)){
+      if(tracked.receivedId && tracked.receivedId!==id)state.conflict=true;
+      tracked.receivedId=id;
+    }
+    if(row.http_status!==204 || !tracked.verifiedUrl)return;
+    if(state.conflict || nonDispatch(row)){
+      row.operationId=null;
+      row.operation_id_source=null;
+    }else if(tracked.receivedId){
+      Object.assign(row,{operationId:tracked.receivedId,operation_id_source:'response_header'});
+    }
+  }
   const normalizedHeaders = headers =>
     Object.fromEntries(Object.entries(headers ?? {}).map(([name,value])=>[name.toLowerCase(),value]));
   function observe(method,p){
@@ -448,6 +484,7 @@ export function createNetworkObserver(onEvent) {
     onEvent(method,p);
     if (method==='Network.requestWillBeSent') {
       requests.delete(p.requestId);
+      recent.delete(p.requestId);
       if (!active) return;
       let url; try{url=new URL(p.request.url);}catch{return;}
       const workspace=/^\/workspace\/([^/]+)(?:\/|$)/.exec(url.pathname)?.[1];
@@ -471,10 +508,21 @@ export function createNetworkObserver(onEvent) {
           }
         }catch{}
       }
-      requests.set(p.requestId,{row, timestamp:p.timestamp,requestUrl:url.href});active.rows.push(row);
+      const prompt=row.method==='POST' && row.sessionId && row.path==='/workspace/'+encodeURIComponent(workspace)+
+        '/mobilecoder/session/'+encodeURIComponent(row.sessionId)+'/prompt_async';
+      requests.set(p.requestId,{row,timestamp:p.timestamp,requestUrl:url.href,prompt,redirected:!!p.redirectResponse});
+      active.rows.push(row);
     }else{
-      const tracked=requests.get(p.requestId); if(!tracked)return;
+      const extra=method==='Network.responseReceivedExtraInfo';
+      const tracked=requests.get(p.requestId)??(extra?recent.get(p.requestId):null); if(!tracked)return;
       const {row,timestamp,requestUrl}=tracked;
+      if(extra && tracked.prompt && !tracked.redirected && p.statusCode===204) {
+        if(tracked.verifiedUrl)readHeader(tracked,'extra',p.headers);
+        else {
+          const h=normalizedHeaders(p.headers);
+          tracked.extra={ [operationIdHeader]:h[operationIdHeader], 'x-mobilework-run-recovery':recoveryFromHeaders(h) };
+        }
+      }
       if(method==='Network.responseReceived'){
         let responseUrl; try{responseUrl=new URL(p.response.url);}catch{return;}
         if(responseUrl.href!==requestUrl)return;
@@ -491,7 +539,11 @@ export function createNetworkObserver(onEvent) {
         const permission=row.method==='POST' && row.permission_reply &&
           row.path.startsWith(workspace+'/mobilecoder/permission/') &&
           /^\/[^/]+\/reply$/.test(row.path.slice((workspace+'/mobilecoder/permission').length));
-        if((prompt && row.http_status===204) || sessions || (permission && row.http_status>=200 && row.http_status<300)){
+        if(prompt && row.http_status===204){
+          tracked.verifiedUrl=true;
+          if(tracked.extra)readHeader(tracked,'extra',tracked.extra);
+          readHeader(tracked,'response',p.response.headers);
+        }else if(sessions || (permission && row.http_status>=200 && row.http_status<300)){
           const header=normalizedHeaders(p.response.headers)[operationIdHeader];
           if(validOperationId(header))Object.assign(row,{operationId:header,operation_id_source:'response_header'});
         }
@@ -501,6 +553,10 @@ export function createNetworkObserver(onEvent) {
         if(p.canceled===true)row.canceled=true;
       }
       if(method==='Network.loadingFinished'||method==='Network.loadingFailed'){
+        if(tracked.prompt && row.http_status===204){
+          recent.set(p.requestId,tracked);
+          if(recent.size>64)recent.delete(recent.keys().next().value);
+        }
         row.finished_at=Date.now();row.transferred_bytes=p.encodedDataLength;requests.delete(p.requestId);
       }
     }

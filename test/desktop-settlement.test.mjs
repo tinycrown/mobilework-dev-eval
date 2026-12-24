@@ -115,6 +115,66 @@ test('target closure survives scope reset until a replacement socket is attached
   assert.equal(network.closedAt,undefined);
 });
 
+test('release interrupted card is scoped to the current transcript, workspace and both actions',()=>{
+  const route='#/workspace/ws_qa/session/ses_x';
+  const node=(innerText,dataset={})=>({innerText,dataset,getClientRects:()=>[{}],closest:()=>null});
+  const user=node('',{messageId:'msg_y'}),buttons=[node('继续执行'),node('结束本次执行')],card=node('执行已中断\n中止');
+  card.querySelectorAll=()=>buttons;
+  let ws='ws_qa',draft='',pending=false;
+  const env={location:{hash:route},localStorage:{getItem:()=>ws},document:{querySelectorAll:sel=>
+    sel.startsWith('[data-session-messages')?[user]:sel.startsWith('[role="status"]')?[card]:
+      sel.startsWith('[contenteditable')?[node(draft)]:sel.startsWith('div[class')&&pending?[node('question')]:[]}};
+  const read=()=>runInNewContext('('+failureSurface.toString()+')("'+route+'","msg_y")',env)?.failure;
+  assert.equal(read().identity,'sessionInterrupted');
+  assert.equal(read().code,null);
+  assert.equal(read().resend,false);
+  ws='ws_other'; assert.equal(read(),null); ws='ws_qa';
+  draft='my draft';assert.equal(read(),null);draft='';
+  pending=true;assert.equal(read(),null);pending=false;
+  card.closest=()=>({});assert.equal(read(),null);card.closest=()=>null;
+  card.innerText='Execution interrupted';assert.equal(read(),null);
+  buttons[0].innerText='Continue';buttons[1].innerText='End this run';assert.equal(read().identity,'sessionInterrupted');
+  buttons.pop();assert.equal(read(),null);
+});
+
+test('contract extraction 204 then retry 202/404: require quiet grace, EPERM and two idle snapshots before releasing',async()=>{
+  const s=scenario();
+  s.turn.submission_correlation='http+dom';
+  s.turn.desktop_user_message_observed_at=126;
+  s.surface.failure={identity:'sessionInterrupted',code:null,resend:false};
+  s.requests.push(s.recovery,{...s.recovery,request_id:'later',started_at:300,http_status:404});
+  s.readFailure=async(_t,after)=>after>s.worker.startedAt?null:s;
+  assert.equal(await observeFailedAttempt(s),false);
+  assert.equal(s.turn.failure_candidate,undefined);
+  s.turn.recovery_404_since-=16000;
+  assert.equal(await observeFailedAttempt(s),false);
+  assert.ok(s.turn.failure_candidate);
+  s.turn.failure_candidate.observedAt-=2200;
+  assert.equal(await observeFailedAttempt(s),true);
+  assert.equal(desktopTransitionGuard([s.turn]),null);
+  assert.match(productFailureError(s.turn).message,/EPERM，桌面显示执行已中断/);
+  assert.equal(s.turn.assistant_message_id,undefined);
+});
+
+test('interruption by itself, missing worker proof, active retries or competing activity cannot settle',async()=>{
+  for(const change of [
+    s=>{s.worker.operation='other';},s=>{s.worker.code='OTHER';},s=>{s.worker.source='unknown';},
+    s=>{s.turn.pending_question={};},s=>{s.turn.later_session_turn_pending=true;},
+    s=>{s.turn.submission_correlation='http';},s=>{s.requests.push(s.recovery);},
+    s=>{s.snapshot.status.type='busy';},s=>{s.surface.stopped=false;},
+    s=>{s.snapshot.messages.push({info:{role:'assistant',parentID:'msg_y'}});},
+  ]){
+    const s=scenario();
+    Object.assign(s.turn,{submission_correlation:'http+dom',desktop_user_message_observed_at:126});
+    s.surface.failure={identity:'sessionInterrupted',code:null,resend:false};
+    await observeFailedAttempt(s);
+    s.turn.failure_candidate.observedAt-=2500;
+    change(s);
+    assert.equal(await observeFailedAttempt(s),false,String(change));
+    assert.ok(desktopTransitionGuard([s.turn]));
+  }
+});
+
 test('idle polling backs off with a cap and resumes promptly on a new engine snapshot',()=>{
   let n=300;
   for(let i=0;i<12;i++)n=nextObservationDelay(n,false);

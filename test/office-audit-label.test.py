@@ -108,5 +108,16 @@ class ExcelLabelTests(unittest.TestCase):
         self.assertNotEqual(excel_money(NumericCell("294.84001")), Decimal("294.84"))
 
 
+    def test_word_metrics_respect_rows_labels_and_baselines(self):
+        parse = office_audit_mod["ET"].fromstring
+        word = office_audit_mod["word_percentages"]
+        doc = parse("<body><tr><tc><p><t>活跃用户</t></p></tc><tc><p><t>80.0%（基线 72%）</t></p></tc></tr>"
+                    "<tr><tc><p><t>预算</t></p></tc><tc><p><t>75.0%</t></p></tc></tr></body>")
+        self.assertEqual(word(doc), {"active_users": {80}, "budget_used": {75}})
+        doc = parse("<body><tr><p><t>预算</t></p></tr><tr><p><t>75%</t></p></tr>"
+                    "<p><t>活跃用户 72%（基线 80%） 预算 70%</t></p></body>")
+        self.assertEqual(word(doc), {"active_users": {72}, "budget_used": {70}})
+
+
 if __name__ == "__main__":
     unittest.main()

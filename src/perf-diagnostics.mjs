@@ -11,6 +11,7 @@ const stepNames=['准备工作区','创建会话','初始化','提交与补拉',
 const steps=stepNames.map((_,i)=>'step'+(i+1));
 export function summarizeSends(samples,prefix='desktop'){
   const valid=samples.filter(s=>s.metrics?.status==='observed');
+  const withoutOperationId=valid.filter(s=>!s.metrics.operationId).length;
   const phases=valid.filter(s=>steps.every(k=>finite(s.intervals?.[k]?.ms)));
   const measured=samples.filter(s=>finite(s.engine?.instances));
   const duplicates=measured.filter(s=>s.engine.instances>1);
@@ -35,6 +36,7 @@ export function summarizeSends(samples,prefix='desktop'){
   if(duplicates.length)findings.push('同目录多次创建实例 '+duplicates.length+'/'+measured.length+' 轮，其中混用路径分隔符 '+mixed.length+' 轮。');
   if(occupied.length)findings.push(occupied.length+' 轮关键请求等待连接期间观测到 6 条占用连接，包含 SSE。仅代表取样时刻。');
   if(slowSnapshot.length)findings.push(slowSnapshot.length+' 轮受理后进度仍显示至少 1 秒，且快照等待至少 1 秒。');
+  if(withoutOperationId)findings.push(withoutOperationId+' 轮能按请求编号恢复计时，缺少 operationId，严格回执仍按原标准检查。');
   if(samples.length!==phases.length)findings.push('内部五步覆盖 '+phases.length+'/'+samples.length+'。仅有界面事件时不推算缺失步骤。');
   return {prefix,total:samples.length,observed:valid.length,phases:phases.length,
     engineMeasured:measured.length,duplicates:duplicates.length,mixed:mixed.length,findings,series};

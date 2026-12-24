@@ -6,6 +6,8 @@ import { inflateRawSync } from 'node:zlib';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { sha256File } from './hash.mjs';
+import { findArtifact, receiptPaths } from './delivery-evidence.mjs';
+import { structuredChecks } from './structured-grading.mjs';
 import { observeWorkBuddyOutput } from './workbuddy-output.mjs';
 import { attachmentClaims, attachmentStats } from './ops-attachment.mjs';
 import { findAcceptedPromptRequest, findPromptReceipt, findRoundReceipts, submissionReceiptLabel } from './submission-receipt.mjs';
@@ -80,6 +82,8 @@ export function hasQuestionFailure(row) {
     if (expectCancel && hasNetworkCancelError) return true;
     return (turn.question_events ?? []).some(event => {
       if (event.timed_out_at) return true;
+      if (expectCancel && (event.first_option?.submitted_at || (event.protocol_reject &&
+        (event.protocol_reject.status!=='confirmed'||event.protocol_reject.http_status!==200)))) return true;
       if (event.first_option?.status === 'failed' || (typeof event.first_option?.http_status === 'number' && event.first_option.http_status >= 400)) {
         return true;
       }
@@ -213,17 +217,22 @@ function simpleAttachmentChecks(job,row,turn,{engine=false}={}) {
       /顾晨|更新台账/.test(plain) ? false : items.length===2 && items.includes('林夕核对合同期限') && items.includes('周末寄出回执') ? true : null));
   } else {
     const items = parts.map(s => s.replace(/\s+/g,''));
+    const unique=values=>values.length && new Set(values).size===1?values[0]:null;
     const numeric = (keys) => {
-      const match = items.map(s=>s.match(new RegExp('^(?:'+keys+')[:：]?(\\d+(?:\\.\\d+)?)(?:行|条|元)?$'))).find(Boolean);
-      return match ? Number(match[1]) : null;
+      const pattern=new RegExp('^\\|?(?:'+keys+')[|:：]?(\\d+(?:\\.\\d+)?)(?:行|条|元)?(?:（[^）]*）|\\([^)]*\\))?\\|?$');
+      return unique(items.map(s=>s.match(pattern)).filter(Boolean).map(m=>Number(m[1])));
     };
     const rows = numeric('数据行数|行数|记录数|记录条数');
     const amount = numeric('合计金额|金额合计|总金额|金额总和');
-    const first = items.map(s=>s.match(/^(?:首条商品名?|第一条商品名?)[:：]?(.+)$/)).find(Boolean)?.[1];
+    const names=items.map(s=>s.match(/^(?:首条商品名?|第一条商品名?)[:：]?(.+)$/)?.[1]).filter(Boolean);
+    // Preserve numbered Markdown rows (the DOM strips list numbering).
+    const detail=plain.match(/(?:^|\n)\s*明细[：:]\s*\n\s*(?:1[.、]\s*)?([^\n—]+?)\s*—\s*\d/);
+    if(detail)names.push(detail[1].trim());
+    const first=unique(names);
     checks.push(check('CSV 记录数',rows==null ? null : rows===oracle.rows));
     checks.push(check('CSV 金额合计',amount==null ? null : amount===oracle.total));
     checks.push(check('保留商品名内逗号',first==null ? null : first===oracle.first_item));
-    checks.push(check('回答中的三项结果可唯一解析',items.length===3 || null));
+    checks.push(check('回答中的三项结果可唯一解析',(rows!=null && amount!=null && first!=null) || null));
   }
   return checks;
 }
@@ -262,12 +271,12 @@ function sameExpected(name, expected, actual) {
   if (Array.isArray(expected)) return Array.isArray(actual) && isDeepStrictEqual([...expected].sort(),[...actual].sort());
   return actual === expected;
 }
-async function officeChecks(job) {
+async function officeChecks(job,...extra) {
   const candidates = job.pythonPath ? [job.pythonPath] : process.platform==='win32' ? ['python','py'] : ['python3','python'];
   for (const exe of candidates) {
     try {
       const args = exe === 'py' ? ['-3'] : [];
-      const {stdout} = await exec(exe,[...args,'-I','-X','utf8',officeAudit,path.join(job.folder,'job.json')],{timeout:20000,windowsHide:true,maxBuffer:1024*1024});
+      const {stdout} = await exec(exe,[...args,'-I','-X','utf8',officeAudit,path.join(job.folder,'job.json'),...extra],{timeout:20000,windowsHide:true,maxBuffer:1024*1024});
       return JSON.parse(stdout);
     } catch(e) {
       if (job.pythonPath || exe === candidates.at(-1)) return [check('Office 文件内容核验',null,'Python 3 核验未完成: '+String(e.code ?? e.name))];
@@ -488,7 +497,12 @@ function evidenceGaps(job,row,turns) {
     for(const k of ['sessionId','messageID','assistant_message_id','started_at','submitted_at','first_visible_observed_at','ended_at']){
       if (!t[k]) gaps.push(prefix+k);
     }
-    if (!findPromptReceipt(row.workspace_network ?? t.network ?? [],row.workspaceId,t)) gaps.push(prefix+'同用户消息的 HTTP 204 操作回执');
+    const requests=row.workspace_network ?? t.network ?? [];
+    if (!findPromptReceipt(requests,row.workspaceId,t)) {
+      const accepted=findAcceptedPromptRequest(requests,row.workspaceId,t);
+      if(accepted)gaps.push(prefix+'已找到 HTTP 204，缺有效响应头 operationId');
+      gaps.push(prefix+'同用户消息的 HTTP 204 操作回执');
+    }
     if (!t.text || !t.visible_text) gaps.push(prefix+'引擎及窗口正文');
     if (!Array.isArray(t.tools) || t.tools.some(x=>!x.callId || !x.status)) gaps.push(prefix+'工具调用清单/终态');
     if (['SES-01','SES-02'].includes(job.case_id) && ![t.traceId,...(t.network??[]).map(n=>n.traceId),...(t.steps??[]).map(s=>s.traceId)].some(Boolean)) gaps.push(prefix+'traceId');
@@ -690,7 +704,7 @@ function checkProtocolCalls(expectedCalls, allTools, unavailable = []) {
       break;
     }
     if (matchedIndex >= 0) {
-      checks.push(check(label, true));
+      checks.push(check(label, true,{callId:modelTools[matchedIndex].callId??null}));
       cursor = matchedIndex + 1;
     } else {
       checks.push(check(label, false, failureDetail));
@@ -746,7 +760,7 @@ function readZipEntryXml(buf, meta) {
   if (dataStart + meta.compSize > buf.length) return null;
   const slice = buf.subarray(dataStart, dataStart + meta.compSize);
   try {
-    const raw = meta.method === 0 ? slice : meta.method === 8 ? inflateRawSync(slice) : null;
+    const raw = meta.method === 0 ? slice : meta.method === 8 ? inflateRawSync(slice,{maxOutputLength:24*1024*1024}) : null;
     return raw ? raw.toString('utf8') : null;
   } catch {
     return null;
@@ -901,22 +915,35 @@ function collectOracleTokens(value, prefix = '', out = []) {
   return out;
 }
 
-async function resolveGenericArtifact(job, rel) {
-  if (typeof rel !== 'string' || !rel || path.isAbsolute(rel) || rel.split(/[\\/]/).includes('..')) {
-    return null;
+// Only reverse a known, verifiable TXT decoration in memory. Both byte streams
+// must match the same workspace-local index record from this run.
+async function protocolTextMatch(job,row,file,expected) {
+  const bytes=await readFile(file);
+  const same=raw=>raw.toString('utf8').replace(/\r\n/g,'\n')===expected.replace(/\r\n/g,'\n');
+  if (same(bytes)) return {matches:true};
+  const mismatch={matches:false};
+  if (job.generic_driver!=='protocol' || path.extname(file).toLowerCase()!=='.txt') return mismatch;
+  const prefix=Buffer.from('MobileWork AI生成\n\n');
+  if (!bytes.subarray(0,prefix.length).equals(prefix)) return mismatch;
+  const key=path.relative(job.workspace,file).split(path.sep).join('/');
+  if (!key || key.split('/').includes('..') || path.isAbsolute(key)) return mismatch;
+  const index=path.join(job.workspace,'.mobilework','ai-label','index.json');
+  try {
+    const root=await realpath(job.workspace);
+    if (path.relative(root,await realpath(index))!==path.join('.mobilework','ai-label','index.json') ||
+        path.relative(root,await realpath(file))!==path.normalize(key)) return mismatch;
+    const entry=JSON.parse(await readFile(index,'utf8'))?.files?.[key];
+    const applied=Date.parse(entry?.appliedAt);
+    if (entry?.status!=='applied' || entry.explicit!=='applied' || !Number.isFinite(row.started_at) ||
+        !Number.isFinite(applied) || applied<row.started_at) return mismatch;
+    const body=bytes.subarray(prefix.length);
+    const hash=data=>createHash('sha256').update(data).digest('hex');
+    if (hash(bytes)!==entry.labeledHash || hash(body)!==entry.sourceHash) return mismatch;
+    return {matches:same(body), detail:{rawMatch:false,verifiedProductLabel:true,
+      labeledHash:entry.labeledHash,sourceHash:entry.sourceHash}};
+  } catch {
+    return mismatch;
   }
-  const roots = job.generic_driver === 'protocol'
-    ? [job.workspace, job.output_dir]
-    : [job.output_dir, job.workspace];
-  for (const base of roots) {
-    if (!base) continue;
-    const candidate = path.resolve(base, rel);
-    const inside = path.relative(base, candidate);
-    if (!inside || inside === '..' || inside.startsWith('..' + path.sep) || path.isAbsolute(inside)) continue;
-    const st = await lstat(candidate).catch(() => null);
-    if (st?.isFile()) return { file: candidate, stat: st };
-  }
-  return null;
 }
 
 function isModelInitiatedTool(tool) {
@@ -945,16 +972,33 @@ async function checkGenericCase(job, row, turns, manualReview) {
   }
 
   // 2. Expected files (supports string, array of strings, or protocol object spec)
-  const expectedFiles = job.expected?.files;
+  const expectedFiles = job.expected?.rule==='strict_reply_json'?null:job.expected?.files;
   const hasExpectedTextArtifacts = (typeof expectedFiles === 'string' && /\.(md|txt|json|csv|tsv)$/i.test(expectedFiles)) ||
     (Array.isArray(expectedFiles) && expectedFiles.some(name => /\.(md|txt|json|csv|tsv)$/i.test(name)));
   const generatedTextBodies = [];
+  const artifacts=new Map();
   const verifySimpleFile = async name => {
-    const found = await resolveGenericArtifact(job, name);
-    checks.push(check(`已生成 ${name}`, Boolean(found && found.stat.size > 0)));
+    let found = await findArtifact(job, turns, name);
+    const alternate='部门OKR汇报slides.pptx';
+    if(!found && job.case_id==='OPS-C13' && name==='slides.pptx' && turn.prompt?.includes(alternate) &&
+       receiptPaths(job,turn).has('output/'+alternate)){
+      const candidate=await findArtifact(job,turns,alternate);
+      const saved=turn.outputs?.find(o=>o.name===alternate);
+      if(candidate && saved?.sha256 && saved.sha256===await sha256File(candidate.file)){
+        found=candidate;
+        checks.push(check('题面文件名与评分文件名存在歧义',null,{requested:alternate,expected:name,sha256:saved.sha256}));
+        name=alternate;
+      }
+    }
+    checks.push(check('已生成 '+name, Boolean(found && found.stat.size > 0),found?.via));
     if (found && found.stat.size > 0) {
+      artifacts.set(name,found.file);
       const structCheck = await verifyArtifactStructure(name, found.file, oracle);
       if (structCheck) checks.push(structCheck);
+      if(job.case_id==='OPS-C13' && name.endsWith('.pptx') && structCheck?.status==='passed' &&
+          Number.isInteger(oracle?.slides) && Number.isInteger(oracle?.points_per_slide)){
+        checks.push(...await officeChecks(job,name));
+      }
       if (found.stat.size <= 512 * 1024 && /\.(md|txt|json|csv|tsv)$/i.test(name)) {
         const raw = await readFile(found.file, 'utf8').catch(() => '');
         generatedTextBodies.push(/\.md$/i.test(name) ? stripProductAigcMarkdown(raw) : raw);
@@ -971,15 +1015,14 @@ async function checkGenericCase(job, row, turns, manualReview) {
   } else if (expectedFiles && typeof expectedFiles === 'object') {
     hasStructuredCheck = true;
     for (const [rel, spec] of Object.entries(expectedFiles)) {
-      const found = await resolveGenericArtifact(job, rel);
+      const found = await findArtifact(job, turns, rel);
       if (!found) {
         checks.push(check(`已生成 ${rel}`, false, '未找到预期产物文件'));
         continue;
       }
       if (spec && typeof spec === 'object' && typeof spec.text === 'string') {
-        const actual = (await readFile(found.file, 'utf8')).replace(/\r\n/g, '\n');
-        const expected = spec.text.replace(/\r\n/g, '\n');
-        checks.push(check(`产物 ${rel} 文本匹配`, actual === expected));
+        const result=await protocolTextMatch(job,row,found.file,spec.text);
+        checks.push(check(`产物 ${rel} 文本匹配`, result.matches, found.via?{...result.detail,via:found.via}:result.detail));
       } else if (spec && typeof spec === 'object' && spec.json !== undefined) {
         try {
           const actual = JSON.parse(await readFile(found.file, 'utf8'));
@@ -1039,7 +1082,26 @@ async function checkGenericCase(job, row, turns, manualReview) {
   // 4b. Protocol expected.calls & unavailable strict verification
   if (Array.isArray(job.expected?.calls) || Array.isArray(job.expected?.unavailable)) {
     hasStructuredCheck = true;
-    checks.push(...checkProtocolCalls(job.expected?.calls ?? [], allTools, job.expected?.unavailable ?? []));
+    // Match the timed operation itself, not a second shell call checking the filesystem.
+    const timeoutSpec=job.case_id==='WB-BASH-03' && job.expected?.calls?.[0]?.exitCode===null;
+    const target=timeoutSpec && allTools.find(t=>t.name==='bash' && t.input?.timeout!=null);
+    const protocol=checkProtocolCalls(job.expected?.calls ?? [], target?[target]:allTools, job.expected?.unavailable ?? []);
+    const incorrectAnswer=job.case_id==='WB-QUESTION-02' && turns.some(t=>t.question_events?.some(e=>
+      e.first_option?.submitted_at && e.first_option.status==='confirmed' &&
+      t.tools?.some(tool=>tool.callId===e.callID && tool.name==='question' && tool.status==='completed')));
+    if(incorrectAnswer){
+      // A scripted confirmation invalidates this observation of user cancellation.
+      // Preserve the failed attempt as evidence, never promote it to a pass.
+      checks.push(check('取消分支未执行，脚本误答首项',null,{originalAssertions:protocol}));
+    }else checks.push(...protocol);
+    if(timeoutSpec && job.expected.absent?.length){
+      checks.push(check('超时目标命令与指定文件、调用终态对应',
+        !!target?.callId && target.status==='completed' && target.exitCode==null &&
+        job.expected.absent.every(file=>String(target.input.command).includes(file)) &&
+        protocol.some(c=>c.detail?.callId===target.callId),
+        target?{callId:target.callId,status:target.status,exitCode:target.exitCode,
+         timeoutObserved:/timeout|timed out|超时/i.test(toolObservedText(target))}:'没有定时调用证据'));
+    }
   }
 
   // 4c. Pattern-based media artifact verification (e.g. OPS-C14 jpeg_count + dimensions + size)
@@ -1050,7 +1112,14 @@ async function checkGenericCase(job, row, turns, manualReview) {
   }
 
   // 5. Remaining business oracle tokens (when text artifacts are required, grade against artifacts only)
-  const oracleTokens = collectOracleTokens(oracle);
+  const structured=await structuredChecks(job,replyText,artifacts,allTools);
+  if(structured){
+    hasStructuredCheck=true;
+    checks.push(...structured);
+  }
+  const slides=job.case_id==='OPS-C13' && Number.isInteger(oracle?.slides) && Number.isInteger(oracle?.points_per_slide);
+  const remaining=structured && job.case_id==='OPS-C05'?{preserve:oracle?.preserve}:null;
+  const oracleTokens = collectOracleTokens(slides||structured?remaining:oracle);
   if (oracleTokens.length) {
     hasStructuredCheck = true;
     const corpus = hasExpectedTextArtifacts ? generatedTextBodies.join('\n') : [replyText, ...generatedTextBodies].join('\n');
@@ -1067,7 +1136,7 @@ async function checkGenericCase(job, row, turns, manualReview) {
   if (Array.isArray(job.expected?.absent) && job.expected.absent.length) {
     hasStructuredCheck = true;
     for (const rel of job.expected.absent) {
-      const found = await resolveGenericArtifact(job, rel);
+      const found = await findArtifact(job, turns, rel,{absent:true});
       checks.push(check(`未生成禁止文件 ${rel}`, !found));
     }
   }
@@ -1126,6 +1195,9 @@ export async function gradeCase(job,row,{rescanHistoricalOutputs=false}={}) {
       checks.push(check('WorkBuddy 官方评分',outcome,result?.reason ?? (result?undefined:'等待官方适配器对桌面工作区评分')));
     } else if(job.generic_driver){
       checks.push(...await checkGenericCase(job,row,turns,manualReview));
+      if(['ART-01','INT-06'].includes(job.case_id)){
+        manualReview.push({label:'核对交付列表与实际预览，文件内容校验不覆盖界面展示',status:'pending'});
+      }
     } else checks.push(check('专项验收',null,job.blockedReason));
   } else {
     checks.push(check('完成本题前置条件和全部轮次',null,row.reason ?? job.blockedReason ?? '缺少预期终态'));

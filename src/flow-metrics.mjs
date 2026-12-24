@@ -1,4 +1,4 @@
-import { findAcceptedPromptRequest, validOperationId } from './submission-receipt.mjs';
+import { findAcceptedPromptRequest, nonDispatch, validOperationId } from './submission-receipt.mjs';
 
 export const flowStageNames = Object.freeze([
   'submitToAccepted',
@@ -45,11 +45,13 @@ function directAcceptedReceipt(row, turn) {
       turn.desktop_submit_state === 'not-submitted' || !hasId(row.workspaceId) ||
       !hasId(turn.sessionId) || !hasId(turn.messageID)) return null;
   const receipt = turn.submission_receipt;
-  return receipt?.status === 204 && receipt.workspaceId === row.workspaceId &&
+  return !nonDispatch(turn) && !nonDispatch(receipt) && receipt?.status === 204 && receipt.workspaceId === row.workspaceId &&
     receipt.sessionId === turn.sessionId && receipt.messageID === turn.messageID ? receipt : null;
 }
 
 function acceptance(turn, channel, request, directReceipt, missing) {
+  if(nonDispatch(turn) || nonDispatch(turn.submission_receipt))
+    return absent('not-applicable','prompt-not-dispatched','run-recovery');
   if (channel === 'desktop') {
     const source = 'cdp-prompt-http-204';
     if (request) {

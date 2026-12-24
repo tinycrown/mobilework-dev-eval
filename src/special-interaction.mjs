@@ -9,7 +9,7 @@ import { evaluate, evaluateReadOnly, isCdpUnavailable } from './lib-cdp.mjs';
 import { exerciseDesktopJob } from './dev-turn.mjs';
 import { exactDesktopTerminal, exactDesktopUser, isEngineObservationTimeout, readEngineForPoll } from './dev-observation.mjs';
 import { cleanText, errorDetail, saveJson } from './storage.mjs';
-import { validOperationId } from './submission-receipt.mjs';
+import { assertPromptDispatch, nonDispatch, validOperationId } from './submission-receipt.mjs';
 
 const requiredText=['MW-TEST-021','SKILL-3751'];
 const teamChecks=['专家目录与当前引擎均可用的团长及两位成员','同一父用户消息的两次成功委派','两位登记成员各自在独立子会话完成','团长完成包含交付日期和审批风险的汇总'];
@@ -115,17 +115,20 @@ export function recordDirectReceipt(turn,workspaceId,receipt) {
     return;
   }
   turn.submission_http_status=204;
+  if(receipt.run_recovery)turn.run_recovery=receipt.run_recovery;
   if (Number.isFinite(receipt.response_at)) turn.submission_http_response_at=receipt.response_at;
-  const operationId=receipt.operation_id_source==='response_header'&&validOperationId(receipt.operationId)?receipt.operationId:null;
+  const operationId=!nonDispatch(receipt)&&receipt.operation_id_source==='response_header'&&validOperationId(receipt.operationId)?receipt.operationId:null;
   turn.submission_receipt={status:204,workspaceId,sessionId:turn.sessionId,messageID:turn.messageID,
     ...(Number.isFinite(receipt.response_at)?{response_at:receipt.response_at}:{}),
     partIds:turn.submitted_part_ids,operationId,operation_id_source:operationId?'response_header':null,engineMessageObserved:false};
+  if(receipt.run_recovery)turn.submission_receipt.run_recovery=receipt.run_recovery;
   turn.submission_correlation='http';
+  if(nonDispatch(receipt))return;
   turn.desktop_submit_state='accepted';
 }
 
 export function observeDirectUser(messages,turn) {
-  if (!exactDesktopUser(messages,turn)) return false;
+  if (nonDispatch(turn) || !exactDesktopUser(messages,turn)) return false;
   turn.engine_user_message_verified_at??=Date.now();
   if (turn.submission_receipt){
     turn.submission_receipt.engineMessageObserved=true;
@@ -162,6 +165,7 @@ export async function submitDirectPrompt(ctx,sid,prompt,{agent,permissionMode}) 
     const receipt=await engineWrite('/session/'+encodeURIComponent(sid)+'/prompt_async',
       {...request,model:{providerID:'mw-auto',modelID:'auto'},...(agent?{agent}:{}),permissionMode},{receipt:true});
     recordDirectReceipt(turn,ws.id,receipt?{...receipt,response_at:receipt.response_at??Date.now()}:receipt);
+    assertPromptDispatch(turn);
   } catch(error) {
     turn.submission_error=errorDetail(error);
     const uncertain=submissionIsUncertain(error);

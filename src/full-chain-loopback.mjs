@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loopbackChainLabels as labels } from './full-chain.mjs';
 import { cleanText, saveJson } from './storage.mjs';
-import { validOperationId } from './submission-receipt.mjs';
+import { assertPromptDispatch, recoveryFromHeaders, validOperationId } from './submission-receipt.mjs';
 
 const [checkout, destination, runId] = process.argv.slice(2);
 assert(path.isAbsolute(checkout ?? '') && path.isAbsolute(destination ?? '') && runId, '需要工作树、证据目录和用例 ID');
@@ -170,16 +170,18 @@ async function send(prompt, messageId, extra) {
     parts: [{ id: allocatePartId(), type: 'text', text: [prompt, extra].filter(Boolean).join('\n') }],
   }, sdkOptions());
   const responseAt = Date.now();
+  const run_recovery = response.response?.headers ? recoveryFromHeaders(response.response.headers) : null;
   const operationId = response.response?.headers.get('x-mw-operation-id') ?? null;
   report.http.push({ scope: 'coder-sdk', route: '/workspace/' + workspaceId + '/mobilecoder/session/' + sessionId + '/prompt_async',
-    workspaceId, sessionId, messageId, status: response.response?.status, responseAt, operationId,
+    workspaceId, sessionId, messageId, status: response.response?.status, responseAt, operationId, run_recovery,
     operationIdSource: operationId ? 'response_header' : null });
-  sdk(response, 204, 'prompt_async accepted');
+  sdk(response, 204, 'prompt_async response');
+  assertPromptDispatch({run_recovery});
   const found = await poll('用户消息持久化 ' + messageId, async () => (await history()).find(item => item.info.role === 'user' &&
     item.info.id === messageId && item.info.sessionID === sessionId && bodyText(item).includes(prompt)));
   report.turns.push({ sessionId, messageID: found.info.id, submitted_at: submittedAt, submission_http_response_at: responseAt, operationId,
     operation_id_source: operationId ? 'response_header' : null,
-    promptAccepted: true, status: 'running', index: report.turns.length + 1 });
+    run_recovery, promptAccepted: true, status: 'running', index: report.turns.length + 1 });
 }
 async function terminal(messageId) {
   const { response, messages } = await poll('同一父用户消息的助手终态', async () => {

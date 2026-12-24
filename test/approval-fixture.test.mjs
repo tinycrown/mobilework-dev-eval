@@ -9,7 +9,7 @@ import { prepareCases, gradeCase } from '../src/cases.mjs';
 import { approvalPrompt, validateApprovalFixture } from '../src/approval-fixture.mjs';
 import { maybeApprove, verifyApproval } from '../src/unified-approval.mjs';
 import { passesStrictCase } from '../src/grade.mjs';
-import { resolveBun } from '../src/runtime-tools.mjs';
+import { replayBinding, resolveBun } from '../src/runtime-tools.mjs';
 
 async function fixture(t,id='INT-02') {
   const root = await mkdtemp(path.join(os.tmpdir(),'mw-qa approval-'));
@@ -164,8 +164,9 @@ test('product asks for the QA Markdown fixture in default mode while a plain ext
     console.log(JSON.stringify([sessionBaseRuleset().find(r=>r.permission==='read'&&r.pattern==='*/.env.*')?.action,
       classify('read',file),classify('read',process.env.QA_ORIGINAL)]));
   `;
-  const result=execFileSync(bun,['-e',script],{cwd,windowsHide:true,timeout:15000,encoding:'utf8',
-    env:{...process.env,QA_FILE:f.file,QA_ROOT:f.job.workspace,
+  const binding=await replayBinding(config.clientRoot,f.job.folder);
+  const result=execFileSync(bun,['--no-install','--tsconfig-override',binding.config,'-e',script],{cwd,windowsHide:true,timeout:15000,encoding:'utf8',
+    env:{...binding.env,QA_FILE:f.file,QA_ROOT:f.job.workspace,
       QA_ORIGINAL:path.join(f.job.folder,'approval-fixture','approval-read.txt')}});
   assert.deepEqual(JSON.parse(result),['ask',['read','L3','card_high_risk',false],['read','L1','auto',true]]);
 });

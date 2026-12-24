@@ -8,6 +8,7 @@ import { approvalFixtureName, validateApprovalFixture } from './approval-fixture
 import { hasSpecialDriver } from './special-cases.mjs';
 import { recoveryCases, recoveryCaseIds } from './recovery-catalog.mjs';
 import { builtinCases, builtinCaseIds } from './builtin-catalog.mjs';
+import { isLegacyWrite02, needsProtocolRoot, protocolAction, write02Prompt } from './protocol-prompts.mjs';
 
 export { gradeCase } from './grade.mjs';
 
@@ -31,6 +32,25 @@ async function sourceFile(root, relative, datasetRoot) {
 
 function promptsFor(c, job, config = {}) {
   const prompts = [...(c.input?.prompts ?? (c.input?.prompt ? [c.input.prompt] : []))];
+  if (isLegacyWrite02(c,prompts)) {
+    prompts[0]=write02Prompt;
+    job.prompt_adjustment='WB-WRITE-02 补齐覆盖文件名、新回执内容与读回步骤';
+  }
+  if (prompts.length===1 && typeof prompts[0]==='string') {
+    const action=protocolAction(c,prompts[0]);
+    if(action!==prompts[0]){
+      prompts[0]=action;
+      job.prompt_adjustment='明确协议工具与操作参数';
+    }
+    if(c.case_id==='OPS-C13' && c.expected?.files?.includes('slides.pptx') && prompts[0].includes('部门OKR汇报slides.pptx')){
+      prompts[0]=prompts[0].replace('部门OKR汇报slides.pptx','部门OKR汇报，文件名严格为「slides.pptx」');
+      job.prompt_adjustment='明确幻灯片文件名';
+    }
+  }
+  if (needsProtocolRoot(c,prompts[0])) {
+    prompts[0]+='\n本题所有相对文件路径均以工作区根目录「{{CASE}}」为基准。请在该目录下使用对应的绝对路径读写文件。';
+    job.prompt_adjustment=[job.prompt_adjustment,'明确协议题文件基准目录'].filter(Boolean).join('，');
+  }
   if (c.case_id === 'SES-02') prompts.unshift('测试柜编号为 BOX-281，请回复收到。');
   // The scorer requires the exact Markdown filename but the original prompt
   // only names the JSON. State the delivery contract without exposing the oracle.

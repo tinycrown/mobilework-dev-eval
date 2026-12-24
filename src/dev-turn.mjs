@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import {snapshotDeliveries} from "./delivery-evidence.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { evaluate, evaluateReadOnly } from "./lib-cdp.mjs";
-import { isEngineObservationTimeout, measureDesktopStage, readEngineForPoll,
+import { exactDesktopTerminal, exactDesktopUser, isEngineObservationTimeout, measureDesktopStage, readEngineForPoll,
   recordDesktopPromptRequest as recordSubmission, recordResultVerification, submissionObservationMs } from "./dev-observation.mjs";
 import { maybeApprove, maybeAssistStalledApproval, verifyApproval } from "./unified-approval.mjs";
 import { approvalPrompt, validateApprovalFixture } from "./approval-fixture.mjs";
@@ -13,7 +14,7 @@ import { observeQuestions } from "./question-assist.mjs";
 import { questionDeadline } from "./question-timeout.mjs";
 import { switchWhileRunning } from "./unified-workspace-active.mjs";
 import { errorDetail } from "./storage.mjs";
-import { findPromptReceipt, samePromptOperation, submittedMessageId } from "./submission-receipt.mjs";
+import { assertPromptDispatch, findAcceptedPromptRequest, findReadablePrompt, nonDispatch, samePromptOperation, submittedMessageId } from "./submission-receipt.mjs";
 import { failureSurface, nextObservationDelay, observeFailedAttempt, permissionAttempts, productFailureError, rendererReadingSession, syncRecoveryActions } from "./desktop-settlement.mjs";
 
 const input='[contenteditable="true"][data-lexical-editor="true"]';
@@ -538,7 +539,8 @@ export async function setDraftPermission(client,mode,signal,route,qaEvidence){
 
 export async function inventory(dir,expectedNames){
   const items=[];
-  const expected=expectedNames?new Set(expectedNames.map(name=>name.replaceAll("\\","/").toLowerCase())):null;
+  const names=typeof expectedNames==='string'?[expectedNames]:Array.isArray(expectedNames)?expectedNames:Object.keys(expectedNames??{});
+  const expected=expectedNames?new Set(names.map(name=>name.replaceAll("\\","/").toLowerCase())):null;
   async function walk(d){for(const file of await readdir(d,{withFileTypes:true})){
     const loc=path.join(d,file.name);
     if(file.isDirectory()&&!file.isSymbolicLink()){await walk(loc);continue;}
@@ -875,7 +877,7 @@ function submissionActivity(network,start,workspaceId,submittedAt,priorSession){
   return {creation:creations.size===1 ? creations.values().next().value : null,ambiguousCreation:creations.size>1,prompts,firstSendWriteObserved};
 }
 
-function submittedRequests({prompts}){
+export function submittedRequests({prompts}){
   const identities=new Map(),conflicts=[];
   for(const request of prompts){
     const {sessionId,messageID}=request;
@@ -883,6 +885,11 @@ function submittedRequests({prompts}){
       typeof messageID!=="string" || !/^msg_[\w-]+$/.test(messageID))continue;
     const key=sessionId+"/"+messageID;
     const prior=identities.get(key);
+    // A paused retry cannot invalidate a genuine earlier acceptance of this user.
+    if(prior && (nonDispatch(prior) || nonDispatch(request))){
+      if(nonDispatch(prior) && !nonDispatch(request))identities.set(key,request);
+      continue;
+    }
     if(prior?.http_status===204 && request.http_status===204 && !samePromptOperation(prior,request)){
       conflicts.push(request);
       continue;
@@ -941,6 +948,11 @@ function markSubmissionCheckpoint(turn,candidates){
 function updateHttpAcceptance(stage,turn){
   if(turn.submission_correlation==="ambiguous-http"){
     stage.status="unverified";
+    stage.elapsed_ms=null;
+    return;
+  }
+  if(nonDispatch(turn)){
+    stage.status="blocked";
     stage.elapsed_ms=null;
     return;
   }
@@ -1040,6 +1052,25 @@ function terminalReply(reply){
     !["tool-calls","unknown"].includes(reply.info.finish));
 }
 
+// A transient page change must not move an accepted, still-running turn onto
+// the shorter post-timeout budget. Keep the original case and question clocks.
+export function canObserveAway(turn,workspaceId,requests){
+  if(!turn.submit_request_id || turn.submission_correlation!=="http+dom" ||
+      !turn.desktop_user_message_observed_at || !turn.engine_user_message_observed_at ||
+      turn.stop_requested || turn.abortReceipt || turn.later_session_turn_pending)return false;
+  const receipt=findAcceptedPromptRequest(requests,workspaceId,turn);
+  return receipt?.request_id===turn.submit_request_id && Number.isFinite(receipt.response_at) &&
+    receipt.response_at>=receipt.started_at;
+}
+
+function originalTurnVisible(route,workspaceId,panel,userId){
+  if(location.hash.split("?")[0]!==route ||
+    (localStorage.getItem("mobilework.react.activeWorkspace")??localStorage.getItem("openwork.react.activeWorkspace"))!==workspaceId)return false;
+  const users=[...document.querySelectorAll(panel+' [data-message-role="user"][data-message-id]')]
+    .filter(el=>el.getClientRects().length && !el.closest('[aria-hidden="true"]'));
+  return users.at(-1)?.dataset.messageId===userId;
+}
+
 function replyText(reply){
   return (reply.parts??[]).filter(part=>part.type==="text"&&!part.synthetic&&!part.ignored).map(part=>part.text).join("");
 }
@@ -1076,6 +1107,7 @@ async function observeSubmittedUser({client,signal,readEngine,save,ws,network=[]
         return;
       }
       const request=candidates[0];
+      if(nonDispatch(request))return;
       if(request){
         if(!turn.messageID){
           sampleSubmission();
@@ -1114,6 +1146,10 @@ async function observeSubmittedUser({client,signal,readEngine,save,ws,network=[]
       signal.throwIfAborted();
       const candidates=submittedRequests(activity());
       const accepted=candidates.length===1 ? candidates[0] : null;
+      if(nonDispatch(accepted)){
+        sampleSubmission();
+        assertPromptDispatch(turn);
+      }
       const sessionId=accepted?.sessionId??priorSession;
       const expectedRoute=sessionId ? draftRoute+"/"+encodeURIComponent(sessionId) : null;
       const dom=await readSubmittedTurnDom(client,signal,turn,(prior,needle,routePrefix,expected,expectedId,ambiguous,panel,card,findPreparationFailures)=>{
@@ -1141,6 +1177,10 @@ async function observeSubmittedUser({client,signal,readEngine,save,ws,network=[]
       const currentActivity=activity();
       const currentlyAccepted=submittedRequests(currentActivity);
       updateSessionCreation(turn,currentActivity.creation);
+      if(currentlyAccepted.length===1 && nonDispatch(currentlyAccepted[0])){
+        sampleSubmission();
+        assertPromptDispatch(turn);
+      }
       if(markSubmissionCheckpoint(turn,currentlyAccepted))await save();
       if(!priorSession && dom?.route===draftRoute && dom.preparationFailure && !before.preparationFailed && !dom.id &&
         Number.isFinite(turn.desktop_submit_action_returned_at) && turn.submission_correlation!=="ambiguous-http" &&
@@ -1388,6 +1428,7 @@ export async function exerciseDesktopJob(context){
         sampleSubmission();
       }
     });
+    assertPromptDispatch(turn);
     assert(turn.submission_correlation!=="ambiguous-http","本轮请求回执与桌面用户消息无法唯一关联");
     priorSession=sid;await save();
     if(turn.desktop_submit_action_error)await onCheckpoint?.("send-clicked",{workspaceId:ws.id,index:turn.index});
@@ -1451,8 +1492,46 @@ export async function exerciseDesktopJob(context){
     };
     let pollDelay=300,lastFailureProbeAt=0,lastEmptyProbeAt=0,syntheticGuard=null;
     const questions=questionDeadline(turn,signal,context.questionTimeoutSeconds);
+    let away;
+    const routeError=()=>Object.assign(Error("已离开原测试会话，停止读取本轮桌面正文"),
+      {blocked:true,code:"DESKTOP_REPLY_ROUTE_CHANGED"});
+    const observeAway=async()=>{
+      sampleSubmission();
+      if(!canObserveAway(turn,ws.id,activity().prompts))throw routeError();
+      const scope=readbackSignal??questions.signal;
+      const observed=await readEngineForPoll(readEngine,"/session/"+encodeURIComponent(sid)+"/message",scope,turn,save);
+      if(!observed)return;
+      const messages=observed.data;
+      const user=exactDesktopUser(messages,turn);
+      if(!user || messages.findLast(m=>m.info?.role==="user" && m.info.sessionID===sid)!==user)throw routeError();
+      // Do not resend, navigate, approve or answer a question on a different page.
+      await observeQuestions({...context,questionMode:"manual"},turn,messages,scope,questions);
+      const done=exactDesktopTerminal(messages,turn);
+      if(done)away.terminal_at??=Date.now();
+      else delete away.terminal_at;
+      const visible=await readSubmittedTurnDom(client,scope,turn,originalTurnVisible,
+        draftRoute+"/"+encodeURIComponent(sid),ws.id,activeTranscript,turn.messageID);
+      if(visible){
+        away.restored_at=Date.now();
+        away=undefined;
+        // Re-read both the latest assistant and the UI before confirming anything.
+        if(terminal && !done){
+          delete turn.desktop_reply_readback;
+          readbackLimit=readbackSignal=undefined;
+        }
+        terminal=null;
+        visibleRunningId=null;
+        pollDelay=300;
+        await save();
+      }else if(done && Date.now()-away.terminal_at>=15000){
+        // The existing settlement path keeps engine-only evidence separate from UI completion.
+        throw routeError();
+      }
+    };
     const readReply=async(scope=questions.signal)=>{
-      if(!terminal && !turn.operationId)await checkResend();
+      sampleSubmission();
+      assertPromptDispatch(turn);
+      if(!terminal && !turn.submit_request_id && !turn.operationId)await checkResend();
       turn.engine_reply_reads=(turn.engine_reply_reads??0)+1;
       const before=turn.last_snapshot_sha256;
       const observed=await readEngineForPoll(readEngine,"/session/"+encodeURIComponent(sid)+"/message",scope,turn,save);
@@ -1511,6 +1590,7 @@ export async function exerciseDesktopJob(context){
       return reply;
     };
     const final=await measureDesktopStage(row,"engine-and-desktop-reply",()=>until(questions.signal,async()=>{
+      if(away){await observeAway();return;}
       const last=terminal??await readReply();
       if(!last)return;
       if(terminalReply(last)){
@@ -1530,7 +1610,7 @@ export async function exerciseDesktopJob(context){
         }
         if(!readbackSignal || readbackLimit){
           sampleSubmission();
-          const receipt=findPromptReceipt(activity().prompts,ws.id,turn);
+          const receipt=findReadablePrompt(activity().prompts,ws.id,turn);
           const usesCaseDeadline=last.info.sessionID===sid && turn.submission_correlation!=="ambiguous-http" &&
             Boolean(receipt && receipt.request_id===turn.submit_request_id);
           if(!readbackSignal){
@@ -1569,8 +1649,14 @@ export async function exerciseDesktopJob(context){
         const pendingApproval=watchApproval ? readSurface(route,userId)?.pending : null;
         return {text:prose,stopped:![...document.querySelectorAll('button[aria-label="停止"]')].some(b=>b.getClientRects().length),pendingApproval};
       },last.info.id,draftRoute+"/"+encodeURIComponent(sid),activeTranscript,turn.messageID,!approval,failureSurface);
-      if(visual?.differentRoute)throw Object.assign(Error("已离开原测试会话，停止读取本轮桌面正文"),
-        {blocked:true,code:"DESKTOP_REPLY_ROUTE_CHANGED"});
+      if(visual?.differentRoute){
+        sampleSubmission();
+        if(job.scenario_id || job.special_driver || !canObserveAway(turn,ws.id,activity().prompts))throw routeError();
+        away={started_at:Date.now()};
+        (turn.route_interruptions??=[]).push(away);
+        await save();
+        return;
+      }
       if(!terminal){lastApprovalProbeAt=Date.now();await checkStalledApproval(visual?.pendingApproval??null);}
       if(terminal)await checkReadbackDeadline();
       if(!terminal && visual?.text)visibleRunningId=last.info.id;
@@ -1624,7 +1710,7 @@ export async function exerciseDesktopJob(context){
       if(!terminal || confirmed.info.id!==last.info.id || confirmed.info.finish!==last.info.finish ||
         confirmed.info.time.completed!==last.info.time.completed || replyText(confirmed)!==replyText(last))return;
       return {last:confirmed,visual};
-    },"未取得本轮引擎终态与界面正文",(job.timeout_s+(job.approval_grace_s??0))*1000,()=>terminal?300:pollDelay).catch(async error=>{
+    },"未取得本轮引擎终态与界面正文",(job.timeout_s+Math.max(job.approval_grace_s??0,context.questionTimeoutSeconds??60))*1000,()=>away?1000:terminal?300:pollDelay).catch(async error=>{
       if(questions.signal.reason?.code==="QUESTION_INPUT_TIMEOUT")throw questions.signal.reason;
       const readback=turn.desktop_reply_readback;
       if(!readback)throw error;
@@ -1644,6 +1730,7 @@ export async function exerciseDesktopJob(context){
       await save();
       throw error;
     })).finally(()=>{questions.dispose();sampleSubmission();});
+    assertPromptDispatch(turn);
     assert(turn.submission_correlation!=="ambiguous-http","本轮请求回执与桌面用户消息无法唯一关联");
     turn.text=replyText(final.last);
     Object.assign(turn.desktop_reply_readback,{status:"confirmed",ended_at:Date.now()});
@@ -1652,6 +1739,9 @@ export async function exerciseDesktopJob(context){
     await save();
     if(switchResult?.listEvidence)await recordResultVerification(row,'工作区往返列表回执',()=>switchResult.listEvidence);
     await recordResultVerification(row,'产物快照',async()=>{turn.outputs=await inventory(job.output_dir);});
+    if(job.generic_driver)await recordResultVerification(row,'本轮交付回执快照',async()=>{
+      turn.deliveries=await snapshotDeliveries(job,turn);
+    });
     if(approval){
       const verificationSignal=AbortSignal.any([signal,AbortSignal.timeout(5000)]);
       await recordResultVerification(row,'审批响应与原子调用核验',()=>verifyApproval({

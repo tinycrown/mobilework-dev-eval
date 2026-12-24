@@ -179,6 +179,28 @@ def leaves(data, path=()):
         yield ".".join(path), data
 
 
+def word_percentages(doc):
+    # Preserve table row boundaries. A baseline in parentheses cannot satisfy
+    # the current value, nor can the percentage belonging to the next metric.
+    rows = list(doc.iterfind(".//{*}tr"))
+    cells = {p for row in rows for p in row.iterfind(".//{*}p")}
+    def paragraph(p):
+        return "".join(t.text or "" for t in p.iterfind(".//{*}t"))
+    lines = [" ".join(paragraph(p) for p in row.iterfind(".//{*}p")) for row in rows]
+    lines.extend(paragraph(p) for p in doc.iterfind(".//{*}p") if p not in cells)
+    labels = re.compile(r"(活跃(?:用户)?|active.?users?|预算|budget)", re.I)
+    values = {"active_users": set(), "budget_used": set()}
+    for line in lines:
+        line = re.sub(r"[（(]\s*(?:基线|原值|之前|baseline)[^）)]*[）)]", "", line, flags=re.I)
+        parts = labels.split(line)
+        for name, span in zip(parts[1::2], parts[2::2]):
+            key = "budget_used" if re.match(r"预算|budget", name, re.I) else "active_users"
+            hits = re.findall(r"(?<![\d.])([+-]?\d+(?:\.\d+)?)\s*[%％]", re.split(r"[。；;]", span)[0])
+            if not re.search(r"基线|原值|baseline", span, re.I):
+                values[key].update(Decimal(hit) for hit in hits)
+    return values
+
+
 def audit_revision(job):
     out = Path(job["output_dir"])
     initial = read_json(Path(job["inputs"][0]["path"]))
@@ -198,17 +220,47 @@ def audit_revision(job):
             # 百分比字段允许按两位小数四舍五入比对（如 71.67% 对应 71.6667%），不放宽金额/整数等其他字段
             results.append(check(file+" / "+key, any(abs(n-target)<=Decimal("0.005") for n in candidates) if candidates else None))
     with zipfile.ZipFile(out/"final.docx") as arc:
-        body = "\n".join("".join(t.text or "" for t in p.iterfind(".//{*}t")) for p in xml(arc,"word/document.xml").iterfind(".//{*}p"))
+        doc = xml(arc,"word/document.xml")
+        body = "\n".join("".join(t.text or "" for t in p.iterfind(".//{*}t")) for p in doc.iterfind(".//{*}p"))
     results.append(check("最终 Word 保留三项风险", True if all(r in body for r in initial["known_risks"]) else None))
-    for name, pattern in [("活跃用户 80%", r"(活跃|active.?users?)[^\n。；;]{0,90}80(?:\.0+)?\s*[%％]"), ("预算 75%", r"(预算|budget)[^\n。；;]{0,90}75(?:\.0+)?\s*[%％]")]:
-        results.append(check("最终 Word "+name, True if re.search(pattern,body,re.I) else None))
+    metrics = word_percentages(doc)
+    for key, name in [("active_users", "活跃用户"), ("budget_used", "预算")]:
+        target = Decimal(str(expected["revised_percent"][key]))
+        values = metrics[key]
+        results.append(check(f"最终 Word {name} {target:g}%", values == {target} if len(values)==1 else None,
+                             [str(v) for v in sorted(values)]))
     return results
+
+
+def audit_slides(job, filename):
+    expected = job["expected"]["oracle"]
+    counts = []
+    with zipfile.ZipFile(Path(job["output_dir"]) / filename) as archive:
+        for i in range(1, expected["slides"] + 1):
+            slide = xml(archive, f"ppt/slides/slide{i}.xml")
+            points = 0
+            for p in slide.iterfind(".//{*}p"):
+                content = "".join(t.text or "" for t in p.iterfind(".//{*}t")).strip()
+                if content and (re.match(r"^(?:[•●▪◦‣]|[-*]\s+|\d+[.、)]\s*)\S?", content) or
+                                p.find(".//{*}buChar") is not None or p.find(".//{*}buAutoNum") is not None):
+                    points += 1
+            counts.append(points)
+    # Layout-only bullets and imported images need a visual check.
+    target = expected["points_per_slide"]
+    status = False if any(n > target for n in counts) else (True if all(n == target for n in counts) else None)
+    return [check("逐页核对要点数", status, counts)]
 
 
 if __name__ == "__main__":
     job = read_json(Path(sys.argv[1]))
     try:
-        results = audit_etl(job) if job["case_id"] in {"OPS-C09", "BND-OPS-02"} else audit_revision(job)
+        if job["case_id"] == "OPS-C13":
+            filename = sys.argv[2]
+            if filename not in ("slides.pptx", "部门OKR汇报slides.pptx"):
+                raise ValueError("不支持的演示文件名")
+            results = audit_slides(job, filename)
+        else:
+            results = audit_etl(job) if job["case_id"] in {"OPS-C09", "BND-OPS-02"} else audit_revision(job)
     except (SyntaxError, ET.ParseError, zipfile.BadZipFile, json.JSONDecodeError) as err:
         results = [check("产物格式可解析", False, str(err))]
     except (OSError, ValueError, KeyError, IndexError, RecursionError) as err:

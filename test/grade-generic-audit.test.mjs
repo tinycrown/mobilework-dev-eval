@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { gradeCase } from '../src/grade.mjs';
 import { summarizeRunModelEfficiency } from '../src/model-efficiency.mjs';
 
@@ -61,6 +62,31 @@ function makeRow(job, text, tools = [], outputs = []) {
     }],
   };
 }
+
+test('protocol TXT checks require two matching product hashes and never strip user headers blindly',async t=>{
+  const tmp=await mkdtemp(path.join(os.tmpdir(),'mw-txt-label-'));
+  t.after(()=>rm(tmp,{recursive:true,force:true,maxRetries:3}));
+  const text='status=approved\n', raw='MobileWork AI生成\n\n'+text;
+  const job=makeJob(tmp,{case_id:'WB-WRITE-02',generic_driver:'protocol',expected:{files:{'result.txt':{text}}}});
+  const row={...makeRow(job,'完成'),started_at:Date.now()-1000};
+  const folder=path.join(job.workspace,'.mobilework','ai-label');
+  await mkdir(folder,{recursive:true});
+  const hash=v=>createHash('sha256').update(v).digest('hex');
+  const entry={explicit:'applied',status:'applied',sourceHash:hash(text),labeledHash:hash(raw),appliedAt:new Date().toISOString()};
+  const grade=async()=> (await gradeCase(job,row)).checks.find(c=>c.label==='产物 result.txt 文本匹配');
+  await writeFile(path.join(job.workspace,'result.txt'),raw);
+  assert.equal((await grade()).status,'failed');
+  for(const change of [{sourceHash:hash('other')},{labeledHash:'x'},{appliedAt:'2000-01-01'},{explicit:'unsupported'},{}]){
+    await writeFile(path.join(folder,'index.json'),JSON.stringify({files:{'result.txt':{...entry,...change}}}));
+    const result=await grade();
+    assert.equal(result.status,Object.keys(change).length?'failed':'passed');
+    if(result.status==='passed')assert.equal(result.detail.verifiedProductLabel,true);
+  }
+  job.expected.files['result.txt'].text='status=rejected\n';
+  assert.equal((await grade()).status,'failed');
+  job.expected.files['result.txt'].text=raw;
+  assert.equal((await grade()).status,'passed');
+});
 
 test('OPS-C01: reply_exact=391 & tool_calls=0 passes on 391 and rejects 3910 or unexpected tool calls', async () => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'mw-audit-c01-'));

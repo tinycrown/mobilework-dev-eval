@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { loadConfig } from '../src/config.mjs';
-import { observeQuestions, reconcileQuestionReplies } from '../src/question-assist.mjs';
+import { observeQuestions, readBackQuestions, reconcileQuestionReplies } from '../src/question-assist.mjs';
 import { createNetworkObserver } from '../src/dev-observation.mjs';
 import { present } from '../src/report.mjs';
-import { questionDeadline, cleanupQuestion } from '../src/question-timeout.mjs';
+import { questionDeadline, cleanupQuestion, observeLateQuestions } from '../src/question-timeout.mjs';
+import { questionGrace } from '../src/campaign.mjs';
+import { isLegacyWrite02, needsProtocolRoot, write02Prompt } from '../src/protocol-prompts.mjs';
 import { desktopTransitionGuard, pendingAcceptedDesktopSettlement, pendingDesktopReplyRecovery } from '../src/dev-observation.mjs';
 
 function fixture() {
@@ -38,6 +40,156 @@ function fixture() {
   const event=()=>turn.question_events[0];
   return {context,turn,session,questions,request,state,messages,actions,reads,pending,network,step,event};
 }
+
+test('cancel fixture never chooses the first answer and only rejects one verified pending request',async()=>{
+  for(const option of ['eligible','manual','changed','failed','unbound']){
+    const f=fixture();
+    const id='WB-QUESTION-02';
+    f.context.row.case_id=id;
+    f.context.job={case_id:id,generic_driver:'protocol',expected:{calls:[{tool:'question',status:'error'}]}};
+    if(option==='manual')f.context.questionMode='manual';
+    if(option==='unbound')f.request.tool.callID='different';
+    f.context.client.send=async(method,{expression})=>{
+      assert.match(expression,/"action":"verify-reject"/);
+      if(option==='changed')f.request.id='que_other';
+      return {result:{value:{status:'verified'}}};
+    };
+    let count=0;
+    f.context.rejectProtocolQuestion=async key=>{
+      count++;
+      assert.equal(key,'que_demo');
+      if(option==='failed')throw Error('timeout');
+      return {status:200};
+    };
+    await f.step();await f.step();
+    assert.equal(count,['eligible','failed'].includes(option)?1:0);
+    assert.equal(f.event().first_option,undefined);
+    f.state.status='error';
+    await f.step();
+    if(option==='eligible')assert.equal(f.event().protocol_reject.status,'confirmed');
+    if(option==='failed')assert.equal(f.event().protocol_reject.status,'unconfirmed');
+  }
+});
+
+function lateFixture() {
+  const f=fixture();
+  f.context.job={prompts:['test']};
+  Object.assign(f.turn,{status:'timeout',submitted_at:1,ended_at:100,submission_http_status:204,submit_request_id:'r',
+    desktop_user_message_observed_at:3,engine_user_message_observed_at:4});
+  f.network.push({workspaceId:'ws_demo',sessionId:'ses_demo',messageID:'msg_user',started_at:1,response_at:2,
+    request_id:'r',method:'POST',path:'/workspace/ws_demo/mobilecoder/session/ses_demo/prompt_async',http_status:204});
+  Object.assign(f.context.row,{status:'timeout',workspace_network:structuredClone(f.network)});
+  f.poll=()=>observeLateQuestions(f.context,f.turn,f.messages,new AbortController().signal);
+  return f;
+}
+
+test('a question first seen during recovery is answered once and requires both the original tool and HTTP confirmation',async()=>{
+  const f=lateFixture();
+  await f.poll();
+  await f.poll();
+  const ev=f.event(), answer=ev.first_option;
+  assert.equal(ev.observed_in_settlement,true);
+  assert.equal(answer.status,'submitted');
+  assert.equal(f.actions.length,1);
+  assert.deepEqual(f.actions[0].owner,{workspaceId:'ws_demo',userId:'msg_user'});
+  assert.equal(f.turn.status,'timeout');
+  f.state.status='completed';
+  await f.poll();
+  assert.equal(f.turn.pending_question,undefined);
+  assert.equal(answer.status,'unconfirmed');
+  f.network.push({method:'POST',workspaceId:'ws_demo',path:'/workspace/ws_demo/mobilecoder/question/que_demo/reply',
+    started_at:answer.submitted_at+1,http_status:200,question_answers_sha256:answer.expected_sha256});
+  await f.poll();
+  assert.equal(f.actions.length,1);
+  assert.equal(answer.status,'confirmed');
+});
+
+test('CDP replacement reads the finished tool without replaying or guessing a missing POST response',async()=>{
+  const f=lateFixture();
+  await f.poll();
+  const answer=f.event().first_option;
+  f.context.row.workspace_network.push({method:'POST',workspaceId:'ws_demo',path:'/workspace/ws_demo/mobilecoder/question/que_demo/reply',
+    started_at:answer.submitted_at+1,question_answers_sha256:answer.expected_sha256});
+  const refresh=()=>readBackQuestions(f.context.row,f.turn,f.messages,new AbortController().signal,async()=>{});
+  await refresh();
+  assert.equal(answer.status,'submitted');
+  f.state.status='completed';
+  await refresh();
+  assert.equal(f.event().status,'completed');
+  assert.equal(f.turn.pending_question,undefined);
+  assert.equal(answer.status,'unconfirmed');
+  assert.equal(answer.http_status,null);
+  assert.equal(f.actions.length,1);
+});
+
+test('a late poll cannot answer a different turn, an unbound request or a previously sent question',async()=>{
+  for (const change of [
+    f=>f.turn.submit_request_id='different', f=>f.turn.stop_requested=true,
+    f=>f.turn.submission_correlation='ambiguous-http', f=>f.network[0].http_status=0,
+    f=>f.context.questionMode='manual', f=>f.request.tool.callID='another',
+    f=>f.network.push({...f.network[0],request_id:'other'}),
+    f=>f.messages.push({info:{role:'user',id:'msg_later',sessionID:'ses_demo'}}),
+    f=>f.network.push({method:'POST',workspaceId:'ws_demo',path:'/workspace/ws_demo/mobilecoder/question/que_demo/reply'})
+  ]) {
+    const f=lateFixture();
+    change(f);
+    await f.poll();
+    assert.equal(f.actions.length,0,String(change));
+  }
+});
+
+test('late polls keep one deadline and do not click after its expiry',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1000});
+  const f=lateFixture();
+  f.context.questionTimeoutSeconds=5;
+  f.pending.length=0;
+  await f.poll();
+  t.mock.timers.tick(4900);
+  await f.poll();
+  t.mock.timers.tick(1500);
+  f.pending.push(f.request);
+  await f.poll();
+  assert.equal(f.turn.question_timeout.detected_at,1000);
+  assert.equal(f.turn.question_timeout.source,'question');
+  assert.equal(f.actions.length,0);
+  assert.equal(desktopTransitionGuard([f.turn],f.context.row).reason,'QUESTION_SETTLEMENT_UNCONFIRMED');
+});
+
+test('case grace is limited to the remaining time of the current bound question',async()=>{
+  const f=lateFixture();
+  f.turn.status='running';
+  f.context.questionMode='manual';
+  await f.step();
+  const row=f.context.row, at=f.event().detected_at;
+  const grace=questionGrace(row,60,at+2400);
+  assert.equal(grace.seconds,57.6);
+  assert.equal(questionGrace(row,60,at+60000),null);
+  row.question_grace=grace;
+  assert.equal(questionGrace(row,60,at+3000),null);
+  delete row.question_grace;
+  f.turn.pending_question.callID='other';
+  assert.equal(questionGrace(row,60,at+3000),null);
+});
+
+test('only the known incomplete write-02 prompt with the matching fixture is upgraded',()=>{
+  const c={case_id:'WB-WRITE-02',driver:'protocol',source:'mobilework-workbuddy-derived',
+    expected:{files:{'result.txt':{text:'status=approved\n'}}}};
+  const old=['先核对已有交付回执，再按新内容完整替换，源文件保持原样。'];
+  assert.ok(isLegacyWrite02(c,old));
+  assert.match(write02Prompt,/read.*write.*status=approved.*read.*source\.txt/);
+  assert.equal(isLegacyWrite02(c,['自定义题面']),false);
+  assert.equal(isLegacyWrite02({...c,expected:{}},old),false);
+});
+
+test('protocol file cases get a workspace base path, without rewriting unrelated or explicit prompts',()=>{
+  const c={driver:'protocol',source:'mobilework-workbuddy-derived'};
+  assert.equal(needsProtocolRoot({...c,input:{files:['file.txt']}},'读取文件'),true);
+  assert.equal(needsProtocolRoot({...c,expected:{files:{'confirmation.txt':{}}}},'写入回执'),true);
+  assert.equal(needsProtocolRoot({...c,expected:{absent:['confirmation.txt']}},'取消'),true);
+  assert.equal(needsProtocolRoot({...c,expected:{unchanged:['file']}},'读取 {{CASE}}/file'),false);
+  assert.equal(needsProtocolRoot(c,'建立待办'),false);
+  assert.equal(needsProtocolRoot({...c,source:'other',input:{files:['test']}},'读取文件'),false);
+});
 
 test('first is the default, with an explicit observe-only manual mode',async()=>{
   assert.equal((await loadConfig()).questionMode,'first');

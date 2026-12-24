@@ -1,3 +1,4 @@
+import { nonDispatch } from './submission-receipt.mjs';
 import path from 'node:path';
 import { mkdir, mkdtemp, readFile } from 'node:fs/promises';
 import net from 'node:net';
@@ -38,7 +39,7 @@ const usesDesktop = job => !job.special_driver || job.transport === 'desktop' ||
 export function approvalGrace(job,row,now) {
   if(!job.approval_grace_s || !['INT-02','INT-03'].includes(job.case_id) || row.approval_grace)return null;
   const turn=row.turns.at(-1);
-  if(!turn?.messageID || !turn.sessionId || turn.status!=='running' || turn.submission_http_status!==204 ||
+  if(!turn?.messageID || !turn.sessionId || turn.status!=='running' || nonDispatch(turn) || turn.submission_http_status!==204 ||
      turn.submission_correlation==='ambiguous-http' || !turn.engine_user_message_observed_at ||
      turn.engine_terminal_observed_at || turn.stop_requested || turn.later_session_turn_pending)return null;
   const children=(turn.tools??[]).filter(t=>['subagent','task'].includes(t.name) && t.callId &&
@@ -50,17 +51,39 @@ export function approvalGrace(job,row,now) {
   return {started_at:now,seconds,task_call_id:task.callId,task_started_at:task.time.start};
 }
 
-function caseDeadline(job,row) {
-  if(!job.approval_grace_s)return {signal:AbortSignal.timeout(job.timeout_s*1000)};
+export function questionGrace(row,seconds,now) {
+  const turn=row.turns.at(-1), pending=turn?.pending_question;
+  if (!pending?.callID || !pending.messageID || row.question_grace || turn.status!=='running' ||
+      !turn.messageID || !turn.sessionId || nonDispatch(turn) || turn.submission_http_status!==204 ||
+      turn.submission_correlation==='ambiguous-http' || !turn.engine_user_message_observed_at ||
+      turn.engine_terminal_observed_at || turn.stop_requested || turn.later_session_turn_pending ||
+      turn.question_timeout || turn.abortReceipt) return null;
+  const event=turn.question_events?.find(e=>e.status==='waiting' && !e.timed_out_at &&
+    e.userMessageID===turn.messageID && e.messageID===pending.messageID && e.callID===pending.callID);
+  const age=now-event?.detected_at;
+  if (!Number.isFinite(age) || age<0 || age>=seconds*1000) return null;
+  return {started_at:now,seconds:(seconds*1000-age)/1000,call_id:event.callID,detected_at:event.detected_at};
+}
+
+function caseDeadline(job,row,questionSeconds) {
+  const base=AbortSignal.timeout(job.timeout_s*1000);
   const controller=new AbortController();
-  const expire=()=>controller.abort(new DOMException('用例审批等待达到上限','TimeoutError'));
-  let timer=setTimeout(()=>{
-    const grace=approvalGrace(job,row,Date.now());
-    if(!grace)return expire();
-    row.approval_grace=grace;
-    timer=setTimeout(expire,grace.seconds*1000);
-  },job.timeout_s*1000);
-  return {signal:controller.signal,dispose:()=>clearTimeout(timer)};
+  let timer;
+  const expire=()=>controller.abort(base.reason);
+  function onDeadline() {
+    // A question detected near the case limit keeps only its original remaining time.
+    const now=Date.now(), pending=questionGrace(row,questionSeconds,now);
+    const grace=pending ?? approvalGrace(job,row,now);
+    if (!grace) return expire();
+    if (pending) row.question_grace=grace;
+    else row.approval_grace=grace;
+    timer=setTimeout(expire,Math.round(grace.seconds*1000));
+  }
+  base.addEventListener('abort',onDeadline,{once:true});
+  return {signal:controller.signal,dispose(){
+    base.removeEventListener('abort',onDeadline);
+    clearTimeout(timer);
+  }};
 }
 
 function initialRow(job) {
@@ -526,7 +549,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
           await save();
           await persistReport();
           log('['+job.case_id+'] '+job.title);
-          const deadline=caseDeadline(job,row);
+          const deadline=caseDeadline(job,row,config.questionTimeoutSeconds??60);
           const timeout=deadline.signal;
           const scope=AbortSignal.any([signal,timeout]);
           try {
@@ -558,10 +581,10 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
             if (timeout.aborted && !signal.aborted) {
               const lastStage=(row.desktop_stages ?? []).at(-1);
               if (lastStage && (lastStage.status==='cancelled' || lastStage.status==='running')) lastStage.status='timeout';
-              if (row.approval_grace || error.name==='AbortError' || /The operation was aborted/i.test(row.error.message ?? '')) {
+              if (row.approval_grace || row.question_grace || error.name==='AbortError' || /The operation was aborted/i.test(row.error.message ?? '')) {
                 const activeStage = (row.desktop_stages ?? []).findLast?.(s => s.status === 'timeout' || s.status === 'running')?.name;
                 const waitingQuestion = Boolean(row.turns.at(-1)?.pending_question);
-                row.error.message = '用例达到 ' + (job.timeout_s+(row.approval_grace?.seconds??0)) + 's 时限超时' +
+                row.error.message = '用例达到 ' + (job.timeout_s+(row.approval_grace?.seconds??row.question_grace?.seconds??0)) + 's 时限超时' +
                   (activeStage ? '（阶段：' + activeStage + '）' : '') +
                   (waitingQuestion ? '（等待追问输入）' : '');
               }

@@ -95,7 +95,9 @@ async function exercise(drive,input,second,stop){
   if(cleanup([first])!=='user-input')throw Error('Never stop with user input');
   await check({},'user-input');
   panel().querySelector('input').value='';
-  await check({},'clicked');
+  await check({owner:{workspaceId:'ws_other',userId:'msg_qa'}},'route-mismatch');
+  await check({owner:{workspaceId:'ws_qa',userId:'msg_other'}},'route-mismatch');
+  await check({owner:{workspaceId:'ws_qa',userId:'msg_qa'}},'clicked');
   const single=window.replies.slice();
   await mount([second]);
   const buttons=[...panel().querySelectorAll('button')].filter(b=>b.querySelector(':scope > span:nth-child(2)'));

@@ -12,6 +12,22 @@ import path from 'node:path';
 import {runCampaign} from './fixture-campaign.mjs';
 import {createNetworkObserver,desktopTransitionGuard,observeEngine,reconcileCapturedPromptReceipts} from '../src/dev-observation.mjs';
 import {canAttachDesktop,followupReadRecoveryRoute,serverApi} from '../src/dev-client.mjs';
+import {canObserveAway} from '../src/dev-turn.mjs';
+
+test('passive route recovery needs the exact 204 and both user observations, even without an operation ID',()=>{
+  const turn={sessionId:'ses_a',messageID:'msg_a',submitted_at:10,submit_request_id:'req',
+    desktop_user_message_observed_at:20,engine_user_message_observed_at:22,submission_correlation:'http+dom'};
+  const req={request_id:'req',workspaceId:'ws_a',sessionId:'ses_a',messageID:'msg_a',started_at:12,response_at:19,
+    method:'POST',http_status:204,path:'/workspace/ws_a/mobilecoder/session/ses_a/prompt_async'};
+  assert.equal(canObserveAway(turn,'ws_a',[req]),true);
+  for(const change of [{submission_correlation:'ambiguous-http'},{desktop_user_message_observed_at:null},
+    {engine_user_message_observed_at:null},{stop_requested:true},{later_session_turn_pending:true},{abortReceipt:{}}])
+    assert.equal(canObserveAway({...turn,...change},'ws_a',[req]),false);
+  for(const change of [{workspaceId:'ws_b'},{sessionId:'ses_b'},{messageID:'msg_b'},{request_id:'other'},
+    {response_at:11},{http_status:202}])
+    assert.equal(canObserveAway(turn,'ws_a',[{...req,...change}]),false);
+  assert.equal(canObserveAway(turn,'ws_a',[req,{...req,request_id:'other'}]),false);
+});
 
 const binary=process.env.MOBILEWORK_EVAL_TEST_ELECTRON;
 test('the editor alone cannot qualify a desktop still connecting to the workspace service', () => {
@@ -296,6 +312,8 @@ async function showQuestionFixture(session) {
   const [request]=await (await fetch(base+'/question'+query)).json();
   const panel=document.createElement('div');
   panel.className='border-[var(--mw-question-panel-border)]';
+  // Like the desktop composer, the question stays in view below a long transcript.
+  panel.style.cssText='position:fixed;bottom:0;left:0;background:white;z-index:10';
   document.body.appendChild(panel);
   const answers=[];
   for(const [index,page] of request.questions.entries()){
@@ -387,7 +405,14 @@ document.querySelector('[aria-label=运行任务]').onclick=async()=>{
    method:'POST',body:JSON.stringify({messageID:'msg_'+n,prompt,model:{providerID:'fixture',modelID:'chat'}})});
  if(response.status!==204)throw Error('Prompt not accepted');
  progress.remove();
+ if(window.routeAway && n===2){
+   setTimeout(()=>{location.hash='#/workspace/ws_other/session/ses_other';},900);
+   setTimeout(()=>{location.hash=root+'/'+sid;},5200);
+ }
  const readHistory=async()=>await (await fetch(session+'/message')).json();
+ if(window.deferQuestion && n===2){
+   while(!await (await fetch('/fixture-settling')).json())await new Promise(r=>setTimeout(r,100));
+ }
  let history=await readHistory();
  if(history.some(m=>m.info.parentID==='msg_'+n && m.parts.some(p=>p.callID==='call_late'))){
    while(!await (await fetch('/fixture-settling')).json())await new Promise(r=>setTimeout(r,100));
@@ -420,11 +445,14 @@ for(const [scenario,title] of [
   ['first','hidden Electron target: answer two question pages in one POST, settle and continue the same session'],
   ['manual','hidden Electron target: independent question timeout stops only the owned turn and confirms cleanup'],
   ['late','hidden Electron target: approval after timeout uses one bound click, then confirms the original reply'],
+  ['late-question','hidden Electron target: a question first exposed after case timeout gets one reply in settlement'],
+  ['route-return','hidden Electron target: a temporary route change after 204 does not end the original case or trigger a resend'],
 ])test(title, {
   skip: !binary && 'Set MOBILEWORK_EVAL_TEST_ELECTRON to an installed Electron executable',timeout:40000
 }, async t=>{
-  const late=scenario==='late';
-  const withQuestions=scenario==='first'||scenario==='manual';
+  const lateQuestion=scenario==='late-question';
+  const late=scenario==='late'||lateQuestion;
+  const withQuestions=scenario==='first'||scenario==='manual'||lateQuestion;
   let settling=false;
   const root=await mkdtemp(path.join(os.tmpdir(),'mobilework-dev-eval-test-'));
   const sessions=[],workspaces=[],calls=[];
@@ -444,7 +472,9 @@ for(const [scenario,title] of [
     res.setHeader('Content-Type','application/json');
     if(route==='/'){
       res.setHeader('Content-Type','text/html;charset=utf-8');
-      res.end(fixtureHtml+(scenario==='plain'?'<script type="module" src="/assets/app-fixture.js"></script>':''));
+      res.end(fixtureHtml+(scenario==='plain'?'<script type="module" src="/assets/app-fixture.js"></script>':'')+
+        (scenario==='route-return'?'<script>window.routeAway=true</script>':'')+
+        (lateQuestion?'<script>window.deferQuestion=true</script>':''));
       return;
     }
     if(route==='/assets/app-fixture.js'){
@@ -527,12 +557,17 @@ for(const [scenario,title] of [
           tokens:{input:10,output:3},time:{completed:Date.now()}},
         parts:[{type:'tool',tool:'read',id:'part_'+n,callID:'call_'+n,state:{status:'completed',input:{filePath:'fixture.txt'},output:'scoped fixture output'}},
           {type:'reasoning',text:'excluded-private-part'},{type:'text',text}]};
-      if(late && n===2){
+      if(scenario==='route-return' && n===2){
+        const step={info:{role:'assistant',id:'asst_2',parentID:data.messageID,sessionID:'ses_fixture',time:{created:Date.now()}},
+          parts:[{type:'text',text}]};
+        sessions.push(step);
+        setTimeout(()=>{Object.assign(step,answer);step.info.time.completed=Date.now();},2000);
+      }else if(scenario==='late' && n===2){
         const step={info:{role:'assistant',id:'asst_2',parentID:data.messageID,sessionID:'ses_fixture',time:{created:Date.now()}},
           parts:[{type:'tool',tool:'read',callID:'call_late',state:{status:'running',input:{filePath:'fixture.txt'}}}]};
         pending={step,answer};
         sessions.push(step);
-      }else if(withQuestions && n===1){
+      }else if(withQuestions && n===(lateQuestion?2:1)){
         const start=Date.now();
         const step={info:{role:'assistant',id:request.tool.messageID,sessionID:request.sessionID,parentID:data.messageID,
           modelID:'fixture',time:{created:start}},parts:[{type:'tool',id:'part_question',callID:request.tool.callID,tool:'question',
@@ -542,7 +577,10 @@ for(const [scenario,title] of [
       }else sessions.push(answer);
       res.writeHead(204,{'X-MW-Operation-Id':'op_'+String(n).repeat(64)});res.end();return;
     }
-    if(route.endsWith('/message')){res.end(JSON.stringify(sessions));return;}
+    if(route.endsWith('/message')){
+      const visible=lateQuestion && !settling ? sessions.filter(m=>m!==pending?.step) : sessions;
+      res.end(JSON.stringify(visible));return;
+    }
     res.writeHead(404);res.end('{}');
   });
   api.listen(0,'127.0.0.1');await once(api,'listening');
@@ -600,10 +638,24 @@ for(const [scenario,title] of [
     return;
   }
   assert.deepEqual(aborts,[]);
-  assert.equal(row.status,'completed',JSON.stringify({logs,reason:row.reason,target:result.state.target}));
+  assert.equal(row.status,'completed',JSON.stringify({logs,reason:row.reason,target:result.state.target,
+    ...(lateQuestion?{guard:row.desktop_transition_guard,questions:row.turns.at(-1)?.question_events,replies}: {})}));
   assert.equal(row.renderer_workspace.ready,true);
   assert.equal(result.state.target.build.version,'fixture');
   assert.equal(calls.length,2);
+  if(lateQuestion){
+    assert.equal(row.flow_recovery.original_case.status,'timeout');
+    const turn=row.turns[1];
+    assert.equal(turn.desktop_reply_readback.late_confirmed,true);
+    assert.equal(turn.visible_text,'BOX-281');
+    assert.equal(turn.question_events.length,1);
+    assert.equal(turn.question_events[0].observed_in_settlement,true);
+    assert.equal(turn.question_events[0].first_option.status,'confirmed');
+    assert.equal(turn.pending_question,undefined);
+    assert.deepEqual(replies,[{answers:[['表格'],['升序']]}]);
+    assert.equal(pending,null);
+    return;
+  }
   if(late){
     assert.equal(row.flow_recovery.original_case.status,'timeout');
     assert.equal(row.turns[1].desktop_reply_readback.late_confirmed,true);
@@ -637,6 +689,14 @@ for(const [scenario,title] of [
   assert.equal(row.turns[1].draft_check.matches,true);
   assert.equal(calls[1].prompt,c.input.prompt);
   assert.equal(row.turns[1].visible_text,'BOX-281');
+  if(scenario==='route-return'){
+    const turn=row.turns[1],gaps=turn.route_interruptions;
+    assert.equal(gaps?.length,1);
+    assert.ok(gaps[0].restored_at>gaps[0].started_at);
+    assert.equal(turn.stop_attempted_at,undefined);
+    assert.equal(row.flow_recovery,undefined);
+    assert.ok(turn.desktop_reply_readback.ended_at>=gaps[0].restored_at);
+  }
   assert.equal(row.turns[1].operationId,'op_'+'2'.repeat(64));
   assert.equal(row.turns[1].operation_id_source,'response_header');
   assert.deepEqual(row.turns[1].requested_model,{providerID:'fixture',modelID:'chat'});

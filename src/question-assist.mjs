@@ -15,6 +15,14 @@ export function replyRequests(network, workspaceId, id) {
 // The tool can finish before CDP receives the HTTP response. Reconcile again at case close.
 export function reconcileQuestionReplies(turn,workspaceId,network) {
   for (const event of turn.question_events ?? []) {
+    if(event.protocol_reject){
+      const reject=event.protocol_reject;
+      if(replyRequests(network,workspaceId,event.questionId).length)reject.status='ambiguous';
+      else if(reject.status==='accepted' && event.status!=='waiting'){
+        reject.status=event.status==='error'?'confirmed':'failed';
+      }
+      continue;
+    }
     const auto=event.first_option;
     if (!auto?.submitted_at) continue;
     const replies=replyRequests(network,workspaceId,event.questionId);
@@ -72,6 +80,44 @@ function pages(questions) {
   return result;
 }
 
+// Only the cancellation protocol fixture may call the service. Never use this
+// for ordinary questions or as a fallback for a failed UI click.
+async function rejectFixture(context,turn,event,input,signal) {
+  if(event.protocol_reject || event.first_option || turn.status!=='running' ||
+    context.job?.generic_driver!=='protocol' || context.job.case_id!==context.row.case_id ||
+    context.job.expected?.calls?.[0]?.tool!=='question'||context.job.expected.calls[0].status!=='error'||
+    !context.rejectProtocolQuestion || turn.question_events.length!==1 ||
+    Date.now()<(nextProbe.get(event)??0))return;
+  nextProbe.set(event,Date.now()+1000);
+  const {ws,network=[],client}=context;
+  const questions=pages(input);
+  if(questions?.length!==1)return;
+  try{
+    const pending=await findPendingQuestion(context,turn,event,signal);
+    const req=pending?.request;
+    if(!req || JSON.stringify(pages(req.questions))!==JSON.stringify(questions) ||
+       replyRequests(network,ws.id,req.id).length)return;
+    const questionId=req.id;
+    const args={route:'#/workspace/'+encodeURIComponent(ws.id)+'/session/'+encodeURIComponent(turn.sessionId),
+      total:1,index:0,question:questions[0],action:'verify-reject',owner:{workspaceId:ws.id,userId:turn.messageID}};
+    const result=await evaluate(client,'('+driveQuestionPanel.toString()+')('+JSON.stringify(args)+')',{signal});
+    if(result?.status==='user-input'){event.protocol_reject={status:'manual'};return;}
+    if(result?.status!=='verified')return;
+    const current=await findPendingQuestion(context,turn,event,signal);
+    if(current?.request.id!==questionId || current.route!==pending.route ||
+       JSON.stringify(pages(current.request.questions))!==JSON.stringify(questions) ||
+       replyRequests(network,ws.id,questionId).length || signal.aborted)return;
+    event.questionId=questionId;
+    const action=event.protocol_reject={status:'submitted',source:'workspace-api',submitted_at:Date.now()};
+    const receipt=await context.rejectProtocolQuestion(questionId,pending.route,signal);
+    action.http_status=receipt.status;
+    action.status=receipt.status===200?'accepted':'failed';
+  }catch(error){
+    if(event.protocol_reject)Object.assign(event.protocol_reject,{status:'unconfirmed',http_status:error.httpStatus??null});
+    signal.throwIfAborted();
+  }
+}
+
 async function answerFirst(context, turn, event, input, signal) {
   const {ws,network=[],client}=context;
   const auto=event.first_option ??= {status:'waiting',page:0,selected:[]};
@@ -104,6 +150,8 @@ async function answerFirst(context, turn, event, input, signal) {
   const index=auto.page, question=questions[index];
   const action=auto.selected.length>index ? 'send' : 'select';
   const args={route,index,total:questions.length,question,action};
+  if (turn.status==='timeout') args.owner={workspaceId:ws.id,userId:turn.messageID};
+  signal.throwIfAborted();
   let result;
   const startedAt=Date.now();
   try {
@@ -130,6 +178,14 @@ async function answerFirst(context, turn, event, input, signal) {
     auto.submitted_at=result.clicked_at ?? startedAt;
     auto.status='submitted';
   }
+}
+
+// A replacement CDP connection has no live submission observer. Reconcile
+// the original tool state without dispatching again or inventing an HTTP reply.
+export async function readBackQuestions(row,turn,messages,signal,save) {
+  if (!turn.question_events?.length || !Array.isArray(messages)) return;
+  await observeQuestions({row,ws:{id:row.workspaceId},network:row.workspace_network??[],questionMode:'manual',save},
+    turn,messages,signal);
 }
 
 export async function observeQuestions(context,turn,messages,signal,deadline) {
@@ -165,10 +221,15 @@ export async function observeQuestions(context,turn,messages,signal,deadline) {
     const {ev,part}=active;
     turn.pending_question={callID:ev.callID,messageID:ev.messageID,detected_at:ev.detected_at};
     const latest=messages.findLast(({info})=>info?.role==='user' && info.sessionID===sid);
-    if (context.questionMode==='first' && running.length===1 && part?.status==='running' && part.input &&
+    const late=deadline?.latePoll && turn.status==='timeout';
+    if (late) ev.observed_in_settlement=true;
+    if (!signal.aborted && !turn.question_timeout && !turn.stop_requested &&
+        context.questionMode==='first' && running.length===1 && part?.status==='running' && part.input &&
         ev.status==='waiting' && latest?.info.id===turn.messageID && context.ws.id===context.row.workspaceId &&
-        !turn.later_session_turn_pending && turn.submission_correlation!=='ambiguous-http' && turn.status==='running') {
-      await answerFirst(context,turn,ev,part.input,signal);
+        !turn.later_session_turn_pending && turn.submission_correlation!=='ambiguous-http' && (turn.status==='running' || late)) {
+      if(context.row.case_id==='WB-QUESTION-02'||context.job?.case_id==='WB-QUESTION-02')
+        await rejectFixture(context,turn,ev,part.input,signal);
+      else await answerFirst(context,turn,ev,part.input,signal);
     }
   }
   reconcileQuestionReplies(turn,context.ws.id,context.network??[]);

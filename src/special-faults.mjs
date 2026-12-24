@@ -6,7 +6,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {promisify,isDeepStrictEqual} from 'node:util';
 import {resolveModelProxy} from './special-model.mjs';
-import {pythonCandidates,resolveBun} from './runtime-tools.mjs';
+import {pythonCandidates,replayBinding,resolveBun} from './runtime-tools.mjs';
 import {sha256File} from './hash.mjs';
 
 const execute = promisify(execFile);
@@ -48,8 +48,10 @@ async function replay(job,s,config,signal,perfSampler) {
   await mkdir(out);
   const bun=resolveBun(config);
   const fixture=job.inputs[0];
-  const run=await shell(bun,['run','--tsconfig-override',path.join(config.clientRoot,'apps/app/tsconfig.json'),script('late-session.ts'),
-    fixture.path,out,config.clientRoot,job.run_id],{cwd:job.workspace,signal,timeout:60000,perfSampler,isolatedLabel:'bnd-ses-03-replay'});
+  const binding=await replayBinding(config.clientRoot,out);
+  const run=await shell(bun,['run','--no-install','--tsconfig-override',binding.config,script('late-session.ts'),
+    fixture.path,out,config.clientRoot,job.run_id],{cwd:job.workspace,env:binding.env,signal,timeout:60000,perfSampler,isolatedLabel:'bnd-ses-03-replay'});
+  run.sourcePackages=binding.sourcePackages;
   await saveJson(path.join(out,'process.json'),run);s.artifacts.push('late-replay/process.json');
   let record;
   try{record=await loadJson(path.join(out,'result.json'));}catch{throw blocked('迟到事件驱动未产出事件记录：'+(run.stderr||run.stdout).slice(0,600));}

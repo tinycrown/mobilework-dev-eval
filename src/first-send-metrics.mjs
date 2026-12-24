@@ -1,3 +1,4 @@
+import { nonDispatch } from './submission-receipt.mjs';
 // DOM timestamps use performance.timeOrigin + performance.now(). CDP wallTime
 // is converted to ms by the submit collector. Do not turn invisible phases into zeroes.
 const diff=(start,end)=>Number.isFinite(start)&&Number.isFinite(end)?Number((end-start).toFixed(1)):null;
@@ -16,11 +17,13 @@ export function summarizeFirstSend(events,turn){
     label:e.label,fromClickMs:diff(click.at,e.at),durationMs:diff(e.at,phases[i+1]?.at??dismiss?.at)
   }));
   const create=turn.create_session_http;
-  const accepted=turn.submission_http_status===204?turn.submission_http_response_at:null;
+  const accepted=!nonDispatch(turn)&&turn.submission_http_status===204?turn.submission_http_response_at:null;
   const visible=click.visible&&!slice.some(e=>e.kind==='visibility'&&!e.visible&&(!dismiss||e.at<=dismiss.at));
   return {
-    status:!visible?'hidden':!steps.length||!dismiss||!Number.isFinite(accepted)||!turn.operationId||
+    // Timing and the strict response-header contract are independent.
+    status:!visible?'hidden':!steps.length||!dismiss||!Number.isFinite(accepted)||
       turn.submission_correlation==='ambiguous-http'?'partial':'observed',
+    operationIdSource:turn.operation_id_source??null,
     clickAt:click.at,steps,sessionId:turn.sessionId,messageID:turn.messageID,operationId:turn.operationId,
     clickToCreateMs:diff(click.at,create?.started_at),createMs:diff(create?.started_at,create?.response_at),
     createToPromptGapMs:diff(create?.response_at,turn.submission_http_started_at),

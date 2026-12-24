@@ -76,6 +76,8 @@ export function present(row) {
       cleanup:t.question_cleanup?.status??'unverified'} : {}),
     selected:e.first_option?.selected, total:e.first_option?.total, status:e.first_option?.status??'observed',
     httpStatus:e.first_option?.http_status, reason:e.first_option?.reason,
+    ...(e.protocol_reject?{status:e.protocol_reject.status==='confirmed'?'rejected':e.protocol_reject.status,
+      httpStatus:e.protocol_reject.http_status,reason:'取消协议专项，走工作区服务，不计为界面点击'}:{}),
   })));
   const pendingReview=row.grading?.manualReview?.find(item=>item.status==='pending');
   const checkFailure=row.grading?.checks?.find(check=>check.status==='failed')?.label;
@@ -314,7 +316,7 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
   const questionCases=cases.filter(c=>c.questions?.length);
   if (questionCases.length) {
     const statuses={observed:'仅观测',waiting:'等待操作',manual:'转人工',submitted:'已点提交',confirmed:'已核实首项',
-      unconfirmed:'未确认',ambiguous:'回执冲突',failed:'应答核验失败'};
+      unconfirmed:'未确认',ambiguous:'回执冲突',failed:'应答核验失败',rejected:'已核实拒绝',accepted:'拒绝已受理'};
     lines.push('', '## 桌面追问', '',
       '选项序号从 1 开始。自动选择只有在本轮答案匹配、HTTP 200 且原工具完成后才记为已核实。业务结果仍由用例断言判定。', '',
       '| 用例 | 回合 | 追问 ID 或调用 ID | 各题选项序号 | HTTP | 工具 | 自动应答 | 备注 |',

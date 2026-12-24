@@ -1,11 +1,11 @@
 // Serialized into the renderer. Caller must bind the pending question to the
 // current tool call first: QuestionPanel does not expose request IDs in its DOM.
-export function driveQuestionPanel({route,index,total,question,action}) {
+export function driveQuestionPanel({route,index,total,question,action,owner}) {
   if(!/^#\/workspace\/[^/?#]+\/session\/[^/?#]+$/.test(route) || location.hash.split('?')[0]!==route)
     return {status:'route-mismatch'};
   if(!Number.isInteger(index) || !Number.isInteger(total) || index<0 || index>=total)
     return {status:'page-mismatch'};
-  if(!['select','send'].includes(action) || (action==='send' && question?.multiple!==true))
+  if(!['select','send','verify-reject'].includes(action) || (action==='send' && question?.multiple!==true))
     return {status:'invalid-action'};
   if(typeof question?.question!=='string' || !question.question.trim())return {status:'question-mismatch'};
   const labels=Array.isArray(question.options) ? question.options.map(o=>o?.label) : [];
@@ -19,6 +19,9 @@ export function driveQuestionPanel({route,index,total,question,action}) {
     return box.width>0 && box.height>0;
   };
   const all=(root,selector)=>[...root.querySelectorAll(selector)];
+  if (owner && ((localStorage.getItem('mobilework.react.activeWorkspace') ?? localStorage.getItem('openwork.react.activeWorkspace'))!==owner.workspaceId ||
+      all(document,'[data-session-messages="true"] [data-message-role="user"][data-message-id]').filter(visible).at(-1)?.dataset.messageId!==owner.userId))
+    return {status:'route-mismatch'};
   if(all(document,'[data-permission-request-id],[data-sandbox-approval-id],[data-testid="sandbox-approval-panel"],[role="dialog"],dialog[open]').some(visible))
     return {status:'blocked'};
   const panels=all(document,'div[class*="--mw-question-panel-border"]').filter(visible);
@@ -55,7 +58,9 @@ export function driveQuestionPanel({route,index,total,question,action}) {
       else if(prefix.children.length)return {status:'options-mismatch'};
     }else if(prefix.children.length || prefix.textContent.trim()!==String(i+1))return {status:'options-mismatch'};
   }
-  if(checked.some(i=>i!==0) || (action==='select' && checked.length))return {status:'user-input'};
+  if(checked.some(i=>i!==0) || (action!=='send' && checked.length))return {status:'user-input'};
+  // The close control commits a reply. The stop control aborts the whole task.
+  if(action==='verify-reject')return {status:total===1 && index===0?'verified':'invalid-action'};
   let target=buttons[0];
   if(action==='send'){
     if(checked.length!==1)return {status:'not-ready'};

@@ -11,12 +11,28 @@ export function failureSurface(route, messageId) {
   const cards = visible('[data-error-code][data-failure-state="failure"][data-failure-identity]')
     .filter(node => !node.closest('[data-mw-unsubmitted-prompt]'));
   const card = cards.length === 1 ? cards[0] : null;
+  // SessionInterruptedCard has no failure identity or MW error code. Its Continue
+  // button creates a new prompt, so only observe the card, never click it.
+  const interrupted = visible('[role="status"][aria-live="polite"]').filter(node=>{
+    if(node.closest('[data-session-messages],[data-mw-unsubmitted-prompt]'))return false;
+    const title=node.innerText?.trim().split(/\r?\n/)[0]?.trim();
+    const labels=[...node.querySelectorAll('button')].filter(b=>b.getClientRects().length &&
+      !b.closest('[aria-hidden="true"],[hidden]')).map(b=>b.innerText.trim());
+    return labels.length===2 && ((title==='执行已中断' && labels[0]==='继续执行' && labels[1]==='结束本次执行') ||
+      (title==='Execution interrupted' && labels[0]==='Continue' && labels[1]==='End this run'));
+  });
+  const interruption=interrupted.length===1 && cards.length===0 && !pending &&
+    !visible('div[class*="--mw-question-panel-border"]').length &&
+    !visible('[contenteditable="true"][data-lexical-editor="true"]').some(el=>el.innerText.trim()) &&
+    (localStorage.getItem('mobilework.react.activeWorkspace')??localStorage.getItem('openwork.react.activeWorkspace'))===
+      decodeURIComponent(route.split('/')[2]??'');
   return {
     pending: !pending ? null : pending.dataset.testid === 'sandbox-approval-panel'
       ? {kind:'sandbox',requestId:pending.dataset.sandboxApprovalId ?? null,sessionId:pending.dataset.sandboxSessionId ?? null}
       : {kind:'permission',requestId:pending.dataset.permissionRequestId ?? null},
     stopped: !visible('button[aria-label="停止"],button[aria-label="Stop"]').length,
-    failure: card && /^MW\d{9}$/.test(card.dataset.errorCode) ? {
+    failure: interruption ? {code:null,identity:'sessionInterrupted',resend:false} :
+      !interrupted.length && card && /^MW\d{9}$/.test(card.dataset.errorCode) ? {
       code:card.dataset.errorCode, identity:card.dataset.failureIdentity,
       resend:!!card.querySelector('button[data-session-failure-action="resend"]'),
     } : null,
@@ -122,7 +138,11 @@ function idleWithoutAssistant(snapshot, turn) {
 export async function observeFailedAttempt({turn, workspaceId, requests, surface, readFailure, save, signal}) {
   const card = surface?.failure;
   const original = findAcceptedPromptRequest(requests, workspaceId, turn);
-  if (!card || card.identity!=='sessionFailed' || surface.pending || !surface.stopped || !original || !turn.engine_user_message_observed_at ||
+  const interrupted=card?.identity==='sessionInterrupted';
+  if (!card || (card.identity!=='sessionFailed' && !interrupted) || surface.pending || !surface.stopped || !original || !turn.engine_user_message_observed_at ||
+      (interrupted && (turn.submission_correlation!=='http+dom' || !turn.desktop_user_message_observed_at ||
+        turn.later_session_turn_pending || turn.retry_recovery || turn.question_timeout || turn.pending_question ||
+        turn.submission_receipt_mismatch || !Number.isFinite(original.response_at) || original.response_at<original.started_at)) ||
       turn.submission_correlation === 'ambiguous-http' || original.request_id !== turn.submit_request_id ||
       turn.stop_requested || turn.abortReceipt || turn.assistant_message_id) {
     delete turn.failure_candidate;
@@ -165,6 +185,8 @@ export async function observeFailedAttempt({turn, workspaceId, requests, surface
   syncRecoveryActions(turn, workspaceId, requests);
   const worker = evidence?.worker;
   if (!worker || worker.startedAt < Math.floor(cutoff) || !idleWithoutAssistant(evidence.snapshot, turn) ||
+      (interrupted && (worker.source!=='session.worker-runner' || worker.operation!=='session-storage-rename' ||
+        worker.code!=='EPERM' || !worker.requestId || !(worker.endedAt>=worker.startedAt))) ||
       findAcceptedPromptRequest(requests, workspaceId, turn)?.request_id!==original.request_id ||
       turn.recovery_actions?.at(-1)?.requestId !== latest?.requestId ||
       turn.submission_correlation === 'ambiguous-http') {
@@ -188,7 +210,8 @@ export async function observeFailedAttempt({turn, workspaceId, requests, surface
 export function productFailureError(turn) {
   const {worker,code} = turn.product_failure;
   const stage = worker.operation === 'session-storage-rename' ? '引擎替换会话存储文件失败' : '引擎处理原请求失败';
-  return Object.assign(Error(stage+'（'+worker.code+'，桌面 '+code+'），原轮已确认结束'), {
+  const desktop=turn.product_failure.identity==='sessionInterrupted' ? '桌面显示执行已中断' : '桌面 '+code;
+  return Object.assign(Error(stage+'（'+worker.code+'，'+desktop+'），原轮已确认结束'), {
     code:'ENGINE_PROMPT_FAILED',
   });
 }

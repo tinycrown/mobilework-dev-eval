@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { existsSync } from 'node:fs';
 import { readFile, writeFile, mkdir, copyFile } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -28,7 +29,7 @@ const services = `
     unlinkAutomationJobSession = deny, setAutomationEnabled = deny, runJobNow = deny;
   export const useUiStateStore = select => select({setHomeSurfaceActive:noop});
   const store = {workspaces:[]};
-  export const useOpenworkStore = Object.assign(select=>select(store),{getState:()=>store}), selectActiveWorkspace = noop;
+  export const useOpenworkStore = Object.assign(select=>select(store),{getState:()=>store}), useMobileworkStore = useOpenworkStore, selectActiveWorkspace = noop;
   export const useBootState = () => ({status:'ready'});
   export const ModuleCollapsedHeaderActions = noop, consumeAutomationExpertPickResume = noop,
     abandonAutomationExpertPickIfPicking = noop, CreateAutomationModal = noop,
@@ -36,15 +37,15 @@ const services = `
     RunRecordsToolbar = noop, TemplateGrid = noop, TemplatePickerDialog = noop;
   export const refreshWorkspaceModels = noop, toast = {error:console.error}, openIssueFeedbackReport = deny,
     createManagerHandoffRequestId = deny, stageManagerComposerHandoff = deny, managerHandoffNavigationState = deny,
-    resolveOpenworkConnection = deny, createOpenworkServerClient = deny, workspaceSessionRoute = deny;
+    resolveOpenworkConnection = deny, resolveMobileworkConnection = deny, createOpenworkServerClient = deny, createMobileworkServerClient = deny, workspaceSessionRoute = deny;
   export const WORKSPACE_SESSIONS_CHANGED_EVENT = 'qa:sessions', workspaceModelsInvalidatedEvent = 'qa:models';
 `;
 const replacements = new Set([
   '../auth/auth-provider','../auth/mobilework-client','../../shell/ui-state-store','../../shell/boot-state','../../shell/module-layout',
   '@/react-app/kernel/store','@/react-app/kernel/selectors','../shared/refresh-workspace-models',
   './automation-runner','./month-calendar','./template-grid','./automation-run-table','./create-automation-modal',
-  './automation-expert-pick-handoff','../experts/manager-composer-handoff','@/components/ui/sonner',
-  '@/react-app/shell/openwork-connection','@/app/lib/openwork-server','../../shell/workspace-routes',
+  './automation-expert-pick-handoff','../experts/manager-composer-handoff','@mobilework/host-platform/manager-composer-handoff','@/components/ui/sonner',
+  '@/react-app/shell/openwork-connection','@/react-app/shell/mobilework-connection','@/app/lib/openwork-server','@/app/lib/mobilework-server','../../shell/workspace-routes',
   '../session/sync/workspace-sessions-changed','@/app/lib/provider-events',
   '@/react-app/domains/settings/mobilework/components/issue-feedback-host',
 ]);
@@ -63,6 +64,9 @@ export async function buildFixture(clientRoot, directory) {
   }
   const channel=optional(channelFile);
   const version=optional(path.join(clientRoot,'constants.json'))?.productVersion??req('./package.json').version;
+  const zhLocaleImport = existsSync(path.join(app, 'src/i18n/locales/zh.ts'))
+    ? './src/i18n/locales/zh'
+    : '../../packages/host-platform/src/i18n/locales/zh';
   const result = await build({
     stdin:{contents:entry, resolveDir:app, loader:'tsx'}, absWorkingDir:app,
     bundle:true, platform:'browser', jsx:'automatic', metafile:true, write:false, logLevel:'silent',
@@ -81,7 +85,7 @@ export async function buildFixture(clientRoot, directory) {
       b.onLoad({filter:/.*/, namespace:'qa'}, ({path:p}) => ({
         resolveDir:app,
         contents:p === 'services' ? services : `
-          import zh from './src/i18n/locales/zh';
+          import zh from ${JSON.stringify(zhLocaleImport)};
           export function t(key, params={}) {
             return (zh[key] || key).replace(/\\{(\\w+)\\}/g, (_, name) => params[name] ?? '');
           }
@@ -97,7 +101,10 @@ export async function buildFixture(clientRoot, directory) {
   const base = path.join(app,'src/app');
   const styles = (await readFile(path.join(base,'index.css'),'utf8'))
     .replace(/^@(import|config)\s+[^;]+;/gm,'');
-  const compiler = await compile('@import "tailwindcss" source(none);\n@import "../styles/colors.css";\n'+styles,
+  const colorsImport = existsSync(path.join(app, 'src/styles/colors.css'))
+    ? '../styles/colors.css'
+    : '../../../../packages/host-platform/src/styles/colors.css';
+  const compiler = await compile('@import "tailwindcss" source(none);\n@import ' + JSON.stringify(colorsImport) + ';\n' + styles,
     {base, onDependency() {}});
   // Vite normally serves static navigation icons from public/.
   const icons='automation-nav-icons';
