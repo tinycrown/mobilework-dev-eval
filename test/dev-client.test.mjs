@@ -406,7 +406,7 @@ document.querySelector('[aria-label=运行任务]').onclick=async()=>{
  document.body.appendChild(progress);
  if(window.simulateFirstSend&&n===1)await window.simulateFirstSend();
  const response=await fetch(session+'/prompt_async',{
-   method:'POST',body:JSON.stringify({messageID:'msg_'+n,prompt,model:{providerID:'fixture',modelID:'chat'}})});
+   method:'POST',body:JSON.stringify({messageID:'msg_'+n,prompt,model:{providerID:'fixture',modelID:document.querySelector('#models')?.title??'chat'}})});
  if(response.status!==204)throw Error('Prompt not accepted');
  progress.remove();
  if(window.routeAway && n===2){
@@ -477,7 +477,17 @@ for(const [scenario,title] of [
     res.setHeader('Content-Type','application/json');
     if(route==='/'){
       res.setHeader('Content-Type','text/html;charset=utf-8');
-      res.end(fixtureHtml+(scenario==='plain'?'<script type="module" src="/assets/app-fixture.js"></script>':'')+
+      const controls=scenario==='plain'?`<style>
+        [data-workspace-row-header]{height:36px}
+        [data-workspace-row-header]:not(:hover) [data-workspace-actions]{display:none}
+        </style><button id="models" title="自动" aria-expanded="false" aria-controls="choices">自动</button>
+        <div id="choices" role="listbox" hidden><button data-slot="command-item">fixture</button></div>
+        <script>
+          const menu=document.querySelector('#models'), choicesEl=document.querySelector('#choices');
+          menu.onclick=()=>{choicesEl.hidden=!choicesEl.hidden;menu.setAttribute('aria-expanded',String(!choicesEl.hidden))};
+          choicesEl.querySelector('button').onclick=()=>{menu.title=menu.innerText='fixture';menu.click()};
+        </script>`:'';
+      res.end(fixtureHtml+controls+(scenario==='plain'?'<script type="module" src="/assets/app-fixture.js"></script>':'')+
         (scenario==='route-return'?'<script>window.routeAway=true</script>':'')+
         (lateQuestion?'<script>window.deferQuestion=true</script>':''));
       return;
@@ -610,6 +620,7 @@ for(const [scenario,title] of [
   const outputDir=keep?fileURLToPath(new URL('../runs/demo-synthetic-electron',import.meta.url)):path.join(root,'out');
   const config={cdpUrl:'http://127.0.0.1:'+debugPort,connectTimeoutMs:10000,loginTimeoutMs:3000,
     clientRoot:root,outputDir,datasetRoot:source,caseIds:['SES-02'],logFiles:[]};
+  if(scenario==='plain')config.desktopModel='fixture';
   if(scenario==='manual')Object.assign(config,{questionTimeoutSeconds:1,questionMode:'manual'});
   if(late)Object.assign(config,{caseTimeoutSeconds:9,approvalAssist:true,perf:true,perfIntervalMs:500});
   const logs=[];
@@ -617,6 +628,10 @@ for(const [scenario,title] of [
     log:text=>{logs.push(text);if(late && text.includes('正在核对原请求'))settling=true;if(process.env.MW_FIXTURE_DEBUG)console.log(text);}});
   const row=JSON.parse(await readFile(path.join(result.dir,'cases/SES-02/result.json'),'utf8'));
   if(scenario==='plain'){
+    assert.deepEqual(row.turns.map(t=>t.model_control?.changed),[true,false]);
+    assert.ok(row.turns.every(t=>t.transcript_timing?.assistant_id===t.assistant_message_id && t.transcript_timing?.dom_at>=t.submitted_at));
+    const saved=JSON.parse(await readFile(path.join(result.dir,'run.json'),'utf8'));
+    assert.deepEqual(saved.desktopDiagnostics.turns.map(t=>t.model.status),['matched','matched']);
     assert.equal(row.first_send?.status,'observed',JSON.stringify(row.first_send_probe));
     assert.equal(row.first_send.metrics.messageID,'msg_1');
     assert.equal(row.first_send.metrics.steps.length,1);
@@ -716,7 +731,7 @@ for(const [scenario,title] of [
   }
   assert.equal(row.turns[1].operationId,'op_'+'2'.repeat(64));
   assert.equal(row.turns[1].operation_id_source,'response_header');
-  assert.deepEqual(row.turns[1].requested_model,{providerID:'fixture',modelID:'chat'});
+  assert.deepEqual(row.turns[1].requested_model,{providerID:'fixture',modelID:scenario==='plain'?'fixture':'chat'});
   const acceptanceStages=row.desktop_stages.filter(stage=>stage.name==='http-acceptance');
   assert.deepEqual(acceptanceStages.map(stage=>stage.status),['completed','completed']);
   assert.ok(acceptanceStages[1].elapsed_ms>=600);

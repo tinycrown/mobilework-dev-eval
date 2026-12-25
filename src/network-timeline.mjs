@@ -234,6 +234,10 @@ export function createNetworkTimeline({ dir, readMessageConflict }) {
           initiatorRequestId: safeId(p.initiator?.requestId),
           resourceType: safeId(p.type), priority: safeId(r.initialPriority),
         };
+        if (r.method==='GET' && rm.route==='/workspace/:id/mobilecoder/provider' && r.headers) {
+          const slice=Object.entries(r.headers).find(([k])=>k.toLowerCase()==='x-mw-provider-slice');
+          base.providerView=!slice?'full':slice[1]==='connected'?'connected':'unknown';
+        }
         const wallTime = numeric(p.wallTime);
         const offset = wallTime !== undefined && Number.isFinite(p.timestamp) ? wallTime - p.timestamp : undefined;
         const entry = { base, wallTime, offset, origin:url.origin };

@@ -8,7 +8,7 @@ const labels = {
 
 export const flowStageLabels = {
   submitToAccepted: '发送至 HTTP 204',
-  submitToFirstVisible: '发送至首次可见正文',
+  submitToFirstVisible: '发送至脚本首次读到正文',
   submitToEngineTerminal: '发送至观测到引擎终态',
   engineTerminalToDesktopReadback: '观测到引擎终态至桌面正文确认',
 };

@@ -2,6 +2,45 @@
 
 在 Windows / macOS / Linux 上连接已经打开的 MobileWork dev 客户端，按配置顺序执行自动化测试、资源采集与性能基线对比，并在指定目录生成报告。默认使用公众版产品目录和本机精选数据集。项目自带 UI 驱动、性能采样与采集代码，运行需要 Node.js 22.15+。
 
+## 1.3 桌面回归与模型对照
+
+```powershell
+node src/main.mjs --config config.coverage-100.json --case FIL-01 --model "DeepSeek-V4.1-Flash-1017"
+node src/main.mjs --config config.coverage-100.json --case FIL-01 --model "GLM-V5.3-Flash"
+```
+
+普通桌面发题使用 `--model` 或配置项 `desktopModel` 指定界面中的完整名称。省略时沿用客户端选择。切换会改变窗口当前选项。每轮核对菜单及提交前状态，找不到唯一可用项就不发题。模型参数只适用于走桌面编辑器的回合。检查 `run.json → desktopDiagnostics.turns[].model` 中的菜单选择、请求模型和引擎步骤实际模型。选定模型与实际模型不符或缺少实际模型时，不计严格通过。对照模型不同时保留各自数值，停止计算版本提速。
+
+- 读回。已关联受理回执的用户消息、终态正文和迟到确认允许同一条 CDP 读指令在 5 秒后继续返回，单次上限 35 秒，受用例和结算的取消信号约束。只有原路由和本轮消息符合时才采用。慢读记录在 `turn.slow_dom_reads`，普通用户与终态探针的脚本发出、页面执行、返回耗时在 `turn.dom_read_probes`。其中发出至执行包含传递和排队，不能独立认定为 React 耗时。
+- 时间口径。`turn.transcript_timing` 只记录精确关联的正文节点、可见布局帧与消息 ID。浏览器绘制时间不可由此直接得到。流式正文可以早于引擎 stop 出现。原有 `first_visible_observed_at` 保留脚本首次读到正文的含义。迟到回查不回填不存在的早期时间。
+- 投递。只有服务实际返回且归属正确的操作 ID 才满足严格验收。版本信息与响应头观测一并列在 `desktopDiagnostics.operationHeader`，缺失、未采全、冲突分开。请求 ID 和会话 ID 均不能替代操作 ID。
+- 模型。收尾阶段从当前桌面绑定账号的 Coder worker 日志读取 build 主调用，限定会话、用户消息、请求 ID 和唯一引擎步骤。用 `modelStreams.samples` 查看逐请求记录，`desktopDiagnostics.models` 查看各模型汇总。首包为 SDK 记录，首片段是 TTFT 近似值，首推理、首正文另计。工具启动偏差以 SDK 完成时间为起点，负差表示重叠，额外等待按 0 计。无日志、无唯一匹配或无工具时相应值为空。工具专项、子会话、标题调用和供应商内部计时不纳入此项。
+
+### MW-31 至 MW-39 证据回归
+
+```powershell
+node scripts/check-recent.mjs --run "运行目录/run.json" --out "专项检查.json"
+node scripts/check-recent.mjs --send "分段/breakdown.json" --readback "观测/read1-summary.json" --evidence "核验证据" --limits "limits.json"
+```
+
+四个输入参数均可重复使用。命令只读历史证据，不启动客户端。省略 `--out` 时输出到标准输出，指定时只创建新文件。只传 `--run` 不能覆盖所有专项。
+
+| 问题 | 输入与指标 |
+|---|---|
+| MW-31 | 首发记录或 `--send`。建会话响应正文结束到第 3 步 |
+| MW-32 | `--send` 的 permission。申请到渲染端、渲染端到 POST、POST 到 worker 确认 |
+| MW-33 | `--evidence` 内 09-*.csv。注销时剩余实例、释放后重建数 |
+| MW-34 | 15-*.csv 的轻量与全量配对。上游次数及响应字节。仅有 CDP 时只能看到下游流量 |
+| MW-35 | 首发记录或 `--send`。受理至第 5 步、首次快照耗时。分段实验取控制器 accept 标记，日常采集取 CDP 的 204 |
+| MW-36 | 17-*.csv。常规分片与突发分片的 IPC 字节、进入工具及下一请求的时间 |
+| MW-37 | 09-*.csv。注销后观察时长及 Git 查询计数增量 |
+| MW-38 | 17-*.csv。相同输入及分片下 Coder 与 SDK 解析字符和耗时 |
+| MW-39 | 桌面结果或 `--readback`。引擎终态至 DOM、DOM 至脚本确认 |
+
+`--evidence` 使用原专项导出的单标签加纯数字 CSV。基线和控制组要按分片数、文件大小、计时起点、客户端、模型与环境分别比较。常规跑批不模拟注销后强制回收、上游代理、审批内部事件或大分片压力实验。缺少专项输入时标为 `insufficient`。
+
+默认只给实测数值。可以自行设定上限，例如 `{"MW-33":{"rebuilt":0},"MW-37":{"branch":0,"head":0,"identity":0}}`。字段见 `src/recent-regressions.mjs`。指定的专项只要有完整样本超限，命令退出码为 1。指定的专项证据不足或部分缺测时为 2。未设上限的指标只有观测意义，退出码 0 不能作为缺陷关闭依据。
+
 ## 表格驱动的页面测试
 
 在项目根目录运行 `npm run steps`。PowerShell 可用 `npm.cmd` 透传参数。该入口独立于 `joint` 和常规桌面跑批，不会扫描本机文件或自动打开表中链接。

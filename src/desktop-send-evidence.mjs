@@ -168,7 +168,22 @@ export function desktopSample(row,requests,server=[]){
   out.requests=relevant.map(r=>({requestId:r.requestId,method:r.method,route:r.route,preflightMs:r.preflightMs,
     elapsedMs:r.responseMs,toSendMs:r.toSendMs,firstByteMs:r.waitHeadersMs,serverMs:serviceTime(r,requests,server)}));
   const bounds=Object.entries(stages.intervals).map(([k,v])=>[k,v&&v.start>=metrics.clickAt&&v.end<=exit+2?v:null]);
-  return {...out,metrics,intervals:Object.fromEntries(bounds),correctionMs:stages.correctionMs};
+  const intervals=Object.fromEntries(bounds);
+  const creation=turn.create_session_http;
+  const created=unique(relevant.filter(r=>r.method==='POST'&&r.requestId===creation?.request_id&&
+    r.httpStatus===200&&!r.failed&&r.route.endsWith('/session')&&finite(r.endTick)&&
+    Math.abs(r.wallTime*1000-creation.started_at)<10));
+  const bodyDone=created?(created.wallTime+created.endTick-created.timestamp)*1000:null;
+  const accepted=finite(req.responseTick)?(req.wallTime+req.responseTick-req.timestamp)*1000:null;
+  const gap=(from,to)=>finite(from)&&finite(to)&&to>=from?+(to-from).toFixed(2):null;
+  const providers=relevant.filter(r=>r.method==='GET'&&r.route.endsWith('/provider'));
+  const diagnostics={
+    createBodyToStep3Ms:gap(bodyDone,intervals.step3?.start),
+    acceptedToStep5Ms:gap(accepted,intervals.step5?.start),
+    snapshotMs:intervals.snapshotBegin?.ms??null,
+    providers:providers.map(r=>({view:r.providerView??'unknown',encodedBytes:r.encodedBytes??null,status:r.httpStatus}))
+  };
+  return {...out,metrics,intervals,diagnostics,correctionMs:stages.correctionMs};
 }
 
 export async function desktopEvidence(rows,events,server){

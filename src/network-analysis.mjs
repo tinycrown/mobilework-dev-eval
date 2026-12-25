@@ -39,6 +39,8 @@ function phases(rec) {
     method: request.method, route: request.route, timestamp: request.timestamp, wallTime: request.wallTime ?? null,
     initiatorRequestId: request.initiatorRequestId ?? null, seq: request.seq ?? 0, sse,
     httpStatus, failed, canceled, errorCode: end?.errorCode ?? null, open: !end,
+    ...(request.providerView&&{providerView:request.providerView}),
+    ...(end?.kind==='finished'&&finite(end.encodedDataLength)&&{encodedBytes:end.encodedDataLength}),
     responseTick: response?.timestamp ?? null, endTick: end?.timestamp ?? null, sendTick,
     elapsedMs: elapsed(request.timestamp,end?.timestamp),
     responseMs: elapsed(request.timestamp,response?.timestamp),

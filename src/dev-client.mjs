@@ -1,3 +1,4 @@
+import {retainedRead,readTranscriptStamp} from './desktop-readback.mjs';
 import path from 'node:path';
 import {realpath,writeFile} from 'node:fs/promises';
 import {setTimeout as sleep} from 'node:timers/promises';
@@ -567,7 +568,8 @@ export async function connectDev(config,{signal=new AbortController().signal,att
             readReply:async (bound,assistantId)=>{
               const route='#/workspace/'+encodeURIComponent(row.workspaceId)+'/session/'+encodeURIComponent(bound.sessionId);
               const args=[route,row.workspaceId,bound.messageID,assistantId,Boolean(job.scenario_id)].map(value=>JSON.stringify(value));
-              const result=await evaluateReadOnly(client,'('+readLateDesktopReply.toString()+')('+args.join(',')+')',{signal:local});
+              const expression='('+readLateDesktopReply.toString()+')('+args.join(',')+',('+readTranscriptStamp.toString()+'),'+JSON.stringify(bound.transcript_key??null)+')';
+              const result=await retainedRead(bound,'late-reply',timeoutMs=>evaluate(client,expression,{signal:local,timeoutMs}));
               if (pendingSubmission?.row===row) pendingSubmission.sample?.();
               return result;
             },
@@ -867,6 +869,7 @@ export async function connectDev(config,{signal=new AbortController().signal,att
             beginFirstSend:()=>firstSend?.start(local,api.binding[1]),
             endFirstSend:()=>firstSend?.finish(),
             approvalAssist:Boolean(config.approvalAssist),
+            desktopModel:config.desktopModel,
             questionMode:config.questionMode ?? 'first',
             questionTimeoutSeconds:config.questionTimeoutSeconds ?? 60,
             readFailure:(...args)=>readFailure(ws.id,...args),

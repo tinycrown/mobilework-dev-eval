@@ -100,7 +100,7 @@ export function summarizeWorkerInterval(points,start,end) {
       readySamples:(states[1]??0)+(states[7]??0),runningSamples:states[2]??0,waitingSamples:states[5]??0}:null};
 }
 
-async function readLines(file,signal,onLine) {
+export async function readLines(file,signal,onLine) {
   const h=await open(file,'r');
   try {
     const st=await h.stat();

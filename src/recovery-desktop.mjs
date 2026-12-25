@@ -1,3 +1,4 @@
+import {revealWorkspaceAction} from './desktop-controls.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import path from 'node:path';
@@ -113,16 +114,21 @@ async function navigate(context, route) {
   });
 }
 
-function clickWorkspaceNewTask(context, workspaceId) {
-  return page(context, (id) => {
+async function clickWorkspaceNewTask(context, workspaceId, route) {
+  const click=()=>page(context, (id, expected) => {
+    if(location.hash.split('?')[0]!==expected)throw Error('恢复专项已离开原会话');
     const item = document.getElementById(id);
+    if(!item?.closest('[data-testid="workspace-scroll"]'))return false;
     const buttons = item?.querySelectorAll('[data-workspace-row-header] [data-workspace-actions] > button[data-slot="tooltip-trigger"]:not([aria-haspopup])');
     if (buttons?.length !== 1) return false;
     const button = buttons[0];
     if (!button || button.disabled || !button.getClientRects().length) return false;
     button.click();
     return true;
-  }, workspaceId);
+  }, workspaceId,route);
+  const first=await click();
+  if(first!==false)return first;
+  return await revealWorkspaceAction(context.client,context.signal,route,workspaceId) && click();
 }
 
 function clickOriginalSession(context, workspaceId, sessionId) {
@@ -232,7 +238,7 @@ async function testSwitch(context, state) {
   const switchAt=Date.now();
   context.row.desktop_navigation_pending={route:a,workspaceId:context.ws.id,sessionId:sid,messageID:turn.messageID};
   await context.save();
-  state.evidence.openBFromSidebar = await clickWorkspaceNewTask(context, context.peer.id);
+  state.evidence.openBFromSidebar = await clickWorkspaceNewTask(context, context.peer.id,a);
   if (state.evidence.openBFromSidebar) {
     state.evidence.enterB = await wait(context, 15000, 'B 的侧栏动作未进入目标工作区', async () => {
       const view = await observeView(context, b);

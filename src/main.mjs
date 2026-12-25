@@ -34,6 +34,7 @@ try {
     'client-root': { type: 'string' }, cdp: { type: 'string' }, list: { type: 'boolean' },
     'max-flow-errors': { type: 'string' },
     'approval-assist': { type: 'boolean' },
+    model: { type: 'string' },
     'question-mode': { type: 'string' },
     'question-timeout-seconds': { type: 'string' },
     perf: { type: 'boolean' },
@@ -53,6 +54,7 @@ try {
     console.log('  [--config <文件>] [--output <记录目录>] [--strict] [--approval-assist] [--max-flow-errors <正整数>] [--plan | --probe | --list]');
     console.log('  默认以流程执行结果决定退出码，--strict 同时要求业务断言、链路证据和适用的人工复核通过。');
     console.log('  --approval-assist 在完全访问模式下自动审批失败退回手工时按安全条件接管点击一次，保留产品失败证据且严格验收仍不通过。');
+    console.log('  --model <菜单完整名称> 普通桌面题指定模型，选择无法核实时不发题。');
     console.log('  --question-mode first|manual 桌面追问默认逐题选择第一项，manual 只记录并等待人工应答。');
     console.log('  --question-timeout-seconds <正整数> 每次追问的独立等待秒数，默认 60 秒。');
     console.log('  --perf 启用独立资源采样（进程树 + CDP Performance.getMetrics），采样失败不影响业务验收。');
@@ -75,6 +77,7 @@ try {
     if (values['keep-workspaces']) overrides.cleanWorkspaces = false;
     if (values['cleanup-netlog']) overrides.cleanupNetlog = true;
     if (values['clean-workspace-every'] !== undefined) overrides.cleanWorkspaceEvery = Number(values['clean-workspace-every']);
+    if (values.model !== undefined) overrides.desktopModel = values.model;
     if (values['question-mode'] !== undefined) overrides.questionMode = values['question-mode'];
     if (values['question-timeout-seconds'] !== undefined) overrides.questionTimeoutSeconds = Number(values['question-timeout-seconds']);
     if (values['approval-assist'] !== undefined) overrides.approvalAssist = values['approval-assist'];

@@ -1,3 +1,5 @@
+import {collectModelStreams} from './model-streams.mjs';
+import {logRoot} from './worker-failure.mjs';
 import { nonDispatch } from './submission-receipt.mjs';
 import path from 'node:path';
 import { mkdir, mkdtemp, readFile } from 'node:fs/promises';
@@ -153,7 +155,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
   log('本次记录 ' + runDir);
   const state = { runId:path.basename(runDir), mode, status:'checking', started_at:Date.now(), endpoint:config.cdpUrl,
     dataset:config.datasetRoot, selected:config.caseIds, output:runDir, platform:process.platform+'-'+process.arch,
-    exitGate:strict?'strict':'workflow', approvalAssist:Boolean(approvalAssist), questionMode:config.questionMode ?? 'first',
+    exitGate:strict?'strict':'workflow', approvalAssist:Boolean(approvalAssist), questionMode:config.questionMode ?? 'first', desktopModel:config.desktopModel??null,
     questionTimeoutSeconds:config.questionTimeoutSeconds ?? 60 };
   const rows = [];
   const persistReport = () => writeReport(runDir,state,rows,{plan:config.validationPlan,baseline});
@@ -161,6 +163,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
   let workerObserver,kernel;
   let finishCleanupTrace, cleanupTrace, captureGap=false;
   const workerSince=Date.now();
+  let sdkRoot;
   async function closeDesktop() {
     const closing = client;
     client = undefined;
@@ -298,6 +301,7 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
           };
           state.target = target;
           if (workerObserver) workerObserver.accountId=binding?.[3];
+          sdkRoot=logRoot(state.product,binding?.[3]);
           lastConnectError = undefined;
           if (mode === 'run' && !workspaceCleanupChecked) {
             workspaceCleanupChecked = true;
@@ -727,6 +731,12 @@ export async function runCampaign(config, {mode='run', signal=new AbortControlle
         state.diagnostics={groups:[summarizeSends(samples)],samples,startup};
         for(const [i,row] of rows.entries())if(row.first_send)await saveJson(jobs[i].result_path,row);
       }catch{state.diagnosticWarning='首发采集未能完整结算，原始业务记录保留。'}
+    }
+    if(mode==='run'&&rows.some(r=>r.turns?.some(t=>t.desktop_submit_state&&t.steps?.length))){
+      // Optional, after the business clock and desktop observations have stopped.
+      try {
+        state.modelStreams=await collectModelStreams(rows,sdkRoot,workerSince,AbortSignal.any([signal,AbortSignal.timeout(15000)]));
+      } catch { state.modelStreams={status:'capture-error',samples:[]}; }
     }
     if (state.workerKernel?.capture?.some(v=>v.file)) {
       try {

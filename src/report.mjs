@@ -1,3 +1,4 @@
+import {desktopDiagnostics,diagnosticsMarkdown} from './desktop-diagnostics.mjs';
 import { describeSubmission, deliveryLabels, operationLabels } from './submission-receipt.mjs';
 import path from 'node:path';
 import { renderWorkerPerf } from './worker-perf.mjs';
@@ -186,7 +187,7 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
   const flowMetrics = summarizeFlowMetrics(rows);
   const modelEfficiency = await summarizeRunModelEfficiencyFromDisk(rows, dir);
   const submissions=cases.flatMap(c=>c.submissions??[]);
-  const result = {...state, cases, flowMetrics, modelEfficiency, counts: {
+  const result = {...state, cases, flowMetrics, modelEfficiency, desktopDiagnostics:desktopDiagnostics(rows,state.product,state.modelStreams), counts: {
     submissionTurns:submissions.length,
     deliveryConfirmed:submissions.filter(s=>s.delivery==='confirmed').length,
     reattached:submissions.filter(s=>s.delivery==='reattached').length,
@@ -489,6 +490,7 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
       }
     }
   }
+  lines.push(...diagnosticsMarkdown(result,cell));
   const desktopTurns = rows
     .filter(row => row.transport !== 'local' && row.case_id !== 'FLOW-SESSION-LOOPBACK')
     .flatMap(row => (row.turns ?? [])
@@ -502,7 +504,7 @@ export async function writeReport(dir, state, rows, {plan, baseline}={}) {
       ' 轮，未确认新投递 '+counts.notDispatched+' 轮。有效响应操作 ID '+counts.operationIdConfirmed+
       ' 轮，响应未返回操作 ID '+counts.operationIdAbsent+' 轮。投递核对和操作 ID 严格验收分别统计。','',
       '## 桌面回合观测','',
-      '| 用例 | 回合 | HTTP 响应 | 响应操作 ID | 引擎用户消息 | 引擎终态 | 桌面会话路由 | 桌面用户消息 | 桌面正文首帧 | CDP 读取超时 | 请求模型 | 客户端拦截 | 桌面最终正文确认 | 投递核对 | 恢复状态 |',
+      '| 用例 | 回合 | HTTP 响应 | 响应操作 ID | 引擎用户消息 | 引擎终态 | 桌面会话路由 | 桌面用户消息 | 脚本首见正文 | CDP 读取超时 | 请求模型 | 客户端拦截 | 桌面最终正文确认 | 投递核对 | 恢复状态 |',
       '| --- | ---: | --- | --- | --- | --- | --- | --- | --- | ---: | --- | --- | --- | --- | --- |');
     const observed = at => at ? '已观察' : '待核验';
     for (const { caseId, turn, info } of desktopTurns) {

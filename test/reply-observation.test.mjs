@@ -26,7 +26,7 @@ test('renderer readiness confirms the bound local directory and service without 
 });
 
 async function desktopFixture(t,{posts=[],followupPosts=posts,stopBeforeUser=false,engineTimeouts=0,userVisible,rejectFollowup=false,
-  terminalOnFirstRead=false,jobTimeoutSec=3,visualReply,engineReply,syntheticBlock=false,readinessTimeout=false,submitError,caseSignal,workerFailure,
+  terminalOnFirstRead=false,userReadDelay=0,jobTimeoutSec=3,visualReply,engineReply,syntheticBlock=false,readinessTimeout=false,submitError,caseSignal,workerFailure,
   prompt="请回复收到\n并保留编号。",followupPrompt,insertedText=text=>text,sidebarRowAfter=1,preparationAlerts,resendFollowup}={}){
   const folder=await mkdtemp(path.join(tmpdir(),"mw-reply-observation-"));
   t.after(()=>rm(folder,{recursive:true,force:true}));
@@ -122,7 +122,11 @@ async function desktopFixture(t,{posts=[],followupPosts=posts,stopBeforeUser=fal
       value=runInNewContext(expression,dom);
     }
     if(expression.includes("!prior.includes")){
-      if(++userReads===1)throw cdpTimeout();
+      if(++userReads===1){
+        if(!userReadDelay)throw cdpTimeout();
+        assert.ok(params.timeout>userReadDelay);
+        await new Promise(resolve=>setTimeout(resolve,userReadDelay));
+      }
       if(resendFollowup==="disconnect" && submits===2 && !disconnected){
         disconnected=true;
         throw Object.assign(Error("续问时 CDP 连接中断"),{code:"CDP_CONNECTION_LOST"});
@@ -136,7 +140,7 @@ async function desktopFixture(t,{posts=[],followupPosts=posts,stopBeforeUser=fal
         : typeof visible==="object" ? visible :
           {id:visible?messageIdForTurn(submits):undefined,route:dom.location.hash,state:visible?"matched":"user-not-visible"};
     }
-    if(expression.includes(".markdown-content.prose")){
+    if(expression.includes('.markdown-content.prose') && !expression.includes('function watchTranscript(')){
       visualReads++;
       if(visualReply){
         const assistantId=/\}\)\("([^"]+)"/.exec(expression)?.[1];
@@ -322,6 +326,17 @@ test("retries timing out engine reads and slow desktop observations without subm
   assert.equal(row.turns[0].cdp_read_timeouts,2);
   assert.equal(row.turns[0].status,"completed");
   assert.equal(row.turns[0].visible_text,"收到");
+});
+
+test('a 204-bound DOM read arriving past five seconds is consumed once without another send',async t=>{
+  const fixture=await desktopFixture(t,{posts:[{}],userReadDelay:5100,caseSignal:AbortSignal.timeout(15000),jobTimeoutSec:13});
+  await fixture.run();
+  const [turn]=fixture.row.turns;
+  assert.equal(fixture.submits,1);
+  assert.equal(turn.status,'completed');
+  assert.equal(turn.slow_dom_reads[0].kind,'accepted-user');
+  assert.equal(turn.slow_dom_reads[0].status,'returned');
+  assert.ok(turn.slow_dom_reads[0].elapsed_ms>=5000);
 });
 
 test("engine observation propagates authorization errors instead of polling again", async () => {

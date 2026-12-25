@@ -1,3 +1,5 @@
+import {watchTranscript,readTranscriptStamp,retainTranscriptStamp,retainedRead} from './desktop-readback.mjs';
+import {revealWorkspaceAction,chooseModel,modelMenu} from './desktop-controls.mjs';
 import assert from "node:assert/strict";
 import {snapshotDeliveries} from "./delivery-evidence.mjs";
 import { createHash, randomUUID } from "node:crypto";
@@ -267,7 +269,9 @@ async function openWorkspaceDraft(client, workspaceId, route, signal, network) {
     if(click)buttons[0].click();
     return true;
   };
-  await until(signal,()=>readInRoute(client,signal,before,workspaceAction,workspaceId,false),"未找到本题工作区行的新建任务入口");
+  const visible=()=>readInRoute(client,signal,before,workspaceAction,workspaceId,false);
+  const reveal=async()=>await visible() || (await revealWorkspaceAction(client,signal,before,workspaceId) && await visible());
+  await until(signal,reveal,"未找到本题工作区行的新建任务入口");
   // Evaluate the last safety check in the same command as the UI action.
   const action=`(()=>{const reasons=[];if(location.hash.split("?")[0]!==${JSON.stringify(before)})reasons.push("路由已变化");
     reasons.push(...(${safeDraftExpression}));
@@ -275,7 +279,12 @@ async function openWorkspaceDraft(client, workspaceId, route, signal, network) {
     const clicked=${pageExpression(workspaceAction,[workspaceId,true])};
     return clicked ? {ok:true} : {ok:false,reasons:["工作区新建按钮不可用"]};})()`;
   const navigation={networkIndex:network.length,startedAt:Date.now()};
-  const draftResult=await evaluate(client,action,{signal});
+  let draftResult=await evaluate(client,action,{signal});
+  // Only a definite pre-click refusal can be repeated. A lost reply must never cause another click.
+  if(draftResult?.ok===false && draftResult.reasons?.length===1 && draftResult.reasons[0]==="工作区新建按钮不可用"){
+    await until(signal,reveal,"工作区新建按钮已隐藏");
+    draftResult=await evaluate(client,action,{signal});
+  }
   assert(draftResult && draftResult?.ok!==false,"桌面状态已变化，未打开本题草稿"+(draftResult?.reasons?.length ? "（"+draftResult.reasons.join("、")+"）" : ""));
   await until(signal,()=>readPage(client,signal,(id,h,s)=>{
     const editor=document.querySelector(s);
@@ -1157,7 +1166,7 @@ async function observeSubmittedUser({client,signal,readEngine,save,ws,network=[]
       }
       const sessionId=accepted?.sessionId??priorSession;
       const expectedRoute=sessionId ? draftRoute+"/"+encodeURIComponent(sessionId) : null;
-      const dom=await readSubmittedTurnDom(client,signal,turn,(prior,needle,routePrefix,expected,expectedId,ambiguous,panel,card,findPreparationFailures)=>{
+      const dom=await readTurnProbe(accepted?.http_status===204&&accepted.messageID&&expectedRoute?'accepted-user':null,client,signal,turn,(prior,needle,routePrefix,expected,expectedId,ambiguous,panel,card,findPreparationFailures)=>{
         const route=location.hash.split("?")[0];
         if(expected ? route!==expected : !route.startsWith(routePrefix+"/") && route!==routePrefix)
           return {route,state:"other-route"};
@@ -1204,7 +1213,8 @@ async function observeSubmittedUser({client,signal,readEngine,save,ws,network=[]
           {code:turn.desktop_rejection.code,blocked:true});
       }
       if(!currentActivity.prompts.length)await checkResend();
-      if(dom?.id && (!turn.desktop_submit_action_error ||
+      if(dom?.id && (!accepted?.messageID || (currentlyAccepted.length===1 && currentlyAccepted[0].messageID===dom.id &&
+          currentlyAccepted[0].sessionId===sessionId && dom.route===expectedRoute)) && (!turn.desktop_submit_action_error ||
         (accepted?.http_status===204 && accepted.messageID===dom.id && accepted.path.endsWith("/prompt_async")))){
         observed=dom;
         observedAt=Date.now();
@@ -1293,6 +1303,18 @@ export async function exerciseDesktopJob(context){
     }else row.turns.push(turn);
     await save();
     const activeRoute=priorSession?draftRoute+"/"+encodeURIComponent(priorSession):draftRoute;
+    if(context.desktopModel){
+      try{
+        turn.model_control=await measureDesktopStage(row,"model-selection",()=>chooseModel(context.desktopModel,{
+          read:(...a)=>readInRoute(client,signal,activeRoute,...a),
+          act:(...a)=>inRoute(client,activeRoute,...a),
+          wait:(fn,label)=>until(signal,fn,label,8000)
+        }));
+      }catch(error){
+        turn.desktop_submit_state="not-submitted";
+        throw Object.assign(error,{blocked:true,code:error.code??"DESKTOP_MODEL_UNAVAILABLE"});
+      }
+    }
     const attachments=i===0?row.scenario_evidence.draft_attachments:null;
     const before=await measureDesktopStage(row,"editor",async()=>{
       const state=await readPage(client,signal,(card,findPreparationFailures,findResend)=>({
@@ -1333,6 +1355,13 @@ export async function exerciseDesktopJob(context){
       if(acceptance)updateHttpAcceptance(acceptance,turn);
       if(turn.sessionId)turn.network=network.slice(netStart).filter(request=>request.method!=="OPTIONS" && request.sessionId===turn.sessionId);
     };
+    if(context.desktopModel){
+      const model=await readInRoute(client,signal,activeRoute,modelMenu,'status',context.desktopModel);
+      if(!model?.selected||model.open){
+        turn.desktop_submit_state="not-submitted";
+        throw Object.assign(Error("发送前模型已变化，未发题"),{blocked:true,code:"DESKTOP_MODEL_CHANGED"});
+      }
+    }
     turn.submitted_at=Date.now();
     turn.desktop_submit_state="attempted";
     registerSubmissionObserver?.(sampleSubmission);
@@ -1347,9 +1376,15 @@ export async function exerciseDesktopJob(context){
           turn.submission_correlation="ambiguous-http";
           throw Object.assign(Error("原轮已出现提交请求，停止重发"),{code:"DESKTOP_RESEND_CONFLICT"});
         }
-        const submit=()=>resend
-          ? inRoute(client,activeRoute,unsubmittedResendButton,resend.messageID,true)
-          : inRoute(client,activeRoute,draftTextOrSubmit,input,prompt.replace(/\r\n/g,"\n"),true,...draftArgs(attachments));
+        turn.transcript_key=[ws.id,turn.index,turn.submitted_at].join(':');
+        const action=resend
+          ? pageExpression(unsubmittedResendButton,[resend.messageID,true])
+          : pageExpression(draftTextOrSubmit,[input,prompt.replace(/\r\n/g,"\n"),true,...draftArgs(attachments)]);
+        const watch=pageExpression(watchTranscript,[turn.transcript_key,draftRoute,before.users]);
+        const verify=context.desktopModel ? pageExpression(modelMenu,['status',context.desktopModel]) : '({selected:true})';
+        const submit=()=>evaluate(client,'(()=>{if(location.hash.split("?")[0]!=='+JSON.stringify(activeRoute)+
+          ')throw Error("当前窗口已离开本题会话");const selection='+verify+
+          ';if(!selection?.selected||selection.open)return null;try{'+watch+'}catch{}return '+action+';})()',{signal,timeoutMs:5000});
         const draft=await (context.interact ? context.interact(submit) : submit());
         if(draft===null){
           turn.desktop_submit_state="not-submitted";
@@ -1644,7 +1679,7 @@ export async function exerciseDesktopJob(context){
         return;
       }
       const beforeTimeouts=turn.cdp_read_timeouts;
-      const visual=await readSubmittedTurnDom(client,readbackSignal??questions.signal,turn,(id,route,panel,userId,watchApproval,readSurface)=>{
+      const visual=await readTurnProbe(terminal?'terminal-reply':null,client,readbackSignal??questions.signal,turn,(id,route,panel,userId,watchApproval,readSurface,readStamp,key)=>{
         if(location.hash.split("?")[0]!==route)return {differentRoute:true};
         const users=[...document.querySelectorAll(panel+' [data-message-role="user"][data-message-id]')]
           .filter(n=>n.getClientRects().length && !n.closest('[aria-hidden="true"]'));
@@ -1652,8 +1687,13 @@ export async function exerciseDesktopJob(context){
         const selector=panel+' [data-message-role="assistant"][data-message-id="'+CSS.escape(id)+'"] .markdown-content.prose';
         const prose=[...document.querySelectorAll(selector)].filter(n=>n.getClientRects().length && !n.closest('[aria-hidden="true"]')).map(n=>n.innerText).join("\n");
         const pendingApproval=watchApproval ? readSurface(route,userId)?.pending : null;
-        return {text:prose,stopped:![...document.querySelectorAll('button[aria-label="停止"]')].some(b=>b.getClientRects().length),pendingApproval};
-      },last.info.id,draftRoute+"/"+encodeURIComponent(sid),activeTranscript,turn.messageID,!approval,failureSurface);
+        const stamp=readStamp(key,route,userId,id);
+        return {text:prose,stamp,stopped:![...document.querySelectorAll('button[aria-label="停止"]')].some(b=>b.getClientRects().length),pendingApproval};
+      },last.info.id,draftRoute+"/"+encodeURIComponent(sid),activeTranscript,turn.messageID,!approval,failureSurface,readTranscriptStamp,turn.transcript_key??null);
+      if(visual?.text){
+        retainTranscriptStamp(turn,visual.stamp,draftRoute+"/"+encodeURIComponent(sid),last.info.id);
+        if(terminal)turn.final_text_observed_at=Date.now();
+      }
       if(visual?.differentRoute){
         sampleSubmission();
         if(job.scenario_id || job.special_driver || !canObserveAway(turn,ws.id,activity().prompts))throw routeError();
@@ -1740,6 +1780,9 @@ export async function exerciseDesktopJob(context){
     turn.text=replyText(final.last);
     Object.assign(turn.desktop_reply_readback,{status:"confirmed",ended_at:Date.now()});
     turn.visible_text=final.visual.text;turn.assistant_message_id=final.last.info.id;
+    // Do not block settlement on observer teardown. The key protects the next turn.
+    void evaluate(client,'(()=>{const w=globalThis[Symbol.for("mw.eval.transcript")];if(w?.key==='+JSON.stringify(turn.transcript_key)+')w.stop()})()',
+      {signal,timeoutMs:1500}).catch(()=>{});
     turn.ended_at=Date.now();turn.status="completed";turn.desktop_submit_state="settled";
     await save();
     if(switchResult?.listEvidence)await recordResultVerification(row,'工作区往返列表回执',()=>switchResult.listEvidence);
@@ -1775,7 +1818,25 @@ export async function exerciseDesktopJob(context){
 // Only use this for DOM reads after submission: retrying a click could send twice.
 export async function readSubmittedTurnDom(client,signal,turn,read,...args){
   signal.throwIfAborted();
-  const readOnce=()=>evaluate(client,pageExpression(read,args),{timeoutMs:5000,signal});
+  return readTurnProbe(null,client,signal,turn,read,...args);
+}
+
+async function readTurnProbe(kind,client,signal,turn,read,...args){
+  signal.throwIfAborted();
+  const run=async timeoutMs=>{
+    const probe=pageExpression(read,args);
+    if(!kind)return evaluate(client,probe,{timeoutMs,signal});
+    const start=Date.now();
+    const envelope=await evaluate(client,'(()=>{const entered=Date.now();const value='+probe+
+      ';return {entered,exited:Date.now(),value};})()',{timeoutMs,signal});
+    if(!Number.isFinite(envelope?.entered)||!Number.isFinite(envelope.exited))return envelope;
+    const samples=turn.dom_read_probes??=[];
+    if(samples.length<100||Date.now()-start>=5000)samples.push({kind,started_at:start,
+      entry_delay_ms:envelope.entered-start,execution_ms:envelope.exited-envelope.entered,
+      return_ms:Date.now()-envelope.exited,matched:kind==='accepted-user'?envelope.value?.state==='matched':!!envelope.value?.text});
+    return envelope.value;
+  };
+  const readOnce=()=>kind?retainedRead(turn,kind,run):run(5000);
   try{
     try{return await readOnce();}
     catch(error){

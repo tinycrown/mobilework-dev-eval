@@ -1,3 +1,4 @@
+import {revealWorkspaceAction} from './desktop-controls.mjs';
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import { evaluate, evaluateReadOnly } from "./lib-cdp.mjs";
@@ -81,7 +82,10 @@ async function activate(context, target, fromRoute, targetRoute, evidence, sessi
   signal.throwIfAborted();
   action.navigation_attempted_at = Date.now();
   try {
-    const changed = await page(context, clickWorkspaceEntry, fromRoute, target.id, sessionId ?? null);
+    let changed = await page(context, clickWorkspaceEntry, fromRoute, target.id, sessionId ?? null);
+    if(changed===false && !sessionId && await revealWorkspaceAction(context.client,signal,fromRoute,target.id)){
+      changed=await page(context,clickWorkspaceEntry,fromRoute,target.id,null);
+    }
     if (changed === false) {
       action.navigation_rejected_at = Date.now();
       throw Error("本题工作区的侧栏入口不可用，未执行切换");

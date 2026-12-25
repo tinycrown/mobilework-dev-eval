@@ -936,7 +936,7 @@ test('campaign settles accepted last case after DESKTOP_REPLY_ROUTE_CHANGED and 
   assert.equal(lastRunJson.cases[0].strictPassed, false);
   const md = await readFile(path.join(runRes.state.output, '报告.md'), 'utf8');
   assert.match(md, /桌面读回超时或受阻 0 条，切页后桌面未确认 1 条/);
-  assert.match(md, /桌面正文首帧 \| .*\| 桌面最终正文确认/);
+  assert.match(md, /脚本首见正文 \| .*\| 桌面最终正文确认/);
   assert.match(md, /已补读终态 .*\| 已观察 \| .*\| 切页后未确认 \|/);
   assert.match(md, /SES-01 \| 1 \| 仅引擎已结算/);
 });

@@ -141,7 +141,7 @@ test('desktop loop reads recovered assistant twice, submits once and keeps the o
       }
     }
     if(expression.includes('!prior.includes'))value={id:'msg_a',route:'#/workspace/ws_qa/session/ses_qa',state:'matched'};
-    if(expression.includes('.markdown-content.prose')){
+    if(expression.includes('.markdown-content.prose') && !expression.includes('function watchTranscript(')){
       assert.match(expression,/"msg_b_reply"/);
       assert.match(expression,/"msg_b"/);
       visuals++;

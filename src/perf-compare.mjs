@@ -4,7 +4,7 @@ import path from 'node:path';
 
 const DESKTOP_LATENCY_STAGES = [
   ['submitToAccepted', '请求受理 P50 (ms)', 'submit_to_204'],
-  ['submitToFirstVisible', '首次可见 P50 (ms)', 'submit_to_first_visible'],
+  ['submitToFirstVisible', '脚本首见正文 P50 (ms)', 'submit_to_first_visible'],
   ['submitToEngineTerminal', '引擎终态 P50 (ms)', 'submit_to_engine_terminal'],
   ['engineTerminalToDesktopReadback', '引擎终态至桌面确认 P50 (ms)', 'submit_to_desktop_reply'],
 ];
@@ -49,6 +49,8 @@ export function buildEnvironmentFingerprint(run) {
       mode: run?.mode ?? null,
       approvalAssist: Boolean(run?.approvalAssist),
       questionMode: run?.questionMode ?? null,
+      desktopModel:run?.desktopModel??null,
+      observedModels:(run?.desktopDiagnostics?.turns??[]).map(t=>[t.caseId,t.turn,t.model.actual]).filter(x=>x[2].length).sort().map(x=>x.join('/')).join(',') || null,
       promptAdjustments: [...(run?.promptAdjustments ?? [])].sort().join('、'),
       historicalQaWorkspaces: run?.workspaceInventory?.qaCount ?? null,
       perfIntervalMs: run?.performance?.intervalMs ?? null,
@@ -98,6 +100,10 @@ export function compareRuns(current, baseline) {
   }
 
   const environmentDiffs = [];
+  for(const field of ['desktopModel','observedModels']){
+    const before=baseFp.testEnvironment[field],after=curFp.testEnvironment[field];
+    if(before!==after)environmentDiffs.push({field,before,after});
+  }
   const changedPrompt=baseFp.testEnvironment.promptAdjustments!==curFp.testEnvironment.promptAdjustments;
   if(changedPrompt) environmentDiffs.push({field:'promptAdjustments',
     before:baseFp.testEnvironment.promptAdjustments||'原题面',after:curFp.testEnvironment.promptAdjustments||'原题面'});
@@ -150,9 +156,11 @@ export function compareRuns(current, baseline) {
       field: 'completionStatus', before: baseCompletion.label, after: currentCompletion.label,
     });
   }
+  const modelReason=environmentDiffs.some(d=>['desktopModel','observedModels'].includes(d.field))
+    ?'指定模型或实际模型记录不同，不能据此判断版本提速':null;
   const differentCases = environmentDiffs.some(d => d.field === 'selectedCases');
   const batchReason = !complete ? '存在未完成用例，不比较性能变化'
-    : differentCases ? '用例集合不同' : changedPrompt ? '交付要求发生变化' : null;
+    : differentCases ? '用例集合不同' : changedPrompt ? '交付要求发生变化' : modelReason;
   const baseCases = new Map((baseline.cases ?? []).map(c => [c.case_id, c]));
   const perCaseElapsed = [];
   for (const c of current.cases ?? []) {
@@ -172,7 +180,7 @@ export function compareRuns(current, baseline) {
     } else {
       perCaseElapsed.push({
         caseId: c.case_id,
-        ...metricDiff(prev.elapsedMs, c.elapsedMs,{reason:changedPrompt?'交付要求发生变化':null}),
+        ...metricDiff(prev.elapsedMs, c.elapsedMs,{reason:changedPrompt?'交付要求发生变化':modelReason}),
       });
     }
   }

@@ -1,3 +1,4 @@
+import {modelBinding} from './desktop-controls.mjs';
 import path from 'node:path';
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
@@ -97,6 +98,7 @@ export function hasQuestionFailure(row) {
 export function passesStrictCase(row) {
   return row.status==='completed' && row.grading?.business==='passed' &&
     row.grading.evidence==='complete' && !row.grading.manualReview?.some(item=>item.status==='pending') &&
+    !row.turns?.some(t=>t.model_control && modelBinding(t).status!=='matched') &&
     !hasAutoApprovalFailure(row) && !hasQuestionFailure(row) && !row.turns?.some(turn=>turn.retry_recovery?.first_error);
 }
 
@@ -206,7 +208,7 @@ function simpleAttachmentChecks(job,row,turn,{engine=false}={}) {
   const plain = String((engine ? turn.text : turn.visible_text) ?? '').replace(/[\x60*_]/g,'').trim();
   const parts = plain.split(/[\n;；。]+/).map(s => s.trim().replace(/^[-•]\s*/,'')).filter(Boolean);
   if (job.case_id === 'FIL-01') {
-    const fields = parts.flatMap(s => s.split(/\s*[,，、]\s*/));
+    const fields = parts.flatMap(s => s.split(/\s*[,，、]\s*|\s+(?=(?:工单(?:号|编号)|截止日期)\s*[:：]?)/));
     const order = fields.map(s => s.trim().replace(/^工单(?:号|编号)\s*[:：]?\s*/, ''));
     const due = fields.map(s => s.trim().replace(/^截止日期\s*[:：]?\s*/, ''));
     const known = fields.length === 2 && order.some(s=>/^MW-[\w-]+$/.test(s)) && due.some(s=>/^\d{4}-\d{2}-\d{2}$/.test(s));
@@ -509,6 +511,7 @@ function evidenceGaps(job,row,turns,submissions) {
   if (turns.length !== job.prompts.length) gaps.push('预定轮数');
   for(const [i,t] of turns.entries()){
     const prefix='第 '+(i+1)+' 轮 ';
+    if(t.model_control && modelBinding(t).status!=='matched')gaps.push(prefix+'指定模型与真实模型未一致确认');
     for(const k of ['sessionId','messageID','assistant_message_id','started_at','submitted_at','first_visible_observed_at','ended_at']){
       if (!t[k]) gaps.push(prefix+k);
     }

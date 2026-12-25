@@ -37,6 +37,21 @@ test('service timings are scoped to process lifetime and discard raw paths, head
   assert.equal(timingFile({...p,creationId:null}),undefined);
 });
 
+test('MW-31/34/35 join the exact finished session response and distinct provider views',()=>{
+  const own={...row,turns:[{...turn,create_session_http:{...turn.create_session_http,request_id:'create'}}]};
+  const create={...submission,requestId:'create',route:'/workspace/:id/mobilecoder/session',httpStatus:200,
+    wallTime:1.12,timestamp:1.12,responseTick:1.14,endTick:1.17};
+  const p={...submission,wallTime:1.35,timestamp:1.35,responseTick:1.38};
+  own.turns[0].submission_http_started_at=1350;
+  const provider={...create,method:'GET',requestId:'prov',route:'/workspace/:id/mobilecoder/provider',encodedBytes:3000,providerView:'connected'};
+  const d=desktopSample(own,[p,create,provider,{...provider,workspaceId:'other'}]).diagnostics;
+  assert.equal(d.createBodyToStep3Ms,40);
+  assert.equal(d.acceptedToStep5Ms,30);
+  assert.deepEqual(d.providers,[{view:'connected',encodedBytes:3000,status:200}]);
+  assert.equal(desktopSample(own,[p,create,create]).diagnostics.createBodyToStep3Ms,null);
+  assert.equal(desktopSample(own,[p,{...create,failed:true}]).diagnostics.createBodyToStep3Ms,null);
+});
+
 test('first send uses the original receipt and leaves unobserved or ambiguous data unknown',()=>{
   const s=desktopSample(row,[submission],[server]);
   assert.equal(s.metrics.acceptedToDismissMs,80);

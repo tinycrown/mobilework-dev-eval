@@ -212,7 +212,7 @@ test('INT-05 sends via the renderer and verifies the scoped engine receipt befor
         assert.ok(submittedPrompt);
         dom.location.hash=baseRoute+'/'+sid;
         value={id:messageID,route:dom.location.hash,state:'matched'};
-      }else if(expression.includes('.markdown-content.prose')){
+      }else if(expression.includes('.markdown-content.prose') && !expression.includes('function watchTranscript(')){
         assert.deepEqual(lastSavedChecks,engineChecks);
         if (!desktopAvailable) throw Object.assign(Error('桌面回读已断开'),{code:'CDP_CONNECTION_LOST'});
         value={text:'已交付',stopped:true};

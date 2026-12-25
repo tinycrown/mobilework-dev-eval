@@ -1,3 +1,4 @@
+import {retainTranscriptStamp} from './desktop-readback.mjs';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {cleanText,errorDetail,saveJson} from './storage.mjs';
@@ -219,7 +220,7 @@ export function pendingDesktopReplyRecovery(job, row) {
 
 // Executed in the renderer. Use the visible transcript for the owned session and
 // keep the ordinary readback selectors so hidden copies do not count as replies.
-export function readLateDesktopReply(route, workspaceId, userId, assistantId, checkApproval = false) {
+export function readLateDesktopReply(route, workspaceId, userId, assistantId, checkApproval = false, readStamp, key) {
   if (location.hash.split('?')[0] !== route || (localStorage.getItem('mobilework.react.activeWorkspace') ?? localStorage.getItem('openwork.react.activeWorkspace')) !== workspaceId) return null;
   const visible = el => el.getClientRects().length > 0 && !el.closest('[aria-hidden="true"]');
   if ([...document.querySelectorAll('button[aria-label="停止"]')].some(visible)) return null;
@@ -231,7 +232,9 @@ export function readLateDesktopReply(route, workspaceId, userId, assistantId, ch
   if (users.at(-1)?.dataset.messageId !== userId) return null;
   const assistant = transcript+' [data-message-role="assistant"][data-message-id="'+CSS.escape(assistantId)+'"] .markdown-content.prose';
   const text = [...document.querySelectorAll(assistant)].filter(visible).map(node => node.innerText).join('\n');
-  return text.trim() ? {userId, assistantId, text, stopped:true} : null;
+  if(!text.trim())return null;
+  const stamp=readStamp?.(key,route,userId,assistantId);
+  return {userId, assistantId, text, stopped:true,...(stamp?{stamp}:{})};
 }
 
 export async function recordResultVerification(row, label, verify, signal) {
@@ -259,6 +262,7 @@ export async function reconcileDesktopReply(job, row, {firstMessages, readMessag
   const first = successfulDesktopTerminal(firstMessages ?? await readMessages(turn), turn);
   if (!first) return false;
   const visual = await readReply(turn, first.id);
+  const visualAt=Date.now();
   if (visual?.userId !== turn.messageID || visual.assistantId !== first.id ||
       visual.stopped !== true || typeof visual.text !== 'string' || !visual.text.trim()) return false;
   const messages = await readMessages(turn);
@@ -277,6 +281,8 @@ export async function reconcileDesktopReply(job, row, {firstMessages, readMessag
     desktop_reply_readback:turn.desktop_reply_readback, cdp_read_timeouts:turn.cdp_read_timeouts,
     last_cdp_read_timeout_at:turn.last_cdp_read_timeout_at, first_visible_observed_at:turn.first_visible_observed_at,
     first_visible_ms:turn.first_visible_ms, visible_text:turn.visible_text};
+  retainTranscriptStamp(turn,visual.stamp,'#/workspace/'+encodeURIComponent(row.workspaceId)+'/session/'+encodeURIComponent(turn.sessionId),first.id);
+  turn.final_text_observed_at=visualAt;
   recordDesktopPromptRequest(turn, current.receipt);
   turn.engine_user_message_observed_at ??= at;
   turn.engine_terminal_observed_at ??= at;

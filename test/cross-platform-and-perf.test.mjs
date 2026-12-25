@@ -323,6 +323,12 @@ test('Phase 3: compareRuns reads real byChannel.desktop.stages and blocks early-
   assert.equal(cmp.latency.submitToAccepted.p50Ms.after, 2964);
   assert.equal(cmp.latency.engineTerminalToDesktopReadback.p50Ms.after, 34);
 
+  const byModel=name=>({turns:[{caseId:'OPS-C03',turn:1,model:{actual:[name]}}]});
+  const different=compareRuns({...current,desktopDiagnostics:byModel('glm')},{...baseline,desktopDiagnostics:byModel('deepseek')});
+  assert.equal(different.comparable,false);
+  assert.equal(different.latency.submitToAccepted.p50Ms.direction,null);
+  assert.equal(different.perCaseElapsed[0].delta,null);
+
   // Early-failed case (100ms) vs completed case (147,898ms) MUST NOT be comparable or "improved 99.93%"
   const failedRun = structuredClone(current);
   failedRun.counts.flowCompleted = 0;
